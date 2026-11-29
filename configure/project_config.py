@@ -470,6 +470,10 @@ class ProjectConfig(BaseSettings):
     REDIS_USERNAME: str = Field(default="", description="Redis用户名")
     REDIS_PASSWORD: str = Field(default="", description="Redis密码")
     CHAT_HISTORY_DIR: str = Field(default="", description="悬浮窗 JSONL 会话目录；留空使用 applications/chat/chat_history")
+    CHAT_PIP_INDEX_URL: str = Field(default="", description="对话容器使用的 pip 源")
+    CHAT_PIP_TRUSTED_HOST: str = Field(default="", description="可选，仅供明确授权的 HTTP pip 源使用")
+    CHAT_NPM_REGISTRY: str = Field(default="", description="对话容器使用的 npm 源")
+    CHAT_SANDBOX_TIMEOUT_SECONDS: int = Field(default=900, ge=1, description="对话容器执行时限（秒）")
     CHAT_MODEL_HEALTH_TTL_SECONDS: int = Field(default=60, ge=1, le=3600, description="模型健康状态缓存秒数")
     CHAT_MODEL_HEALTH_FAILURE_TTL_SECONDS: int = Field(default=30, ge=1, le=3600, description="模型异常状态缓存秒数")
 

@@ -21,7 +21,8 @@ COPY requirements.txt .
 RUN --mount=type=cache,target=/root/.cache/pip pip install --index-url https://download.pytorch.org/whl/cpu torch==2.12.0 torchvision==0.27.0
 RUN --mount=type=cache,target=/root/.cache/pip pip install -r requirements.txt reportlab==4.4.6 \
     && pip check
-COPY --from=web /opt/node/bin/node /usr/local/bin/node
+COPY --from=web /opt/node/ /opt/node/
+ENV PATH="/opt/node/bin:${PATH}"
 COPY --from=web /web/dist /opt/platform-web/dist
 COPY --from=web /web/server.js /opt/platform-web/server.mjs
 COPY . .

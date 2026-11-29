@@ -37,6 +37,36 @@ _prefix = 'CHAT_EVENT='
 STOP_REQUESTED = '用户请求停止'
 
 
+def sandbox_command(name, sandbox, input_dir, output_dir, environment):
+    command = ['docker', 'run', '-i', '--rm', '--name', name, '--read-only',
+               '--security-opt', 'no-new-privileges:true', '--cap-drop', 'ALL',
+               '--pids-limit', '128', '--memory', '1g', '--memory-swap', '1g', '--cpus', '1',
+               '--network', os.environ.get('PLATFORM_SANDBOX_NETWORK', 'bridge'),
+               '--tmpfs', '/tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777',
+               '--tmpfs', '/work:rw,exec,nosuid,nodev,size=256m,mode=1777',
+               '--mount', f'type=bind,src={docker_source(sandbox)},dst=/skill,readonly',
+               '--mount', f'type=bind,src={docker_source(input_dir)},dst=/input,readonly',
+               '--mount', f'type=bind,src={docker_source(output_dir)},dst=/output',
+               '--workdir', '/work', '--user', '65534:65534',
+               '--env', 'HOME=/tmp', '--env', 'XDG_CACHE_HOME=/tmp/.cache',
+               '--env', 'XDG_CONFIG_HOME=/tmp/.config', '--env', 'XDG_DATA_HOME=/tmp/.local/share',
+               '--env', 'TMPDIR=/work/tmp', '--env', 'PYTHONUSERBASE=/work/python-user',
+               '--env', 'NPM_CONFIG_PREFIX=/work/npm-global', '--env', 'NPM_CONFIG_CACHE=/work/npm-cache',
+               '--env', 'PATH=/work/python-user/bin:/work/npm-global/bin:/opt/node/bin:/usr/local/bin:/usr/bin:/bin']
+    for key in environment:
+        command += ['--env', key]
+    return command + [os.environ.get('ZHAOYUNLONG_SANDBOX_IMAGE', 'test-case-sandbox:local'),
+                      'python', '/skill/run.py']
+
+
+def prepare_sandbox_permissions(input_dir, output_dir):
+    # The task's parent directory remains private to the backend; only its scoped mounts enter Docker.
+    input_dir.chmod(0o755)
+    for path in input_dir.rglob('*'):
+        path.chmod(0o755 if path.is_dir() else 0o644)
+    output_dir.chmod(0o777)
+
+
 def start_task(task_id):
     worker = asyncio.create_task(execute_task(task_id), name=f'chat-task-{task_id}')
     _workers.add(worker)
@@ -285,6 +315,11 @@ async def execute_task(task_id):
             raise RuntimeError('附件已失效，请重新上传')
         request, packages = await build_request(task, conversation)
         environment = sandbox_model_environment(task.model)
+        for variable, setting in (('PIP_INDEX_URL', PROJECT_CONFIG.CHAT_PIP_INDEX_URL),
+                                  ('PIP_TRUSTED_HOST', PROJECT_CONFIG.CHAT_PIP_TRUSTED_HOST),
+                                  ('NPM_CONFIG_REGISTRY', PROJECT_CONFIG.CHAT_NPM_REGISTRY)):
+            if value := setting.strip():
+                environment[variable] = value
         request['model'] = environment['ANTHROPIC_MODEL']
         work_root = Path(PROJECT_CONFIG.OUTPUT_DATAGRAM_DIR).resolve() / 'chat_work'
         work_root.mkdir(parents=True, exist_ok=True)
@@ -299,31 +334,25 @@ async def execute_task(task_id):
         if Counter(entry['file_name'] for entry in request['attachments']) != Counter(expected):
             raise RuntimeError('附件已失效，请重新上传')
         (input_dir / 'request.json').write_text(json.dumps(request, ensure_ascii=False), encoding='utf-8')
+        await asyncio.to_thread(prepare_sandbox_permissions, input_dir, output_dir)
         sandbox = Path(__file__).resolve().parents[1] / 'sandbox'
         if os.environ.get('DOCKER_SHARED_HOST_DIR'):
             sandbox = Path(shutil.copytree(sandbox, temporary / 'skill'))
         name = f'floating-chat-{task.id}'
-        command = ['docker', 'run', '-i', '--rm', '--name', name, '--read-only', '--security-opt', 'no-new-privileges:true',
-                   '--cap-drop', 'ALL', '--pids-limit', '128', '--memory', '1g', '--cpus', '1',
-                   '--network', os.environ.get('PLATFORM_SANDBOX_NETWORK', 'bridge'), '--tmpfs', '/tmp:rw,noexec,nosuid,size=64m',
-                   '--mount', f'type=bind,src={docker_source(sandbox)},dst=/skill,readonly',
-                   '--mount', f'type=bind,src={docker_source(input_dir)},dst=/input,readonly',
-                   '--mount', f'type=bind,src={docker_source(output_dir)},dst=/output', '--workdir', '/skill',
-                   '--env', 'HOME=/tmp', '--env', 'XDG_CACHE_HOME=/tmp/.cache',
-                   '--env', 'XDG_CONFIG_HOME=/tmp/.config', '--env', 'XDG_DATA_HOME=/tmp/.local/share']
-        if hasattr(os, 'getuid'):
-            command += ['--user', f'{os.getuid()}:{os.getgid()}']
-        for key in environment:
-            command += ['--env', key]
-        command += [os.environ.get('ZHAOYUNLONG_SANDBOX_IMAGE', 'test-case-sandbox:local'), 'python', 'run.py']
+        command = sandbox_command(name, sandbox, input_dir, output_dir, environment)
         if not await ChatTask.filter(id=task.id, status='running').exists():
             raise RuntimeError('任务已取消')
         process = await asyncio.create_subprocess_exec(*command, stdout=asyncio.subprocess.PIPE,
             stdin=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, env={**os.environ, **environment},
             limit=4 * 1024 * 1024)
         watcher = asyncio.create_task(_watch_cancel(process, task.id, name))
-        answer = await _read_events(process, task, task.assistant_message_id, {s['id'] for s in request['skills']}, conversation.user_id)
-        returncode = await process.wait()
+        try:
+            async with asyncio.timeout(PROJECT_CONFIG.CHAT_SANDBOX_TIMEOUT_SECONDS):
+                answer = await _read_events(process, task, task.assistant_message_id,
+                                            {s['id'] for s in request['skills']}, conversation.user_id)
+                returncode = await process.wait()
+        except TimeoutError:
+            raise RuntimeError('对话容器执行超时，请缩小任务范围后重试') from None
         if returncode or answer is None:
             raise RuntimeError('模型容器未正常完成，请检查网关配置和容器日志')
         manifest_types = {}

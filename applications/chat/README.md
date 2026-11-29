@@ -34,6 +34,14 @@ CHAT_DEFAULT_MODEL=deepseek
 
 生成的产物保存到 `applications/chat/chat_results/conversations/{conversation_id}/{generation}/{task_id}/`，服务进程需要对该目录有写入权限。产物文件不提交到 Git。
 
+## 技能执行与依赖源
+
+每次对话执行使用一次性 Docker 容器。运行用户为 `65534`，根文件系统、会话输入和已发布技能资源为只读，容器使用独立的临时工作目录 `/work`，将最终交付文件写入本次任务专用的 `/output`。容器受 CPU、内存、进程数和执行时限约束。`CHAT_SANDBOX_TIMEOUT_SECONDS` 默认为 900 秒。任务结束后清理容器和临时文件。
+
+在部署的 `.env` 中填写 `CHAT_PIP_INDEX_URL` 和 `CHAT_NPM_REGISTRY`。两者分别传入对话容器作为 `PIP_INDEX_URL` 和 `NPM_CONFIG_REGISTRY`。pip 源应使用 PyPI Simple API 地址，例如 `https://pypi.intranet.example/simple`。npm 源使用仓库地址，例如 `https://npm.intranet.example/`。省略时使用包管理器默认配置。使用经批准的 HTTP pip 源时，可以另外通过 `CHAT_PIP_TRUSTED_HOST` 填写该源的主机名或 `主机名:端口`。请使用 Docker 对话网络可访问且无需在 URL 中保存密码的地址。
+
+更新应用镜像并重建后端后，新任务可以直接在 `/work` 执行 `pip install 包名` 或 `npm install 包名`。Python 用户安装目录为 `/work/python-user`，npm 包默认安装到 `/work/node_modules`，全局 npm 包位于 `/work/npm-global`。安装内容随本次容器清理。复用自定义对话容器镜像时，该镜像也需要包含 Python、pip、Node.js 和 npm。
+
 ## 接口
 
 所有接口都要求 `token` 请求头，GET 业务参数在查询字符串，POST 业务参数在 JSON 请求体。
