@@ -286,3 +286,10 @@ APPLICATION_CATALOG_CACHE_SECONDS 默认 60 秒。原 WRQ_PORTAL_APPLICATIONS_UR
 - 点击“开始导入”后检查名称（含批内重名），排除自己的 `skill_id`；不通过时在填写页标注错误。校验通过才调用 `POST /skills/import/confirm`，将临时回执正式写入导入表并创建/更新草稿。保存时复核名称、归属、权限、文件摘要及版本，防止并发覆盖。
 - `POST /skills/import/discard` JSON `{"import_id":"批次编号"}` 移除本人临时文件，删除单项、清空或关闭弹窗时调用；不删除正式技能。过期或被容量清理的暂存需重新上传。
 - ZIP按技能根目录分行；stage manifest 的 `selected_root` 限定提取范围。原ZIP由服务端解压和验证，不信任客户端解压数据。每项保留 `{import_id,item_id,skill_id,revision}`；返回编辑复用原编号，文件替换通过 replaces_import_id 关联原技能。确认响应中断先查同一回执，避免重复新增。正式导入后的纯信息修改无需临时文件，清理不影响原草稿。
+
+
+### 大类可见范围与阶段统计（2026-11-30）
+
+`GET /skills/classes/list` 与 `GET /skills/classes/get` 对首次未发布的大类仅允许创建者查看，包括详情编号访问；管理员不额外获得草稿查看权限。已发布过的大类在待发布修改期间，其他用户继续读取上次发布的名称、阶段和契约。
+
+列表 `total/pages/items` 对应当前用户可见的已发布大类和本人草稿；`summary.total/stages[].count/covered_stages/unassigned` 仅统计已发布的大类及其发布阶段。因此创建者在计数为 0 的阶段下仍可能看到自己的草稿，统计不受当前筛选或分页影响。编辑界面重新读取详情，优先回填数据库描述字段；历史描述为空时兼容已有 schema 的描述或完整 JSON，不自动修改数据库或截断契约。

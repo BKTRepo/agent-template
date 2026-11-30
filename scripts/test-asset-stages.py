@@ -15,6 +15,6 @@ for key, value in {
 }.items():
     os.environ.setdefault(key, value)
 suite = unittest.TestSuite(unittest.defaultTestLoader.discover('tests', pattern=name)
-                           for name in ('test_asset_stages.py', 'test_auth_middleware.py'))
+                           for name in ('test_asset_stages.py', 'test_auth_middleware.py', 'test_skill_class_visibility.py'))
 result = unittest.TextTestRunner(verbosity=2).run(suite)
 sys.exit(0 if result.wasSuccessful() else 1)

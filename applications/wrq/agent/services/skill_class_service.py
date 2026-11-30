@@ -37,6 +37,10 @@ def available_classes():
         Q(publication_status='PUBLISHED') | Q(published_revision__isnull=False))
 
 
+def has_published_class(row):
+    return row.publication_status == 'PUBLISHED' or row.published_revision is not None
+
+
 def current_class_published(row):
     return row.publication_status == 'PUBLISHED' and (row.published_revision is None or row.published_revision == row.revision)
 
@@ -145,14 +149,16 @@ class SkillClassService:
             mine = bool(login and row.create_user_login_name == login)
             states = status_counts.get(row.id, {})
             count = sum(states.values())
-            result.append({**class_option(row, stages), 'class_code': f'class-{row.id}',
-                'input_description': row.input_description or '', 'output_description': row.output_description or '',
-                'input_schema': row.input_schema, 'output_schema': row.output_schema, 'template': row.template or '',
+            public_view = not mine and has_published_class(row)
+            content = published_content(row) if public_view else {key: getattr(row, key) for key in ('input_description', 'output_description', 'input_schema', 'output_schema', 'template')}
+            result.append({**class_option(row, stages, published=public_view), 'class_code': f'class-{row.id}',
+                'input_description': content.get('input_description') or '', 'output_description': content.get('output_description') or '',
+                'input_schema': content.get('input_schema'), 'output_schema': content.get('output_schema'), 'template': content.get('template') or '',
                 'creator_login_name': row.create_user_login_name,
                 'maintainer_name': names.get(row.create_user_login_name, row.create_user_login_name or '未填写'),
-                'created_time': row.created_time, 'updated_time': row.updated_time, 'revision': row.revision,
-                'publication_status': 'PUBLISHED' if current_class_published(row) else 'DRAFT', 'published_revision': row.published_revision, 'published_at': row.published_at,
-                'has_unpublished_changes': row.published_revision is not None and row.published_revision != row.revision,
+                'created_time': row.created_time, 'updated_time': row.published_at if public_view else row.updated_time, 'revision': (row.published_revision or row.revision) if public_view else row.revision,
+                'publication_status': 'PUBLISHED' if public_view or current_class_published(row) else 'DRAFT', 'published_revision': row.published_revision, 'published_at': row.published_at,
+                'has_unpublished_changes': mine and row.published_revision is not None and row.published_revision != row.revision,
                 'can_publish': mine and row.is_enabled and row.published_revision != row.revision,
                 'can_create_implementation': (current_class_published(row) or row.published_revision is not None) and row.is_enabled,
                 'implementation_count': online_counts.get(row.id, 0), 'dependent_skill_count': count,
@@ -162,25 +168,35 @@ class SkillClassService:
 
     async def detail(self, class_id, user=None):
         row = await DeveloperSkillClass.get_or_none(id=class_id, state=0)
-        if not row:
+        mine = bool(row and user is not None and row.create_user_login_name == user_login_name(user))
+        if not row or (not mine and not has_published_class(row)):
             raise DeveloperError('技能大类不存在或已删除', 404)
         return (await self._present([row], user))[0]
 
     async def list(self, user, *, test_stage_id=None, page=1, page_size=10):
-        base = DeveloperSkillClass.filter(state=0)
+        all_rows = await DeveloperSkillClass.filter(state=0).order_by('-updated_time', '-id')
         all_stages = await stage_options()
-        # Stage rail counts always describe the whole active catalog.
-        rows = await base.values('test_stage_id')
+        login = user_login_name(user)
         counts = defaultdict(int)
-        for row in rows:
-            counts[row['test_stage_id']] += 1
-        query = base.filter(test_stage_id=test_stage_id) if test_stage_id is not None else base
-        total = await query.count()
+        visible = []
+        published_total = 0
+        for row in all_rows:
+            released = has_published_class(row)
+            if released:
+                published_total += 1
+                counts[published_content(row).get('test_stage_id')] += 1
+            mine = bool(login and row.create_user_login_name == login)
+            if not mine and not released:
+                continue
+            stage_id = row.test_stage_id if mine else published_content(row).get('test_stage_id')
+            if test_stage_id is None or stage_id == test_stage_id:
+                visible.append(row)
+        total = len(visible)
         pages = max(1, (total + page_size - 1) // page_size)
         page = min(page, pages)
-        items = await query.order_by('-updated_time', '-id').offset((page - 1) * page_size).limit(page_size)
+        items = visible[(page - 1) * page_size:page * page_size]
         return {'items': await self._present(items, user), 'total': total, 'page': page, 'page_size': page_size,
-                'pages': pages, 'summary': {'total': len(rows), 'covered_stages': sum(bool(counts[s['id']]) for s in all_stages),
+                'pages': pages, 'summary': {'total': published_total, 'covered_stages': sum(bool(counts[s['id']]) for s in all_stages),
                     'unassigned': counts[None], 'stages': [{**stage, 'count': counts[stage['id']]} for stage in all_stages]}}
 
     @staticmethod
