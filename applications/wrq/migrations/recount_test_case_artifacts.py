@@ -1,13 +1,15 @@
-"""Recount retained case workbooks across all sheets. Use --apply to persist totals."""
+"""Recount retained Excel artifacts across all sheets. Use --apply to persist totals."""
 
 import argparse
 import asyncio
 import json
 
 from tortoise import Tortoise
+from tortoise.expressions import Q
 
 from applications.chat.models.chat_model import ChatArtifact, ChatArtifactCount
-from applications.chat.services.artifacts import artifact_path, count_artifact, count_cases
+from applications.chat.services.artifacts import artifact_path, artifact_quantity, count_artifact
+from applications.conversation.services.asset_quantity import EXCEL_SUFFIXES
 from applications.wrq.database import wrq_connections
 from configure import PROJECT_CONFIG
 
@@ -15,9 +17,10 @@ from configure import PROJECT_CONFIG
 async def recount(*, apply=False):
     totals = {"checked": 0, "updated": 0, "skipped": 0, "failed": 0}
     cursor = 0
+    workbooks = Q(*(Q(storage_key__iendswith=suffix) for suffix in sorted(EXCEL_SUFFIXES)), join_type='OR')
     while True:
         rows = await ChatArtifact.filter(
-            artifact_type="test_case", task__status="success", id__gt=cursor,
+            workbooks | Q(artifact_type='test_case'), task__status="success", id__gt=cursor,
         ).order_by("id").limit(100)
         if not rows:
             break
@@ -29,7 +32,7 @@ async def recount(*, apply=False):
                     totals["skipped"] += 1
                     print(json.dumps({"artifact_id": row.id, "skipped": "原产物已清理"}, ensure_ascii=False))
                     continue
-                expected = await asyncio.to_thread(count_cases, path)
+                expected = await asyncio.to_thread(artifact_quantity, path, row.artifact_type)
                 previous = await ChatArtifactCount.get_or_none(artifact_id=row.id)
                 totals["checked"] += 1
                 print(json.dumps({"artifact_id": row.id, "previous": previous.quantity if previous else None,

@@ -1,3 +1,4 @@
+from collections import defaultdict
 from datetime import timedelta
 from pathlib import Path
 from uuid import uuid4
@@ -6,7 +7,6 @@ from applications.conversation.exceptions import ConversationBusinessError
 from starlette.concurrency import run_in_threadpool
 from tortoise.exceptions import IntegrityError
 from tortoise.expressions import Q, Subquery
-from tortoise.functions import Count
 from tortoise.timezone import now
 from tortoise.transactions import in_transaction
 
@@ -19,6 +19,7 @@ from applications.wrq.platform_catalog import validate_application_async
 from configure import PROJECT_CONFIG
 
 from .asset_source import source_snapshot
+from .asset_quantity import EXCEL_SUFFIXES, file_quantity
 
 
 PAGE_SIZE = 10
@@ -33,9 +34,32 @@ def visible_assets(user, *, recycle=False):
     return Asset.filter(Q(created_by=user.id) | Q(visibility="platform"), deleted_at__isnull=True)
 
 
+def _quantities_by_class(rows):
+    classes = {}
+    workbooks = defaultdict(list)
+    for row in rows:
+        asset_id = row['id']
+        classes[asset_id] = row['skill_classes_id']
+        key = row['files__storage_key']
+        if key and Path(key).suffix.lower() in EXCEL_SUFFIXES:
+            workbooks[asset_id].append(key)
+
+    by_class = defaultdict(int)
+    for asset_id, class_id in classes.items():
+        quantity = 1
+        if sources := workbooks.get(asset_id):
+            try:
+                quantity = sum(file_quantity(storage_path(key))[0] for key in sources)
+            except Exception:
+                # Older records can outlive their files. Keep their existing contribution.
+                pass
+        by_class[class_id] += quantity
+    return by_class
+
+
 async def overview(user):
-    counts = await visible_assets(user).group_by("skill_classes_id").annotate(count=Count("id")).values("skill_classes_id", "count")
-    by_class = {row["skill_classes_id"]: row["count"] for row in counts}
+    rows = await visible_assets(user).values('id', 'skill_classes_id', 'files__storage_key')
+    by_class = await run_in_threadpool(_quantities_by_class, rows)
     classes = await class_options(available_only=False)
     stages = await TestStage.all().order_by('sort_order', 'id')
     stage_counts = {stage.id: 0 for stage in stages}
@@ -76,7 +100,7 @@ async def serialize(rows, user):
     for row in rows:
         try:
             quantities[row.id] = await run_in_threadpool(content_quantity,
-                [file for file in files if file.asset_id == row.id], row.skill_classes_id, storage_path)
+                [file for file in files if file.asset_id == row.id], storage_path)
         except Exception:
             quantities[row.id] = '统计失败'
     return [{

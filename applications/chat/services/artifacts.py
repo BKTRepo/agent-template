@@ -1,4 +1,4 @@
-"""产物统计：汇总各有效案例工作表，统计记录按产物编号幂等保存。"""
+"""产物统计：汇总 Excel 条数，统计记录按产物编号幂等保存。"""
 
 import asyncio
 from pathlib import Path
@@ -58,6 +58,13 @@ def count_cases(path: Path) -> int:
         workbook.close()
 
 
+def artifact_quantity(path: Path, artifact_type: str) -> int:
+    if artifact_type == 'test_case':
+        return count_cases(path)
+    from applications.conversation.services.asset_quantity import file_quantity
+    return file_quantity(path)[0]
+
+
 async def count_artifact(artifact_id: int, *, refresh=False):
     artifact = await ChatArtifact.get_or_none(id=artifact_id).select_related("task")
     if not artifact or artifact.task.status != "success":
@@ -75,11 +82,9 @@ async def count_artifact(artifact_id: int, *, refresh=False):
         path = artifact_path(artifact.storage_key)
         if not path.is_file():
             raise ValueError("产物文件不存在")
-        quantity = await asyncio.to_thread(count_cases, path) if artifact.artifact_type == "test_case" else 1
+        quantity = await asyncio.to_thread(artifact_quantity, path, artifact.artifact_type)
         kind = artifact.artifact_type
         if kind != 'test_case' and path.suffix.lower() == '.xlsx' and any(skill.skill_classes_id == 3 for skill in called_skills):
-            from applications.conversation.services.asset_quantity import file_quantity
-            quantity, _ = await asyncio.to_thread(file_quantity, path, 3)
             kind = 'test_data'
         details = {'artifact_type': kind, 'file_name': artifact.file_name, 'employee_no': owner.username,
             'department': None, 'skill_ids': sorted({call.skill_id for call in calls}),
