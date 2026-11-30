@@ -1,8 +1,9 @@
 import Dialog from '../Dialog'
+import { skillClassContractDescription } from '@/lib/skillClass'
 import TestStageBadge from '@/components/skills/TestStageBadge'
 import type { SkillClassDetail } from '@/types/skillClass'
 
-const contract = (description: string, schema: unknown) => description || (schema ? JSON.stringify(schema, null, 2) : '未填写')
+const contract = (description: string, schema: unknown) => skillClassContractDescription(description, schema) || '未填写'
 export default function SkillClassDetailDialog({ row, onClose, onEdit, busy = false, error = '' }: {
   row: SkillClassDetail; onClose: () => void; onEdit: () => void; busy?: boolean; error?: string
 }) {

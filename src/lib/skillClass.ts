@@ -1,5 +1,14 @@
 import type { SkillClassOption, SkillClassForm, SkillClassDetail } from '@/types/skillClass'
 
+/** Legacy classes keep their contracts in schema fields instead of description text. */
+export function skillClassContractDescription(description: string | null | undefined, schema: unknown): string {
+  if (description?.trim()) return description
+  if (typeof schema === 'string') return schema
+  if (schema && typeof schema === 'object' && 'description' in schema && typeof schema.description === 'string' && schema.description.trim()) return schema.description
+  if (schema && typeof schema === 'object' && Object.keys(schema).length) return JSON.stringify(schema, null, 2)
+  return ''
+}
+
 export function hasSkillClassChanges(form: SkillClassForm, original: SkillClassDetail): boolean {
   if (form.test_stage_id !== (original.test_stage_id || 0)) return true
   return (['name', 'description', 'input_description', 'output_description', 'template'] as const).some(key => {

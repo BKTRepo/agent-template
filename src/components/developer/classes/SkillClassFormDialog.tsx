@@ -3,7 +3,7 @@ import Dialog from '../Dialog'
 import { saveSkillClass } from '@/api/skillClasses'
 import { useAccessStore } from '@/stores/accessStore'
 import { useSkillClassCatalog } from '@/stores/skillClassStore'
-import { hasSkillClassChanges, validateSkillClass } from '@/lib/skillClass'
+import { hasSkillClassChanges, validateSkillClass, skillClassContractDescription } from '@/lib/skillClass'
 import { skillAccount } from '@/api/skillSession'
 import type { SkillClassDetail, SkillClassForm } from '@/types/skillClass'
 
@@ -14,9 +14,10 @@ export default function SkillClassFormDialog({ existing, defaultStageId, onClose
   const catalog = useSkillClassCatalog()
   const [form, setForm] = useState<SkillClassForm>(() => existing ? {
     name: existing.name, test_stage_id: existing.test_stage_id || 0, description: existing.description,
-    input_description: existing.input_description, output_description: existing.output_description, template: existing.template,
+    input_description: skillClassContractDescription(existing.input_description, existing.input_schema),
+    output_description: skillClassContractDescription(existing.output_description, existing.output_schema), template: existing.template,
   } : { name: '', test_stage_id: Number(defaultStageId) || 0, description: '', input_description: '', output_description: '', template: '' })
-  const [errors, setErrors] = useState<Record<string, string>>((): Record<string, string> => existing && !existing.output_description?.trim() ? { output_description: '请填写输出描述' } : {})
+  const [errors, setErrors] = useState<Record<string, string>>((): Record<string, string> => existing && !form.output_description.trim() ? { output_description: '请填写输出描述' } : {})
   const [busy, setBusy] = useState(false), [message, setMessage] = useState('')
   const [confirmSave, setConfirmSave] = useState(false)
   const changed = !existing || hasSkillClassChanges(form, existing)
@@ -60,7 +61,7 @@ export default function SkillClassFormDialog({ existing, defaultStageId, onClose
   const fieldError = (key: string) => errors[key] && <small className="platform-field-error" role="alert">{errors[key]}</small>
   const count = (value: string, max: number, hint = '') => <small className="helper-text">{Array.from(value).length}/{max}{hint && ` · ${hint}`}</small>
   return <Dialog wide className="skill-class-form-dialog" title={existing ? '编辑技能大类' : '新建技能大类'} subtitle="大类创建即成为全平台契约，所有实现都继承它的入参与出参" busy={busy} onClose={onClose}
-    footer={<><span className="helper-text skill-class-form-footer" role="status">{existing ? (!changed ? '内容未修改，无需保存' : '保存为草稿，重新发布后生效') : '创建后为「草稿」，补全契约并发布后其他团队才能引用'}</span><button className="button" disabled={busy} onClick={onClose}>取消</button><button className="button primary" disabled={busy || !catalog.stages.length || !changed} onClick={requestSave}>{busy ? '正在保存…' : existing ? '保存修改' : '创建大类'}</button></>}>
+    footer={<><span className="helper-text skill-class-form-footer" role="status">{existing ? (!changed ? '内容未修改，无需保存' : '保存为草稿，重新发布后生效') : '创建后为「草稿」，发布后其他团队才能引用'}</span><button className="button" disabled={busy} onClick={onClose}>取消</button><button className="button primary" disabled={busy || !catalog.stages.length || !changed} onClick={requestSave}>{busy ? '正在保存…' : existing ? '保存修改' : '创建大类'}</button></>}>
     <form id="skill-class-form" className="skill-class-form" onSubmit={event => { event.preventDefault(); requestSave() }}>
       <div className="skill-class-form-row skill-class-form-identity"><label className="form-field"><span>大类名称 <em>*</em></span><input autoFocus placeholder="如：测试环境编排" value={form.name} maxLength={20} disabled={busy} aria-invalid={!!errors.name} onChange={event => change('name', event.target.value)} />{fieldError('name')}{count(form.name,20,'简洁明确，建议 4–10 个字')}</label>
         <label className="form-field"><span>维护人</span><input readOnly value={existing?.maintainer_name || actor.name || actor.id} /><small className="helper-text">契约变更与答疑由其负责</small></label></div>
