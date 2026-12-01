@@ -1,3 +1,4 @@
+import ApplicationSelect from '@/components/developer/ApplicationSelect'
 import { useEffect, useRef, useState } from 'react'
 import { Upload, CheckCircle2, AlertCircle, FolderOpen, LoaderCircle, X } from 'lucide-react'
 import Dialog from './Dialog'
@@ -158,7 +159,7 @@ export default function SkillImportDialog({ onClose, onImported, onOpen }: { onC
         return <tr key={row.id}><td><strong title={row.sourceName}>{row.sourceName.split('/').pop()}</strong><small className="skill-import-file-size">{(row.sourceSize/1024).toFixed(1)} KB · {row.fileCount} 个文件</small>{row.skillId && <small className="skill-import-file-size">编辑原技能</small>}{row.errors.length > 0 && <p role="alert" className="skill-import-name-error">{row.errors.join('；')}</p>}</td>
           <td><input aria-label={`${row.rootPath}的技能名称`} aria-invalid={!!nameErrors[row.id]?.length} value={row.name} maxLength={128} disabled={locked} onChange={event => change(row.id,{name:event.target.value})}/>{nameErrors[row.id]?.length>0&&<p role="alert" className="skill-import-name-error">{nameErrors[row.id].join('；')}</p>}</td>
           <td><select aria-label={`${row.rootPath}的所属大类`} value={row.classId} disabled={locked} onChange={event => change(row.id,{classId:event.target.value})}><option value="">请选择所属大类</option>{metadata?.skill_classes.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select></td>
-          <td><SearchSelect label={`${row.rootPath}的所属应用`} value={row.application} disabled={locked}
+          <td><ApplicationSelect allowAll label={`${row.rootPath}的所属应用`} value={row.application} disabled={locked}
             options={metadata?.applications ?? []} placeholder="请选择所属应用" required
             onChange={application => change(row.id, { application })} /></td></tr>
       })}</tbody></table></div>

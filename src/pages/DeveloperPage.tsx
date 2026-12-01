@@ -1,3 +1,4 @@
+import ApplicationSelect from '@/components/developer/ApplicationSelect'
 import { useAssistantPageObject } from '@/stores/assistantContextStore'
 import { useEffect, useRef, useState } from 'react'
 import { ArrowRight, Check, LoaderCircle, Plus, RefreshCw, Sparkles } from 'lucide-react'
@@ -343,7 +344,7 @@ export default function DeveloperPage() {
         <input aria-label="实现名称模糊搜索" placeholder="实现名称模糊搜索" maxLength={128} value={filters.name} onChange={event => setFilters(previous => ({ ...previous, name: event.target.value }))} />
         <SearchSelect label="筛选技能类" value={filters.classId} options={filterSkillClasses} placeholder="全部技能类" onChange={value => setFilters(previous => ({ ...previous, classId: value }))} />
         <SearchSelect label="筛选状态" value={filters.status} options={statuses.length ? statuses : developerSkillStatuses} placeholder="全部状态" onChange={value => setFilters(previous => ({ ...previous, status: value }))} />
-        <SearchSelect label="筛选所属应用" value={filters.application} options={applications} placeholder="全部应用" onChange={value => setFilters(previous => ({ ...previous, application: value }))} />
+        <ApplicationSelect allowAll label="筛选所属应用" value={filters.application} options={applications} placeholder="全部应用" onChange={value => setFilters(previous => ({ ...previous, application: value }))} />
         <button className="button primary" disabled={loading || !!busy}>搜索</button>
         <button type="button" className="button" disabled={loading || !!busy} onClick={() => { setFilters({ ...emptyDeveloperFilters }); void searchSkills({ ...emptyDeveloperFilters }) }}>重置</button>
       </form>

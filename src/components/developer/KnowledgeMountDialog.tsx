@@ -1,3 +1,4 @@
+import ApplicationSelect from '@/components/developer/ApplicationSelect'
 import { useEffect, useRef, useState } from 'react'
 import { CircleCheck, CircleAlert } from 'lucide-react'
 import Dialog from './Dialog'
@@ -85,7 +86,7 @@ export default function KnowledgeMountDialog({ kb, onClose }: { kb: KnowledgeBas
       <input aria-label="挂载目标名称模糊搜索" placeholder="名称或描述模糊搜索" value={filters.name} disabled={busy} onChange={event => setFilters(old => ({ ...old, name: event.target.value }))} />
       <select aria-label="挂载目标测试阶段" className={!filters.testStageId ? 'select-placeholder' : undefined} value={filters.testStageId} disabled={busy} onChange={event => setFilters(old => ({ ...old, testStageId: event.target.value }))}><option value="">测试阶段</option>{options.stages.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}</select>
       <select aria-label="挂载目标技能大类" className={!filters.classId ? 'select-placeholder' : undefined} value={filters.classId} disabled={busy} onChange={event => setFilters(old => ({ ...old, classId: event.target.value }))}><option value="">技能大类</option>{options.classes.map(kind => <option key={kind.id} value={kind.id}>{kind.name}</option>)}</select>
-      <SearchSelect label="挂载目标应用" value={filters.app} options={metadata.applications} disabled={busy} onChange={app => setFilters(old => ({ ...old, app }))} placeholder="应用" />
+      <ApplicationSelect allowAll label="挂载目标应用" value={filters.app} options={metadata.applications} disabled={busy} onChange={app => setFilters(old => ({ ...old, app }))} placeholder="应用" />
       <label className="mount-maintainer"><span>维护人 <em>*</em></span><input aria-label="挂载目标维护人" value={actor.name || actor.id} disabled readOnly /></label>
       <button className="button primary" disabled={busy || loading}>搜索</button><button type="button" className="button" disabled={busy} onClick={() => { setFilters(empty); setApplied(empty); setPage(1) }}>重置</button>
     </form>

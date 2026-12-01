@@ -1,4 +1,5 @@
 import { authFetch } from './authFetch'
+import { applicationRequestContext, publishApplicationDirectory, type ApplicationDirectory } from '@/stores/applicationDirectoryStore'
 import { useAuthStore } from '@/stores/authStore'
 import { hasSkillSession } from './skillSession'
 import { restoreSkillUploads } from './skillArchive'
@@ -21,7 +22,7 @@ export const developerSkillStatuses: DeveloperCatalogOption[] = [
   { id: 'DEBUG_SUCCESS', name: '调试成功' }, { id: 'DEBUG_FAILED', name: '调试失败' },
   { id: 'ONLINE', name: '已上线' }, { id: 'OFFLINE', name: '已下线' },
 ]
-export interface DeveloperMetadata { skill_classes: DeveloperCatalogOption[]; applications: DeveloperCatalogOption[]; resource_categories?: ResourceCategoryOption[]; filter_skill_classes?: DeveloperCatalogOption[]; statuses?: DeveloperCatalogOption[] }
+export interface DeveloperMetadata extends ApplicationDirectory { skill_classes: DeveloperCatalogOption[]; applications: DeveloperCatalogOption[]; resource_categories?: ResourceCategoryOption[]; filter_skill_classes?: DeveloperCatalogOption[]; statuses?: DeveloperCatalogOption[] }
 export interface DeveloperFilters { name: string; classId: string; status: string; application: string }
 export const emptyDeveloperFilters: DeveloperFilters = { name: '', classId: '', status: '', application: '' }
 
@@ -103,7 +104,9 @@ export async function getDeveloperSkill(id: string) {
   return toImplementation(await request<ServerSkill>(`/skills/developer/get-skill?${new URLSearchParams({ skill_id: id })}`))
 }
 export async function getDeveloperMetadata() {
+  const context = applicationRequestContext()
   const metadata = await request<DeveloperMetadata>('/skills/developer/get-form-metadata')
+  publishApplicationDirectory(metadata, context)
   return { ...metadata, skill_classes: metadata.skill_classes.map(row => ({ ...row, id: String(row.id) })),
     statuses: metadata.statuses?.length ? metadata.statuses : developerSkillStatuses,
     filter_skill_classes: (metadata.filter_skill_classes ?? metadata.skill_classes).map(row => ({ ...row, id: String(row.id) })) }

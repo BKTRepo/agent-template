@@ -6,6 +6,31 @@ import { getCatalogMetadata, getCatalogClass, listCatalogSkills, getCatalogSkill
 import { runRealtimeDebug, restoreRealtimeDebug } from '../src/api/realtimeDebug.ts'
 
 const success = data => Response.json({ status: 'success', data })
+
+test('应用查询降级时保留大类阶段及技能查询，恢复后返回新应用选项', async () => {
+  for (const status of ['unavailable', 'cached', 'ready']) {
+    await mocked(async url => {
+      if (url.pathname.endsWith('get-metadata')) return success({
+        skill_classes: [{ id: 7, name: 'Class', is_enabled: true, description: '' }],
+        test_stages: [{ id: 2, name: '测试设计' }], maintainers: [],
+        applications: status === 'unavailable' ? [] : [{ id: 'APP', name: '应用' }],
+        applications_status: status, applications_message: status === 'ready' ? '' : '应用列表暂不可用',
+      })
+      assert.equal(url.pathname, '/skills/catalog/list-skills')
+      assert.equal(url.searchParams.get('application'), 'APP')
+      return success({ items: [row()], total: 1, pages: 1, page: 1 })
+    }, async () => {
+      const metadata = await getCatalogMetadata()
+      assert.equal(metadata.applications_status, status)
+      assert.equal(metadata.skill_classes[0].id, '7')
+      assert.equal(metadata.test_stages[0].id, '2')
+      assert.equal(metadata.applications.length, status === 'unavailable' ? 0 : 1)
+      const result = await listCatalogSkills({ name: '', classId: '7', system: 'APP', maintainer: '' })
+      assert.equal(result.items[0].id, '101')
+      assert.deepEqual(result.items[0].applicationIds, ['*'])
+    })
+  }
+})
 const row = changes => ({ id: 101, name: '真实发布实现', class_id: 7, application_ids: ['*'],
   description: '描述', instructions: '发布指令', technical_name: 'published-skill', resource_ids: [],
   resource_usage: '', compatibility: '', knowledge_bases: [], uploaded_resources: [], current_revision: 3,

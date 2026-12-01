@@ -40,7 +40,7 @@ async function readPage(requestedPage: number, silent: boolean, filters: Develop
       silent ? Promise.resolve(undefined) : getDeveloperMetadata(),
     ])
     if (!current()) return
-    if (metadata) setApplicationCatalog(metadata.applications)
+    if (metadata && metadata.applications_status !== 'unavailable') setApplicationCatalog(metadata.applications)
     useDeveloperStore.setState({ implementations: result.items, page: result.page, pageSize: result.pageSize,
       total: result.total, pages: Math.max(1, result.pages),
       filters,
@@ -68,7 +68,7 @@ export const useDeveloperStore = create<DeveloperState>((set) => ({
     const account = useAuthStore.getState().session?.token, sequence = ++metadataSequence
     const metadata = await getDeveloperMetadata()
     if (sequence !== metadataSequence || account !== useAuthStore.getState().session?.token) return
-    setApplicationCatalog(metadata.applications)
+    if (metadata.applications_status !== 'unavailable') setApplicationCatalog(metadata.applications)
     useDeveloperStore.setState({ skillClasses: metadata.skill_classes, applications: metadata.applications,
       resourceCategories: metadata.resource_categories ?? [], filterSkillClasses: metadata.filter_skill_classes ?? metadata.skill_classes,
       statuses: metadata.statuses ?? [] })

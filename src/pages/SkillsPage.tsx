@@ -1,3 +1,4 @@
+import ApplicationSelect from '@/components/developer/ApplicationSelect'
 import { useAssistantPageObject } from '@/stores/assistantContextStore'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import SkillCatalogGroup from '@/components/skills/SkillCatalogGroup'
@@ -89,7 +90,7 @@ export default function SkillsPage() {
       <input aria-label="技能名称模糊搜索" placeholder="名称模糊搜索" value={filters.name} onChange={event => setFilters(previous => ({ ...previous, name: event.target.value }))} />
       <ClearableSelect label="测试阶段" value={filters.testStageId} options={options.stages} placeholder="测试阶段" onChange={value => setFilters(previous => ({ ...previous, testStageId: value }))} />
       <ClearableSelect label="技能大类" value={filters.classId} options={options.classes} placeholder="技能大类" onChange={value => setFilters(previous => ({ ...previous, classId: value }))} />
-      <SearchSelect label="筛选所属应用" value={filters.system} options={metadata.applications.filter(row => row.id !== '*')} placeholder="应用" onChange={value => setFilters(previous => ({ ...previous, system: value }))} />
+      <ApplicationSelect label="筛选所属应用" value={filters.system} options={metadata.applications.filter(row => row.id !== '*')} layout="stacked" placeholder="应用" onChange={value => setFilters(previous => ({ ...previous, system: value }))} />
       <SearchSelect label="维护人" value={filters.maintainer} options={options.maintainers} placeholder="维护人" onChange={value => setFilters(previous => ({ ...previous, maintainer: value }))} />
       <button className="button primary" disabled={loading}>搜索</button><button type="button" className="button" disabled={loading} onClick={() => { setFilters(emptyFilters); applyFilters(emptyFilters) }}>重置</button>
     </form>

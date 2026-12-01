@@ -1,4 +1,5 @@
 import { authFetch } from './authFetch'
+import { applicationRequestContext, publishApplicationDirectory } from '@/stores/applicationDirectoryStore'
 import { request, toImplementation, type ServerSkill, type DeveloperCatalogOption } from './developerCenter'
 import { useAuthStore } from '@/stores/authStore'
 import { downloadBlob } from '@/lib/resourceStorage'
@@ -8,12 +9,14 @@ import type { Implementation, SkillBuild } from '@/types/developer'
 export interface CatalogClass extends DeveloperCatalogOption { is_enabled: boolean; description: string }
 export interface ClassDefinition extends CatalogClass { input_description?: string; output_description?: string; input_schema: Record<string, unknown> | null; output_schema: Record<string, unknown> | null; template: string | null }
 export interface CatalogFilters { name: string; classId: string; system: string; maintainer: string; testStageId?: string }
-export interface CatalogMetadata { skill_classes: CatalogClass[]; applications: DeveloperCatalogOption[]; maintainers: DeveloperCatalogOption[]; test_stages?: DeveloperCatalogOption[]; filter_relations?: { class_id: string; maintainer: string }[] }
+export interface CatalogMetadata { skill_classes: CatalogClass[]; applications: DeveloperCatalogOption[]; applications_status?: 'ready' | 'cached' | 'unavailable'; applications_message?: string; maintainers: DeveloperCatalogOption[]; test_stages?: DeveloperCatalogOption[]; filter_relations?: { class_id: string; maintainer: string }[] }
 interface CatalogRow extends ServerSkill { maintainer_id: string; maintainer_name: string; call_count: number | null; download_count: number | null }
 const map = (row: CatalogRow): Implementation => ({ ...toImplementation({ ...row, resource_ids: row.resource_ids ?? [], instructions: row.instructions ?? '', technical_name: row.technical_name ?? '' }), catalog: true,
   maintainerId: row.maintainer_id, maintainerName: row.maintainer_name, callCount: row.call_count, downloadCount: row.download_count })
 export async function getCatalogMetadata(signal?: AbortSignal): Promise<CatalogMetadata> {
+  const context = applicationRequestContext()
   const result = await request<CatalogMetadata>('/skills/catalog/get-metadata', { signal })
+  publishApplicationDirectory(result, context)
   return { ...result, skill_classes: result.skill_classes.map(row => ({ ...row, id: String(row.id) })),
     test_stages: result.test_stages?.map(row => ({ ...row, id: String(row.id) })),
     filter_relations: result.filter_relations?.map(row => ({ ...row, class_id: String(row.class_id) })) }

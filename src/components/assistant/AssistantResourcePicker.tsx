@@ -1,3 +1,4 @@
+import ApplicationSelect from '@/components/developer/ApplicationSelect'
 import { useEffect, useState } from 'react'
 import Dialog from '@/components/developer/Dialog'
 import SearchSelect from '@/components/developer/SearchSelect'
@@ -58,7 +59,7 @@ export default function AssistantResourcePicker({ kind, selected, busy, onSkill,
       <input aria-label={kind === 'skills' ? '助手技能名称搜索' : '助手知识库名称搜索'} placeholder="名称模糊搜索" value={filters.name} onChange={event => setFilters({ ...filters, name: event.target.value })} />
       {kind === 'skills' && <ClearableSelect label="助手测试阶段" value={filters.testStageId} options={options.stages} placeholder="测试阶段" onChange={value => setFilters(previous => ({ ...previous, testStageId: value }))} />}
       {kind === 'skills' && <ClearableSelect label="助手技能大类" value={filters.classId} options={options.classes} placeholder="技能大类" onChange={value => setFilters(previous => ({ ...previous, classId: value }))} />}
-      <SearchSelect label="助手所属应用" value={filters.application} options={metadata?.applications ?? []} placeholder="应用" onChange={application => setFilters({ ...filters, application })} />
+      <ApplicationSelect allowAll label="助手所属应用" value={filters.application} options={metadata?.applications ?? []} placeholder="应用" onChange={application => setFilters({ ...filters, application })} />
       {kind === 'skills' && <SearchSelect label="助手维护人" value={filters.maintainer} options={options.maintainers} placeholder="维护人" onChange={maintainer => setFilters({ ...filters, maintainer })} />}
       {kind === 'knowledge' && <input aria-label="知识库维护人搜索" placeholder="维护人" value={filters.maintainer} onChange={event => setFilters({ ...filters, maintainer: event.target.value })} />}
       <button className="button primary" disabled={blocked}>搜索</button><button type="button" className="button" disabled={blocked} onClick={() => search(true)}>重置</button>
