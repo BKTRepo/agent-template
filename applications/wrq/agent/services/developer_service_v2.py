@@ -9,6 +9,7 @@ from applications.wrq.agent.models.agent_model import (
     ResourceCategory, SkillResourceBinding, SkillDebugRun, SkillPublication)
 from applications.wrq.agent.skill_names import normalized_skill_name
 from applications.wrq.catalog import application_options
+from applications.wrq.platform_catalog import application_catalog_display
 from applications.wrq.auth import user_login_name
 from applications.wrq.markdown_storage import write_markdown, read_markdown, discard_markdown
 from applications.wrq.sandbox import SandboxResults
@@ -102,7 +103,7 @@ class DeveloperSkillCrud:
         return {'skill_classes':await class_options(), 'test_stages':await stage_options(),
                 'filter_skill_classes':await class_options(available_only=False),
                 'statuses':[{'id':key,'name':name} for key,name in STATUS_TEXT.items()],
-                'applications':await application_options(), 'resource_categories':categories,
+                **(await application_catalog_display(include_all=True, loader=application_options)), 'resource_categories':categories,
                 'source_types':categories}  # 旧前端响应键兼容；值仍只是用途，不是来源。
 
     async def get(self, skill_id, user, db=None):

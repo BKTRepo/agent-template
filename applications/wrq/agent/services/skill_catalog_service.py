@@ -14,6 +14,7 @@ from applications.wrq.agent.services.skill_package_service import SkillPackageSe
 from applications.wrq.agent.services.skill_package_builder import SkillPackageError
 from applications.wrq.agent.services.published_skill_version import display_skill_version
 from applications.wrq.catalog import application_options
+from applications.wrq.platform_catalog import application_catalog_display
 from applications.wrq.markdown_storage import read_markdown
 from applications.wrq.agent.services.skill_knowledge_scope import visible_skill_knowledge
 
@@ -78,7 +79,8 @@ class SkillCatalogService:
         # 零实现大类仍参与阶段/大类联动，但不虚构维护人；关系取发布表单，不取编辑中的分类。
         represented = {class_id for class_id, _ in relations}
         relations.update((class_id, '') for class_id in class_ids - represented)
-        return {'skill_classes': classes, 'test_stages': await stage_options(), 'applications': await application_options(),
+        directory = await application_catalog_display(include_all=True, loader=application_options)
+        return {'skill_classes': classes, 'test_stages': await stage_options(), **directory,
                 'maintainers': [{'id': name, 'name': name} for name in sorted({name for _, name in relations if name})],
                 'filter_relations': [{'class_id': class_id, 'maintainer': maintainer} for class_id, maintainer in sorted(relations)]}
 

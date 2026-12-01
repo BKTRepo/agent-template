@@ -7,6 +7,7 @@ from applications.wrq.http import WrqRoute
 from applications.wrq.agent.services.skill_catalog_service import SkillCatalogService
 from applications.wrq.agent.schemas.api_request_schema import CatalogTestRequest
 from applications.wrq.agent.services.developer_skill_crud import DeveloperError
+from applications.wrq.platform_catalog import application_catalog_display
 from core.responses import SuccessResponse
 
 skill_catalog = APIRouter(route_class=WrqRoute)
@@ -36,6 +37,11 @@ def success(data):
 @skill_catalog.get('/catalog/get-metadata', summary='技能中心-查询大类、应用及维护人筛选项')
 async def metadata(current_user=DependAuth):
     return success(await catalog.metadata())
+
+
+@skill_catalog.get('/catalog/get-applications', summary='应用选择框-查询或主动刷新共享应用目录')
+async def applications(refresh: bool = Query(False), current_user=DependAuth):
+    return success(await application_catalog_display(include_all=True, force_refresh=refresh))
 
 
 @skill_catalog.get('/catalog/get-class', summary='技能中心-查询技能大类定义及模板')

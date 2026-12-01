@@ -272,7 +272,7 @@ class ProjectConfig(BaseSettings):
     SKILL_IMPORT_CLEANUP_SECONDS: int = Field(default=300, ge=10)
     APPLICATION_CATALOG_MODE: Literal["mock", "remote"] = "mock"
     APPLICATION_CATALOG_URL: str = "http://10.240.105.84:9999/selfTest/queryAllApplication"
-    APPLICATION_CATALOG_CACHE_SECONDS: int = Field(default=60, ge=0)
+    APPLICATION_CATALOG_CACHE_SECONDS: int = Field(default=3600, ge=0)
     KNOWLEDGE_PDF_DOCLING: bool = False
     KNOWLEDGE_RAG_ENV_FILE: str = ""
     # 正式默认走持久 Celery；inline 仅用于隔离测试和单机演示。

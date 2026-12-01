@@ -2,6 +2,22 @@
 
 ## 技能中心筛选联动
 
+应用目录的页面查询统一支持局部降级：`applications_status` 为 `ready`（正常）、
+`cached`（主动刷新失败，仍有未过期缓存）、`unavailable`（无有效缓存，应用列表为空）。
+`applications_message` 在异常状态统一为“应用列表暂不可用”。技能中心、开发者中心及知识库的
+元数据接口继续返回大类、阶段、维护人、资源分类或标签，不因应用目录故障整包失败。
+
+新增 `GET /skills/catalog/get-applications?refresh=false`，使用现有平台认证，返回同一应用目录状态。
+`refresh=true` 绕过缓存主动请求上游；成功时更新选项和过期时间，失败时不覆盖或续期原缓存。
+前端各应用选择入口复用灰色、普通字重的刷新图标和“重试”按钮，保留当前选择、输入及已有关联。
+窄筛选栏的提示放在框下；编辑表单等空间充足处放在框右侧。重试不重新加载整个业务列表。
+
+缓存复用项目 Redis（`REDIS_URL` 或现有 Redis 参数），键前缀 `wrq:application-catalog:v1:`，
+按目录模式及接口地址摘要隔离，多进程共享。`APPLICATION_CATALOG_CACHE_SECONDS` 默认 3600 秒，
+Redis `SET EX` 在上游查询并校验成功后原子更新数据和 TTL；读取缓存与请求失败均不续期。
+一小时后不再使用旧数据，不设置额外陈旧数据保留期。Redis 不可用时尝试直接查询上游；
+进程内备用缓存同样受一小时有效期限制。保存及应用合法性校验沿用严格查询，不使用降级结果。
+
 `GET /skills/catalog/get-metadata` 保留原大类、阶段、应用和维护人字典，并新增
 `filter_relations: [{class_id, maintainer}]`。关系按当前已上线实现的发布表单生成，
 维护人沿用最近修改人为空时回退创建人的口径，不使用当前草稿所属大类。
@@ -177,7 +193,7 @@ Content-Type: application/json
 前端显示 subApplicationName，保存 subApplicationIdentify；不会保存数字 subApplicationId 或显示名称。
 切换 APPLICATION_CATALOG_MODE=remote 后，后端 POST APPLICATION_CATALOG_URL，JSON 请求体为 {}，
 默认地址 http://10.240.105.84:9999/selfTest/queryAllApplication。retCd 必须为 000000；失败不会静默回退 mock。
-APPLICATION_CATALOG_CACHE_SECONDS 默认 60 秒。原 WRQ_PORTAL_APPLICATIONS_URL/PLATFORM_APPLICATIONS 配置不再作为目录来源。
+APPLICATION_CATALOG_CACHE_SECONDS 默认 3600 秒（1 小时）。原 WRQ_PORTAL_APPLICATIONS_URL/PLATFORM_APPLICATIONS 配置不再作为目录来源。
 
 - GET /knowledge-bases/applications：具体应用目录；技能目录另保留 *（全应用适用）。
 - GET /knowledge-bases/get-form-metadata：返回 applications 及已启用 tags。

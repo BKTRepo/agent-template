@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.datastructures import UploadFile as StarletteUploadFile
 from starlette.responses import FileResponse
 from applications.wrq.platform_catalog import application_catalog as load_applications
+from applications.wrq.platform_catalog import application_catalog_display
 
 from applications.wrq.validation_errors import ValidationResponseRoute, validation_issues
 from applications.knowledge_base.models.knowledge_base_model import DocumentChunk
@@ -81,7 +82,7 @@ async def application_catalog(current_user: User = DependAuth):
 @knowledge.get('/get-form-metadata', summary='知识库-查询应用目录和已启用标签配置')
 async def form_metadata(current_user: User = DependAuth):
     from applications.knowledge_base.services.tag_catalog import tag_options
-    return SuccessResponse(data={'applications': await load_applications(), 'tags': await tag_options()})
+    return SuccessResponse(data={**(await application_catalog_display(loader=load_applications)), 'tags': await tag_options()})
 
 
 class TagSave(BaseModel):
