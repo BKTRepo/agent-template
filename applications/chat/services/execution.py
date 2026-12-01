@@ -43,7 +43,7 @@ def sandbox_command(name, sandbox, input_dir, output_dir, environment):
                '--pids-limit', '128', '--memory', '1g', '--memory-swap', '1g', '--cpus', '1',
                '--network', os.environ.get('PLATFORM_SANDBOX_NETWORK', 'bridge'),
                '--tmpfs', '/tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777',
-               '--tmpfs', '/work:rw,exec,nosuid,nodev,size=256m,mode=1777',
+               '--tmpfs', '/work:rw,exec,nosuid,nodev,size=256m,uid=65534,gid=65534,mode=0700',
                '--mount', f'type=bind,src={docker_source(sandbox)},dst=/skill,readonly',
                '--mount', f'type=bind,src={docker_source(input_dir)},dst=/input,readonly',
                '--mount', f'type=bind,src={docker_source(output_dir)},dst=/output',
