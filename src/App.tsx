@@ -41,6 +41,7 @@ function useIdleLogout(token: string | undefined) {
     const key = `platform-idle:${session?.userId || session?.username || 'user'}`
     let finished = false
     let lastWrite = 0
+    let loggedOutElsewhere = false
     const readLast = () => Number(localStorage.getItem(key)) || Date.now()
     const initial = localStorage.getItem(key)
     if (!initial) localStorage.setItem(key, String(Date.now()))
@@ -59,26 +60,26 @@ function useIdleLogout(token: string | undefined) {
         window.location.replace(IAM_LOGIN_URL)
       }
     }
-    const check = () => { if (Date.now() - readLast() >= IDLE_LIMIT_MS) void logout() }
     const activity = (event: Event) => {
       if (!event.isTrusted || finished) return
       const now = Date.now()
-      if (now - readLast() >= IDLE_LIMIT_MS) { void logout(); return }
+      if (loggedOutElsewhere || now - readLast() >= IDLE_LIMIT_MS) {
+        if (event.type === 'pointerdown') {
+          event.preventDefault()
+          event.stopImmediatePropagation()
+          void logout()
+        }
+        return
+      }
       if (now - lastWrite >= 1000) { localStorage.setItem(key, String(now)); lastWrite = now }
     }
     const events = ['pointerdown', 'pointermove', 'keydown', 'scroll', 'touchstart'] as const
-    events.forEach(name => window.addEventListener(name, activity, { passive: true }))
-    const onStorage = (event: StorageEvent) => { if (event.key === key && event.oldValue && event.newValue === null) void logout() }
+    events.forEach(name => window.addEventListener(name, activity, { capture: true, passive: name !== 'pointerdown' }))
+    const onStorage = (event: StorageEvent) => { if (event.key === key && event.oldValue && event.newValue === null) loggedOutElsewhere = true }
     window.addEventListener('storage', onStorage)
-    const onVisible = () => { if (document.visibilityState === 'visible') check() }
-    document.addEventListener('visibilitychange', onVisible)
-    const timer = window.setInterval(check, 1000)
-    check()
     return () => {
-      window.clearInterval(timer)
       window.removeEventListener('storage', onStorage)
-      document.removeEventListener('visibilitychange', onVisible)
-      events.forEach(name => window.removeEventListener(name, activity))
+      events.forEach(name => window.removeEventListener(name, activity, true))
     }
   }, [token])
 }
