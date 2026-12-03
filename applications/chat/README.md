@@ -36,7 +36,7 @@ CHAT_DEFAULT_MODEL=deepseek
 
 ## 技能执行与依赖源
 
-每次对话执行使用一次性 Docker 容器。运行用户为 `65534`，根文件系统、会话输入和已发布技能资源为只读，容器使用独立的临时工作目录 `/work`，将最终交付文件写入本次任务专用的 `/output`。容器受 CPU、内存、进程数和执行时限约束。`CHAT_SANDBOX_TIMEOUT_SECONDS` 默认为 900 秒。任务结束后清理容器和临时文件。
+每次对话执行使用一次性 Docker 容器。运行用户为 `65534`，根文件系统、会话输入和已发布技能资源为只读，容器使用独立的临时工作目录 `/work`，将最终交付文件写入本次任务专用的 `/output`。容器受 CPU、内存、进程数和执行时限约束。`CHAT_SANDBOX_TIMEOUT_SECONDS` 默认为 7200 秒（2 小时）。任务结束后清理容器和临时文件。
 
 在部署的 `.env` 中填写 `CHAT_PIP_INDEX_URL` 和 `CHAT_NPM_REGISTRY`。两者分别传入对话容器作为 `PIP_INDEX_URL` 和 `NPM_CONFIG_REGISTRY`。pip 源应使用 PyPI Simple API 地址，例如 `https://pypi.intranet.example/simple`。npm 源使用仓库地址，例如 `https://npm.intranet.example/`。省略时使用包管理器默认配置。使用经批准的 HTTP pip 源时，可以另外通过 `CHAT_PIP_TRUSTED_HOST` 填写该源的主机名或 `主机名:端口`。请使用 Docker 对话网络可访问且无需在 URL 中保存密码的地址。
 
