@@ -48,5 +48,10 @@ class TaskInput(BaseModel):
     task_id: int = Field(gt=0)
 
 
+class ClarificationInput(TaskInput):
+    request_id: str = Field(min_length=32, max_length=32)
+    answers: dict[str, str]
+
+
 class ArtifactInput(BaseModel):
     artifact_id: int = Field(gt=0)

@@ -4,7 +4,9 @@ import asyncio
 import json
 import shutil
 import socket
+import time
 from pydantic import ValidationError
+from redis.exceptions import RedisError
 from applications.chat.schemas.chat_schema import PageContext
 from applications.chat.services.page_context import resolve_page_context, request_snapshots
 from datetime import datetime
@@ -17,7 +19,7 @@ from tortoise.transactions import in_transaction
 from applications.chat.models.chat_model import (ChatArtifact, ChatArtifactCount, ChatConversation, ChatFeedback,
                                                 ChatMessage, ChatSkillCall, ChatTask)
 from applications.chat.schemas.chat_schema import (ConversationCreate, ConversationFavorite, ConversationId,
-                                                   ArtifactInput, ConversationRename, ConversationResources, FeedbackInput, SendInput, TaskInput)
+                                                   ArtifactInput, ClarificationInput, ConversationRename, ConversationResources, FeedbackInput, SendInput, TaskInput)
 from applications.chat.services.chat_service import (clear_conversation, conversation_data,
                                                      require_conversation, validate_resources)
 from applications.chat.services.attachments import save_uploads, task_upload_dir, retain_task_uploads, copy_retry_uploads
@@ -293,6 +295,7 @@ async def submit_message(conversation_id, content, selected_model, user, directo
     if not content and not directory:
         raise HTTPException(400, '消息和附件不能同时为空')
     adopted = None
+    auto_title = None
     try:
         page_context = await resolve_page_context(context, user)
         source_snapshot = None
@@ -324,6 +327,7 @@ async def submit_message(conversation_id, content, selected_model, user, directo
                 model_environment(model)
             except RuntimeError as exc:
                 raise HTTPException(400, str(exc)) from exc
+            first_message = not await ChatMessage.filter(conversation_id=conversation.id, role='user').using_db(conn).exists()
             message = await ChatMessage.create(conversation_id=conversation.id, generation=conversation.generation,
                                                role='user', using_db=conn)
             assistant = await ChatMessage.create(conversation_id=conversation.id, generation=conversation.generation,
@@ -338,6 +342,10 @@ async def submit_message(conversation_id, content, selected_model, user, directo
             snapshot = source_snapshot or {'context': page_context, 'skills': list(conversation.skills or []),
                                             'knowledge_bases': list(conversation.knowledge_bases or [])}
             snapshot = {**snapshot, 'attachments': [file.name for file in directory.glob('*/*')] if directory else []}
+            if first_message and conversation.title in ('新对话', '新会话'):
+                from applications.chat.services.titles import fallback_title
+                auto_title = fallback_title(content, snapshot['attachments'])
+                conversation.title = auto_title
             from applications.wrq.models.overview_event_model import OverviewEvent
             await OverviewEvent.get_or_create(event_key=f'chat:{task.id}', using_db=conn, defaults={'kind': 'chat_request', 'occurred_at': datetime.now(), 'operator_login_name': user.username, 'data': {'task_id': task.id, 'user_id': user.id, 'username': user.alias or user.username}})
             await write_history_events(user.id, conversation.id, [{'type': 'request_snapshot',
@@ -348,7 +356,7 @@ async def submit_message(conversation_id, content, selected_model, user, directo
                     raise RuntimeError('附件临时目录冲突')
                 directory.rename(target)
                 adopted = target
-            await conversation.save(using_db=conn, update_fields=['updated_time'])
+            await conversation.save(using_db=conn, update_fields=['title', 'updated_time'] if auto_title else ['updated_time'])
     except BaseException:
         if adopted and adopted.exists():
             shutil.rmtree(adopted, ignore_errors=True)
@@ -357,6 +365,10 @@ async def submit_message(conversation_id, content, selected_model, user, directo
         if directory and directory.exists():
             shutil.rmtree(directory, ignore_errors=True)
     start_task(task.id)
+    if auto_title:
+        from applications.chat.services.titles import start_title_task
+        start_title_task(conversation.id, user.id, conversation.generation, auto_title, conversation.updated_time,
+                         model, content, snapshot['attachments'])
     schedule_history(user.id, conversation.id)
     return SuccessResponse(data={'task_id': task.id, 'message_id': assistant.id, 'status': task.status})
 
@@ -370,6 +382,7 @@ async def require_task(task_id, user):
 
 
 async def task_data(task, contents=None):
+    from applications.chat.services.clarification import pending
     message = await ChatMessage.get_or_none(id=task.assistant_message_id)
     conversation = await ChatConversation.get(id=task.conversation_id)
     if contents is None:
@@ -377,9 +390,19 @@ async def task_data(task, contents=None):
     duration = None
     if task.started_at and task.finished_at:
         duration = max(0, round((task.finished_at - task.started_at).total_seconds() * 1000))
+    clarification_available = True
+    try:
+        clarification = await pending(task.id) if task.status == 'running' else None
+    except RedisError:
+        clarification = None
+        clarification_available = False
+    # Timestamp the snapshot immediately after the Redis read, before slower artifact queries.
+    clarification_observed_at = str(time.time_ns())
     return {'task_id': task.id, 'status': task.status, 'message_id': task.assistant_message_id,
             'content': contents.get(message.id, '') if message else '', 'model': task.model,
             'error': task.error, 'duration_ms': duration,
+            'clarification': clarification, 'clarification_observed_at': clarification_observed_at,
+            'clarification_available': clarification_available,
             'artifacts': [artifact_reference(item) for item in
                 await ChatArtifact.filter(task_id=task.id).order_by('id')] if task.status == 'success' else []}
 
@@ -387,6 +410,21 @@ async def task_data(task, contents=None):
 @chat_router.get('/task', summary='悬浮窗-任务状态')
 async def task_status(task_id: int = Query(gt=0), user: User = DependAuth):
     return SuccessResponse(data=await task_data(await require_task(task_id, user)))
+
+
+@chat_router.post('/clarification', summary='悬浮窗-回答澄清问题')
+async def answer_clarification(body: ClarificationInput, user: User = DependAuth):
+    from applications.chat.services.clarification import submit
+    task = await require_task(body.task_id, user)
+    if task.status != 'running':
+        raise HTTPException(409, '任务已结束，无法提交回答')
+    try:
+        accepted = await submit(task.id, body.request_id, body.answers)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if not accepted:
+        raise HTTPException(409, '澄清问题已回答或已失效')
+    return SuccessResponse(data={'accepted': True})
 
 
 @chat_router.get('/events', summary='悬浮窗-流式对话')

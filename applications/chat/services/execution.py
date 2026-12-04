@@ -147,7 +147,7 @@ def stage_skill_packages(packages, input_dir):
                     shutil.copyfileobj(src, dst)
 
 
-async def _read_events(process, task, assistant_id, skill_ids, user_id):
+async def _read_events(process, task, assistant_id, skill_ids, user_id, task_timeout=None):
     result, response, last_flush = None, '', 0.0
     while line := await process.stdout.readline():
         raw = line.decode('utf-8', errors='replace').strip()
@@ -186,6 +186,33 @@ async def _read_events(process, task, assistant_id, skill_ids, user_id):
                     raise RuntimeError('技能调用标识冲突')
                 process.stdin.write((json.dumps({'call_id': call_id}) + '\n').encode())
                 await process.stdin.drain()
+        elif event.get('type') == 'clarification':
+            from applications.chat.services import clarification
+            call_id = event.get('call_id')
+            if not isinstance(call_id, str) or len(call_id) != 32:
+                raise RuntimeError('澄清请求标识无效')
+            await clarification.publish(task.id, call_id, event.get('questions'))
+            loop = asyncio.get_running_loop()
+            remaining = max(0, task_timeout.when() - loop.time()) if task_timeout and task_timeout.when() else None
+            if task_timeout:
+                task_timeout.reschedule(None)
+            try:
+                async with asyncio.timeout(clarification.WAIT_SECONDS):
+                    while True:
+                        if process.returncode is not None or not await ChatTask.filter(id=task.id, status='running').exists():
+                            raise RuntimeError('任务已停止')
+                        answers = await clarification.read_answer(task.id)
+                        if answers is not None:
+                            break
+                        await asyncio.sleep(0.5)
+                process.stdin.write((json.dumps({'call_id': call_id, 'answers': answers}, ensure_ascii=False) + '\n').encode())
+                await process.stdin.drain()
+            except TimeoutError:
+                raise RuntimeError('等待澄清回答超时，请重新发起任务') from None
+            finally:
+                await clarification.clear(task.id)
+                if task_timeout and remaining is not None:
+                    task_timeout.reschedule(loop.time() + remaining)
         elif event.get('type') == 'result':
             result = event.get('text') or response
             if not isinstance(result, str) or len(result) > 500000:
@@ -386,9 +413,9 @@ async def execute_task(task_id):
             limit=4 * 1024 * 1024)
         watcher = asyncio.create_task(_watch_cancel(process, task.id, name))
         try:
-            async with asyncio.timeout(PROJECT_CONFIG.CHAT_SANDBOX_TIMEOUT_SECONDS):
+            async with asyncio.timeout(PROJECT_CONFIG.CHAT_SANDBOX_TIMEOUT_SECONDS) as task_timeout:
                 answer = await _read_events(process, task, task.assistant_message_id,
-                                            {s['id'] for s in request['skills']}, conversation.user_id)
+                                            {s['id'] for s in request['skills']}, conversation.user_id, task_timeout)
                 returncode = await process.wait()
         except TimeoutError:
             raise RuntimeError('对话容器执行超时，请缩小任务范围后重试') from None

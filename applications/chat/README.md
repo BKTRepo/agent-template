@@ -38,6 +38,8 @@ CHAT_DEFAULT_MODEL=deepseek
 
 每次对话执行使用一次性 Docker 容器。运行用户为 `65534`，根文件系统、会话输入和已发布技能资源为只读，容器使用独立的临时工作目录 `/work`，将最终交付文件写入本次任务专用的 `/output`。容器受 CPU、内存、进程数和执行时限约束。`CHAT_SANDBOX_TIMEOUT_SECONDS` 默认为 900 秒。任务结束后清理容器和临时文件。
 
+模型可通过 `AskUserQuestion` 询问澄清问题。待回答问题临时存储在 Redis，可在页面刷新后恢复；回答最长等待 30 分钟，等待期间暂停任务执行计时。该功能需要 Redis 可用，也需要所选模型及网关支持工具调用。
+
 平台会收集 `/output` 及其子目录中的普通文件，整次任务最多 20 个文件，单个文件不超过 20 MB。交付清单 `/output/_artifacts.json` 的 `file_name` 使用相对于 `/output` 的路径，例如 `项目名/测试用例.xlsx`。中间文件保存在 `/work`。
 
 在部署的 `.env` 中填写 `CHAT_PIP_INDEX_URL` 和 `CHAT_NPM_REGISTRY`。两者分别传入对话容器作为 `PIP_INDEX_URL` 和 `NPM_CONFIG_REGISTRY`。pip 源应使用 PyPI Simple API 地址，例如 `https://pypi.intranet.example/simple`。npm 源使用仓库地址，例如 `https://npm.intranet.example/`。省略时使用包管理器默认配置。使用经批准的 HTTP pip 源时，可以另外通过 `CHAT_PIP_TRUSTED_HOST` 填写该源的主机名或 `主机名:端口`。请使用 Docker 对话网络可访问且无需在 URL 中保存密码的地址。
@@ -67,6 +69,7 @@ CHAT_DEFAULT_MODEL=deepseek
 | POST `/chat/send-with-files` | multipart：`conversation_id`、`content`、可选 `model`、`files`（多文件） | 发送消息和本次任务临时附件，允许只发附件。 |
 | GET `/chat/task` | `task_id` | 查询任务状态、当前回复和完成耗时。 |
 | GET `/chat/events` | `task_id` | SSE 返回任务状态及目前完整回复；前端按返回内容替换，不要拼接。 |
+| POST `/chat/clarification` | `task_id`、`request_id`、`answers` | 回答当前用户任务的澄清问题；问题内容由任务状态的 `clarification` 返回。 |
 | POST `/chat/stop` | `task_id` | 停止生成。 |
 | POST `/chat/retry` | `task_id` | 重试已结束任务，保留旧回复并复用有效期内的原附件。 |
 | POST `/chat/retry-with-files` | multipart：`task_id`、`files`（多文件） | 重新上传附件并重试最新的已结束任务。 |
