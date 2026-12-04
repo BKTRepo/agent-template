@@ -52,7 +52,6 @@ async def technical_test_login(body: TechnicalTestLogin):
                 'password': get_password_hash('qaz1QAZ!'),
                 'alias': directory_user.name or login_name,
                 'email': directory_user.email or '',
-                'phone': directory_user.phone,
                 'is_active': True,
                 'is_superuser': False,
             })

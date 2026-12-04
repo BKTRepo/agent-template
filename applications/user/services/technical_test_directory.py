@@ -16,7 +16,6 @@ class DirectoryUser:
     login_name: str
     name: str | None
     email: str | None
-    phone: str | None
 
 
 def _optional_text(value: object, maximum: int) -> str | None:
@@ -54,4 +53,4 @@ async def find_active_user(login_name: str, *, client: httpx.AsyncClient | None 
     if not isinstance(data, dict) or data.get('loginName') != login_name or str(data.get('state', '')) != '1':
         raise DirectoryLookupError('人员目录返回的工号或状态不匹配')
     return DirectoryUser(login_name=login_name, name=_optional_text(data.get('username'), 64),
-                         email=_optional_text(data.get('email'), 64), phone=_optional_text(data.get('telPhone'), 20))
+                         email=_optional_text(data.get('email'), 64))
