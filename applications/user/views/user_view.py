@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 import traceback
 
-from fastapi import APIRouter, Body, Query, Depends
+from fastapi import APIRouter, Body, Query, Depends, HTTPException
 from tortoise.expressions import Q
 
 from applications.user.dependencies import get_user_crud
@@ -38,6 +38,8 @@ async def create_user(
         return SuccessResponse(data=data)
     except DataAlreadyExistsException as e:
         return DataAlreadyExistsResponse(message=e.message)
+    except HTTPException:
+        raise
     except Exception as e:
         return FailureResponse(message=f"新增失败，异常描述:{e}")
 
