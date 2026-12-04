@@ -274,6 +274,45 @@ async def recover_stale_tasks():
                 await query.filter(error=STOP_REQUESTED).update(status='cancelled', error=None, finished_at=datetime.now())
 
 
+def _read_artifact_manifest(path: Path) -> dict[str, str]:
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > 65536:
+        return {}
+    try:
+        manifest = json.loads(path.read_text(encoding='utf-8'))
+        return {
+            entry['file_name']: entry['type'] for entry in manifest.get('artifacts', [])
+            if isinstance(entry, dict) and isinstance(entry.get('file_name'), str)
+            and entry.get('type') in ('test_case', 'other')
+        }
+    except (ValueError, AttributeError, TypeError):
+        return {}
+
+
+def _collect_artifact_files(output_dir: Path) -> list[tuple[Path, str | None]]:
+    files = []
+    manifest_types = {}
+    for directory, _, names in output_dir.walk(follow_symlinks=False):
+        relative_dir = directory.relative_to(output_dir)
+        if '_artifacts.json' in names:
+            for name, kind in _read_artifact_manifest(directory / '_artifacts.json').items():
+                # A declaration in the root manifest takes precedence over a nested manifest.
+                manifest_types.setdefault((relative_dir / name).as_posix(), kind)
+        for name in names:
+            path = directory / name
+            if name == '_artifacts.json' or path.is_symlink() or not path.is_file():
+                continue
+            if len(files) >= 20 or path.stat().st_size > 20 * 1024 * 1024:
+                raise RuntimeError('生成文件超过数量或大小限制')
+            files.append(path)
+
+    name_counts = Counter(path.name for path in files)
+    return [
+        (path, manifest_types.get(path.relative_to(output_dir).as_posix())
+         or (manifest_types.get(path.name) if name_counts[path.name] == 1 else None))
+        for path in files
+    ]
+
+
 def _generated_artifact_kind(file, declared_kind):
     name = file.stem.lower().replace('_', '').replace('-', '').replace(' ', '')
     case_expected = declared_kind == 'test_case' or (
@@ -355,25 +394,13 @@ async def execute_task(task_id):
             raise RuntimeError('对话容器执行超时，请缩小任务范围后重试') from None
         if returncode or answer is None:
             raise RuntimeError('模型容器未正常完成，请检查网关配置和容器日志')
-        manifest_types = {}
-        manifest_path = output_dir / '_artifacts.json'
-        if manifest_path.is_file() and not manifest_path.is_symlink() and manifest_path.stat().st_size <= 65536:
-            try:
-                manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
-                for entry in manifest.get('artifacts', []):
-                    if isinstance(entry, dict) and isinstance(entry.get('file_name'), str) and entry.get('type') in ('test_case', 'other'):
-                        manifest_types[entry['file_name']] = entry['type']
-            except (ValueError, AttributeError, TypeError):
-                pass
-        files = [p for p in output_dir.iterdir() if p.name != '_artifacts.json' and not p.is_symlink() and p.is_file()]
-        if len(files) > 20 or any(p.stat().st_size > 20 * 1024 * 1024 for p in files):
-            raise RuntimeError('生成文件超过数量或大小限制')
+        files = await asyncio.to_thread(_collect_artifact_files, output_dir)
         final_dir = artifact_root() / 'conversations' / conversation.id / str(task.generation) / str(task.id)
         final_dir.mkdir(parents=True, exist_ok=False)
         staged = []
-        for file in files:
+        for file, declared_kind in files:
             filename = file.name
-            kind = await asyncio.to_thread(_generated_artifact_kind, file, manifest_types.get(filename))
+            kind = await asyncio.to_thread(_generated_artifact_kind, file, declared_kind)
             suffix = file.suffix.lower()
             safe_name = uuid.uuid4().hex
             if len(os.fsencode(suffix)) <= 255 - len(safe_name):
