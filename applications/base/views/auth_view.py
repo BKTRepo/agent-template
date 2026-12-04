@@ -9,6 +9,7 @@ from tortoise.exceptions import IntegrityError
 from applications.base.schemas.token_schema import CredentialsSchema, JWTOut, JWTPayload
 from applications.user.dependencies import get_user_crud
 from applications.user.models.user_model import User
+from applications.user.services.cs_account_allowlist import require_allowed_account
 from applications.user.services.user_crud import UserCrud
 from configure import PROJECT_CONFIG
 from core.exceptions import NotFoundException, NoPermissionException
@@ -36,6 +37,7 @@ async def technical_test_login(body: TechnicalTestLogin):
     from applications.user.services.technical_test_directory import DirectoryLookupError, find_active_user
 
     login_name = body.loginName.strip()
+    await require_allowed_account(login_name)
     try:
         directory_user = await find_active_user(login_name)
     except ValueError as exc:

@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 import jwt
 from fastapi import Depends, Header, HTTPException
+from applications.user.services.cs_account_allowlist import require_allowed_account
 from configure import PROJECT_CONFIG
 from services import CTX_USER_ID
 
@@ -51,6 +52,7 @@ class AuthControl:
             if scheme.lower()=='bearer': token=value.strip()
         if not token: raise HTTPException(401,'请携带平台Token')
         identity=verify_token(token)
+        await require_allowed_account(user_login_name(identity))
         CTX_USER_ID.set(identity.id)
         return identity
 

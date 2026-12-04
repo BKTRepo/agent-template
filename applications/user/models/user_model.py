@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-from tortoise import fields
+from tortoise import fields, models
 
 from applications.base.services.scaffold import ScaffoldModel, TimestampMixin, MaintainMixin, StateModel
 
@@ -28,3 +28,10 @@ class User(ScaffoldModel, StateModel, TimestampMixin, MaintainMixin):
         unique_together = (
             ("alias", "email"),
         )
+
+
+class CsAccountAllowlist(models.Model):
+    username = fields.CharField(max_length=32, primary_key=True, description="大写工号")
+
+    class Meta:
+        table = "keenrobot_cs_account_allowlist"
