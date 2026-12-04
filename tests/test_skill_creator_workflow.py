@@ -1,0 +1,563 @@
+"""Creator integration tests use an isolated SQLite DB and temporary files only."""
+import asyncio
+import io
+import json
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import AsyncMock, patch
+import zipfile
+import httpx
+
+from fastapi import HTTPException
+from tortoise import Tortoise
+from tortoise.transactions import in_transaction
+from configure import PROJECT_CONFIG
+from applications.user.models.user_model import User
+from applications.chat.models.chat_model import ChatConversation, ChatMessage, ChatTask
+from applications.chat.models.creator_model import ChatUserQuestion, SkillCreatorPackage, SkillEvaluationReport, SkillOptimizationRecord
+from applications.chat.services import creator_service as creator
+from applications.chat.services.creator_storage import builtin_info, read_file
+from applications.chat.services import user_questions as questions
+from applications.chat.schemas.creator_schema import CreatorOpen, CreatorImport, QuestionAnswer, OptimizeInput
+from applications.wrq.agent.models.agent_model import Skill, SkillForm, SkillResourceBinding, ResourceCategory, DeveloperSkillClass, TestStage
+from applications.wrq.agent.services.developer_skill_crud import DeveloperSkillCrud, DeveloperError
+
+RAW = b'---\nname: creator-sample\ndescription: |\n  Test description\ncompatibility: Python 3\n---\n\n# Instructions\nRead [data](references/sample.txt).\n'
+
+
+def archive(raw=RAW, include_resource=True):
+    result = io.BytesIO()
+    with zipfile.ZipFile(result, 'w') as target:
+        target.writestr('creator-sample/SKILL.md', raw)
+        if include_resource:
+            target.writestr('creator-sample/references/sample.txt', b'example')
+    return result.getvalue()
+
+
+class CreatorWorkflowTests(unittest.IsolatedAsyncioTestCase):
+    async def test_package_preview_text_binary_and_file_ownership(self):
+        from fastapi import FastAPI
+        from services import DependAuth
+        from applications.chat.views.creator_view import creator_router
+        data=io.BytesIO(archive())
+        binary=b'\x89PNG\x00\x01'
+        with zipfile.ZipFile(data,'a') as target:target.writestr('creator-sample/assets/logo.png',binary)
+        row=await creator.register_package(self.task,data.getvalue(),self.user.id,{'mode':'create'})
+        app=FastAPI();app.include_router(creator_router,prefix='/skills/creator')
+        app.dependency_overrides[DependAuth.dependency]=lambda:self.user
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='http://test') as client:
+            args={'package_id':row.id,'file_key':'SKILL.md'}
+            response=await client.get('/skills/creator/package/file',params=args)
+            self.assertEqual(response.status_code,200)
+            self.assertIn('# Instructions',response.json()['data']['text'])
+            args['file_key']='assets/logo.png'
+            response=await client.get('/skills/creator/package/file',params=args)
+            self.assertIsNone(response.json()['data']['text'])
+            response=await client.get('/skills/creator/package/file',params={**args,'download':True})
+            self.assertEqual(response.content,binary)
+            self.assertEqual((await client.get('/skills/creator/package/file',params={**args,'file_key':'../other'})).status_code,404)
+            app.dependency_overrides[DependAuth.dependency]=lambda:self.other
+            self.assertEqual((await client.get('/skills/creator/package/file',params=args)).status_code,404)
+
+    async def test_stale_epoch_ack_cannot_resume_new_execution(self):
+        row=await questions.create_question(self.task,self.user.id,'stale-ack',[{'question':'格式'}])
+        await questions.submit_answer(QuestionAnswer(question_id=row.id,response='Excel'),self.user)
+        await ChatTask.filter(id=self.task.id).update(execution_epoch=1)
+        await questions.acknowledge_answer(self.task.id,'stale-ack')
+        await self.task.refresh_from_db();await row.refresh_from_db()
+        self.assertEqual(self.task.status,'waiting_input')
+        self.assertEqual(row.status,'submitted')
+
+    async def test_question_epoch_change_does_not_accept_answer(self):
+        row = await questions.create_question(self.task, self.user.id, 'old-epoch', [{'question':'输出格式'}])
+        await ChatTask.filter(id=self.task.id).update(execution_epoch=1)
+        with self.assertRaises(HTTPException) as exc:
+            await questions.submit_answer(QuestionAnswer(question_id=row.id, response='Excel'), self.user)
+        self.assertEqual(exc.exception.status_code, 409)
+        await row.refresh_from_db()
+        self.assertIsNone(row.answers)
+
+    async def test_question_expiry_does_not_resume_or_store_answer(self):
+        from datetime import timedelta
+        from tortoise.timezone import now
+        row = await questions.create_question(self.task, self.user.id, 'expired-question', [{'question':'输出格式'}])
+        await ChatUserQuestion.filter(id=row.id).update(expires_at=now()-timedelta(seconds=1))
+        with self.assertRaises(HTTPException) as exc:
+            await questions.submit_answer(QuestionAnswer(question_id=row.id, response='Excel'), self.user)
+        self.assertEqual(exc.exception.status_code, 410)
+        with self.assertRaises(RuntimeError):
+            await questions.wait_answer(row.id, SimpleNamespace(stdin=None), None, self.task)
+        await row.refresh_from_db()
+        self.assertEqual(row.status,'expired'); self.assertIsNone(row.answers)
+
+    async def test_question_rejects_partial_unknown_options_and_changed_retry(self):
+        row = await questions.create_question(self.task, self.user.id, 'multi-question', [
+            {'question':'输出格式','multiSelect':True,'options':[{'label':'Excel'},{'label':'CSV'}]},
+            {'question':'生成规则'}])
+        for answers in [{'不属于本轮':'内容'}, {'输出格式':['Excel']}, {'输出格式':['不存在的选项'],'生成规则':'字典'}]:
+            with self.assertRaises(HTTPException):
+                await questions.submit_answer(QuestionAnswer(question_id=row.id,answers=answers),self.user)
+        await row.refresh_from_db(); self.assertIsNone(row.answers)
+        await questions.submit_answer(QuestionAnswer(question_id=row.id,answers={'输出格式':['Excel','CSV'],'生成规则':'字典'}),self.user)
+        with self.assertRaises(HTTPException) as exc:
+            await questions.submit_answer(QuestionAnswer(question_id=row.id,response='更改答案'),self.user)
+        self.assertEqual(exc.exception.status_code,409)
+
+    async def test_sql_answer_continues_when_redis_notifications_fail(self):
+        row = await questions.create_question(self.task,self.user.id,'redis-outage',[{'question':'格式'}])
+        class Stdin:
+            payload=None
+            def write(self, data): self.payload=json.loads(data)
+            async def drain(self): pass
+        stdin=Stdin()
+        with patch.object(questions,'notification_client',side_effect=ConnectionError('isolated outage')):
+            worker=asyncio.create_task(questions.wait_answer(row.id,SimpleNamespace(stdin=stdin),None,self.task))
+            try:
+                await asyncio.sleep(0.02)
+                self.assertFalse(worker.done())
+                await questions.submit_answer(QuestionAnswer(question_id=row.id,response='Excel'),self.user)
+                await asyncio.wait_for(worker,3)
+            finally:
+                if not worker.done(): worker.cancel(); await asyncio.gather(worker,return_exceptions=True)
+        self.assertEqual(stdin.payload['answers'],{'格式':'Excel'})
+
+    async def test_question_file_upload_is_owned_and_visible_in_original_workspace(self):
+        from fastapi import FastAPI
+        from services import DependAuth
+        from applications.chat.views.creator_view import question_router
+        root=Path(PROJECT_CONFIG.OUTPUT_DATAGRAM_DIR)/'chat_work'/'attachment-case'
+        (root/'input').mkdir(parents=True)
+        await ChatTask.filter(id=self.task.id).update(workspace_key='chat_work/attachment-case')
+        row=await questions.create_question(self.task,self.user.id,'attach-question',[{'question':'数据规则'}])
+        app=FastAPI();app.include_router(question_router,prefix='/chat/question')
+        app.dependency_overrides[DependAuth.dependency]=lambda:self.other
+        data={'answer':json.dumps({'question_id':row.id,'response':'见附件'})}
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='http://test') as client:
+            with patch('applications.chat.services.attachments.upload_root',return_value=self.root/'uploads'):
+                denied=await client.post('/chat/question/answer-with-files',data=data,files={'files':('sample.txt',b'rules')})
+                self.assertEqual(denied.status_code,404)
+                app.dependency_overrides[DependAuth.dependency]=lambda:self.user
+                response=await client.post('/chat/question/answer-with-files',data=data,files={'files':('sample.txt',b'rules')})
+        self.assertEqual(response.status_code,200,response.text)
+        await row.refresh_from_db()
+        self.assertEqual(row.status,'submitted')
+        self.assertEqual(row.attachment_refs[0]['file_name'],'sample.txt')
+        relative=row.attachment_refs[0]['path'].removeprefix('/input/')
+        self.assertEqual((root/'input'/relative).read_bytes(),b'rules')
+        await self.task.refresh_from_db();self.assertEqual(self.task.status,'waiting_input')
+
+    async def test_duplicate_name_import_is_not_an_update(self):
+        _,_,skill=await self.make_skill()
+        task=await ChatTask.create(conversation_id=self.conversation.id,generation=1,user_message_id=self.task.user_message_id,status='running')
+        package=await creator.register_package(task,archive(),self.user.id,{'mode':'create'})
+        with self.assertRaises((HTTPException,DeveloperError)):
+            await creator.import_package(CreatorImport(package_id=package.id,name='我的技能',class_id=1,application_paso='app',test_stage_id=1),self.user)
+        await skill.refresh_from_db()
+        self.assertEqual(skill.current_revision,1);self.assertEqual(await Skill.all().count(),1)
+
+    async def test_update_rejects_debugging_and_multiple_skill_roots(self):
+        _,_,skill=await self.make_skill()
+        await Skill.filter(id=skill.id).update(display_status='DEBUGGING')
+        await skill.refresh_from_db()
+        with self.assertRaises(DeveloperError):await self.prepare_update(skill)
+        await Skill.filter(id=skill.id).update(display_status='DRAFT')
+        await skill.refresh_from_db()
+        data=io.BytesIO()
+        with zipfile.ZipFile(data,'w') as target:
+            target.writestr('one/SKILL.md',b'---\nname: one\ndescription: One\n---\nBody')
+            target.writestr('two/SKILL.md',b'---\nname: two\ndescription: Two\n---\nBody')
+        with self.assertRaises(DeveloperError):await self.prepare_update(skill,data.getvalue())
+        await skill.refresh_from_db();self.assertEqual(skill.current_revision,1)
+
+    async def test_update_rejects_tampered_definition_and_keeps_old_revision(self):
+        from applications.wrq.agent.models.agent_model import SkillImportItem
+        _,_,skill=await self.make_skill()
+        service,candidate,body=await self.prepare_update(skill)
+        item=await SkillImportItem.get(batch_id=candidate['update_token'])
+        path=service.importer.directory(candidate['update_token'])/item.payload['markdown_storage']
+        path.write_text('tampered',encoding='utf8')
+        with self.assertRaises(DeveloperError):await service.confirm(body,self.user)
+        await skill.refresh_from_db();self.assertEqual(skill.current_revision,1)
+
+    async def test_completed_update_retries_after_temp_cleanup_but_rejects_new_key(self):
+        _,_,skill=await self.make_skill()
+        service,candidate,body=await self.prepare_update(skill)
+        first=await service.confirm(body,self.user)
+        await service.importer.discard(candidate['update_token'],self.user)
+        self.assertEqual(await service.confirm(body,self.user),first)
+        with self.assertRaises(DeveloperError):
+            await service.confirm(body.model_copy(update={'client_request_id':'another-client-request-key'}),self.user)
+        await skill.refresh_from_db();self.assertEqual(skill.current_revision,2)
+
+    async def test_zip_hash_corruption_is_detected_before_download(self):
+        from fastapi import FastAPI
+        from services import DependAuth
+        from applications.chat.views.creator_view import creator_router
+        row,_,_=await self.make_skill()
+        creator.stored_path(row.storage_key).write_bytes(b'corrupted zip')
+        app=FastAPI();app.include_router(creator_router,prefix='/skills/creator')
+        app.dependency_overrides[DependAuth.dependency]=lambda:self.user
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='http://test') as client:
+            response=await client.get('/skills/creator/package/download',params={'package_id':row.id})
+        self.assertEqual(response.status_code,409)
+        self.assertNotIn('attachment',response.headers.get('content-disposition',''))
+
+    async def test_full_update_http_body_contract_and_target_permissions(self):
+        from fastapi import FastAPI
+        from applications.wrq.auth import DependAuth
+        from applications.wrq.agent.views.skill_import_view import skill_import
+        _, _, skill = await self.make_skill()
+        app = FastAPI(); app.include_router(skill_import, prefix='/skills')
+        app.dependency_overrides[DependAuth.dependency] = lambda: self.user
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+            manifest = {'upload_mode':'zip','files':[{'index':0,'path':'update.zip'}]}
+            response = await client.post('/skills/developer/import/update-prepare',
+                data={'target_skill_id':skill.id,'expected_revision':skill.current_revision,'manifest':json.dumps(manifest)},
+                files={'files':('update.zip',archive(), 'application/zip')})
+            self.assertEqual(response.status_code,200,response.text)
+            candidate = response.json()['data']
+            body = {'target_skill_id':skill.id,'expected_revision':skill.current_revision,
+                    'update_token':candidate['update_token'],'client_request_id':'http-update-identifier'}
+            response = await client.post('/skills/developer/import/update-confirm',json=body)
+            self.assertEqual(response.status_code,200,response.text)
+            self.assertEqual(response.json()['data']['revision'],2)
+            self.assertEqual((await client.post('/skills/developer/import/update-confirm',json=body)).json(),response.json())
+            app.dependency_overrides[DependAuth.dependency] = lambda: self.other
+            self.assertEqual((await client.post('/skills/developer/import/update-confirm',json=body)).status_code,404)
+
+    def test_final_class_contract_check_rejects_conflicting_schema(self):
+        contract={'input_schema':{'type':'object'},'output_schema':{'type':'array'}}
+        with self.assertRaises(HTTPException):
+            creator.check_contract({'schema_input.json':b'{"type":"string"}'},contract)
+        checked=creator.check_contract({'schema_input.json':b'{"type":"object"}',
+            'schema_output.json':b'{"type":"array"}'},contract)
+        self.assertTrue(checked['schema_verified'])
+        self.assertFalse(checked['contract_verified'])
+
+    async def prepare_update(self, skill, data=None):
+        from fastapi import UploadFile
+        from applications.wrq.agent.services.skill_update_import import SkillUpdateImportService
+        from applications.wrq.agent.schemas.skill_import_schema import ImportManifest, ImportFile
+        service = SkillUpdateImportService()
+        replacement = b'---\nname: replacement-skill\ndescription: New description\n---\n\n# New instructions\n'
+        candidate = await service.prepare([UploadFile(filename='update.zip', file=io.BytesIO(data or archive(replacement, False)))],
+            ImportManifest(upload_mode='zip', files=[ImportFile(index=0, path='update.zip')]),
+            skill.id, skill.current_revision, self.user)
+        from applications.wrq.agent.schemas.skill_import_schema import UpdateImportConfirm
+        body = UpdateImportConfirm(update_token=candidate['update_token'], target_skill_id=skill.id,
+            expected_revision=skill.current_revision, client_request_id='same-update-request-identifier')
+        return service, candidate, body
+
+    async def test_full_update_replaces_resources_keeps_history_and_published_version(self):
+        from applications.wrq.agent.models.agent_model import SkillVersion
+        _, _, skill = await self.make_skill()
+        old_version = skill.current_version_id
+        await SkillVersion.filter(id=old_version).update(version='2.1.0')
+        await Skill.filter(id=skill.id).update(display_status='ONLINE', published_version_id=old_version)
+        await skill.refresh_from_db()
+        service, candidate, body = await self.prepare_update(skill)
+        self.assertEqual(candidate['target']['name'], '我的技能')
+        result = await service.confirm(body, self.user)
+        await skill.refresh_from_db()
+        self.assertEqual(result['version'], '2.1.0')
+        self.assertEqual(skill.display_status, 'DRAFT')
+        self.assertEqual(skill.current_revision, 2)
+        self.assertEqual(skill.published_version_id, old_version)
+        self.assertEqual(await SkillResourceBinding.filter(skill_version_id=old_version).count(), 1)
+        self.assertEqual(await SkillResourceBinding.filter(skill_version_id=skill.current_version_id).count(), 0)
+        form = await SkillForm.get(skill_version_id=skill.current_version_id)
+        self.assertEqual(form.description, 'New description')
+        self.assertEqual(form.technical_name, 'replacement-skill')
+        self.assertIsNone(form.compatibility)
+        self.assertEqual(form.definition_origin, 'import')
+        self.assertEqual(await service.confirm(body, self.user), result)
+        self.assertEqual(await SkillVersion.filter(skill_id=skill.id).count(), 2)
+
+    async def test_full_update_ownership_target_revision_and_expiry(self):
+        from datetime import timedelta
+        from tortoise.timezone import now
+        from applications.wrq.agent.models.agent_model import SkillImportBatch
+        _, _, skill = await self.make_skill()
+        service, candidate, body = await self.prepare_update(skill)
+        with self.assertRaises(DeveloperError): await service.confirm(body, self.other)
+        with self.assertRaises(DeveloperError):
+            await service.confirm(body.model_copy(update={'target_skill_id': skill.id + 1}), self.user)
+        with self.assertRaises(DeveloperError):
+            await service.confirm(body.model_copy(update={'expected_revision': 2}), self.user)
+        await SkillImportBatch.filter(id=candidate['update_token']).update(expires_at=now()-timedelta(seconds=1))
+        with self.assertRaises(DeveloperError): await service.confirm(body, self.user)
+        await skill.refresh_from_db(); self.assertEqual(skill.current_revision, 1)
+
+    async def test_full_update_concurrent_edit_and_generic_import_cannot_bypass_target(self):
+        from applications.wrq.agent.schemas.skill_import_schema import ImportConfirm, ImportSelection
+        from applications.wrq.agent.models.agent_model import SkillImportItem
+        _, _, skill = await self.make_skill()
+        service, candidate, body = await self.prepare_update(skill)
+        row = await SkillImportItem.get(batch_id=candidate['update_token'])
+        result = await service.importer.confirm(ImportConfirm(import_id=candidate['update_token'],
+            items=[ImportSelection(**row.selection)]), self.user)
+        self.assertEqual(result['items'][0]['status'], 'FAILED')
+        await Skill.filter(id=skill.id).update(current_revision=2)
+        with self.assertRaises(DeveloperError): await service.confirm(body, self.user)
+        await skill.refresh_from_db(); self.assertEqual(skill.current_revision, 2)
+        self.assertEqual(await SkillForm.all().count(), 1)
+
+    async def test_full_update_transaction_failure_preserves_content_and_files(self):
+        _, _, skill = await self.make_skill()
+        old_version = skill.current_version_id
+        data = io.BytesIO()
+        with zipfile.ZipFile(data, 'w') as target:
+            target.writestr('replacement/SKILL.md', RAW.replace(b'Test description', b'Changed description'))
+            target.writestr('replacement/references/sample.txt', b'new resource content')
+        service, _, body = await self.prepare_update(skill, data.getvalue())
+        with patch.object(service.importer.crud, '_write', AsyncMock(side_effect=RuntimeError('simulated storage failure'))):
+            with self.assertRaises(DeveloperError): await service.confirm(body, self.user)
+        await skill.refresh_from_db()
+        self.assertEqual(skill.current_revision, 1)
+        self.assertEqual(skill.current_version_id, old_version)
+        self.assertEqual(await SkillForm.all().count(), 1)
+        bindings = await SkillResourceBinding.filter(skill_version_id=old_version)
+        self.assertEqual(len(bindings), 1)
+        from applications.wrq.agent.models.agent_model import Source
+        self.assertTrue(Path((await Source.get(id=bindings[0].file_id)).storage_key).is_file())
+        self.assertEqual(await Source.all().count(), 1)
+        self.assertEqual(len(list((service.importer.root / 'sources').iterdir())), 1)
+
+    async def test_zip_download_and_deferred_routes_unavailable(self):
+        from fastapi import FastAPI
+        from services import DependAuth
+        from applications.chat.views.creator_view import creator_router
+        row, _, _ = await self.make_skill()
+        app = FastAPI(); app.include_router(creator_router, prefix='/skills/creator')
+        app.dependency_overrides[DependAuth.dependency] = lambda: self.user
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+            response = await client.get('/skills/creator/package/download', params={'package_id': row.id})
+            self.assertEqual(response.content, read_file(row.storage_key, row.sha256))
+            self.assertIn('application/zip', response.headers['content-type'])
+            self.assertEqual((await client.get('/skills/creator/evaluation/list', params={'skill_id': 1})).status_code, 404)
+            self.assertEqual((await client.post('/skills/creator/optimization/start', json={})).status_code, 404)
+            self.assertEqual((await client.post('/skills/creator/open', json={'mode':'evaluate','skill_id':1})).status_code, 422)
+            app.dependency_overrides[DependAuth.dependency] = lambda: self.other
+            self.assertEqual((await client.get('/skills/creator/package/download', params={'package_id':row.id})).status_code, 404)
+
+    async def test_old_evaluation_conversation_cannot_execute(self):
+        self.conversation.system_skills = ['skill-creator']
+        self.conversation.workflow_context = {'mode':'evaluate','target_skill_id':1}
+        await self.conversation.save()
+        with self.assertRaises(HTTPException): await creator.freeze_context(self.conversation, self.user)
+
+    async def asyncSetUp(self):
+        self.temporary = tempfile.TemporaryDirectory(prefix='creator-test-')
+        self.root = Path(self.temporary.name)
+        self.patches = [patch.object(PROJECT_CONFIG, 'OUTPUT_DATAGRAM_DIR', str(self.root / 'output')),
+            patch.object(PROJECT_CONFIG, 'SKILL_IMPORT_TMP_DIR', str(self.root / 'staging')),
+            patch.object(PROJECT_CONFIG, 'CHAT_HISTORY_DIR', str(self.root / 'history')),
+            patch.object(PROJECT_CONFIG, 'SKILL_BUILD_DIR', str(self.root / 'build')),
+            patch('applications.wrq.agent.services.developer_service_v2.application_options', AsyncMock(return_value=[{'id': 'app', 'name': 'Test'}])),
+            patch('applications.wrq.agent.services.knowledge_notification_service.sync_mounts', AsyncMock()),
+            patch('applications.wrq.agent.services.knowledge_notification_service.lock_mount_knowledge', AsyncMock()),
+            patch.object(questions, 'signal_answer', AsyncMock()),
+            patch.object(questions, 'notification_client', return_value=AsyncMock(get=AsyncMock(return_value=None)))]
+        for item in self.patches:
+            item.start()
+        await Tortoise.init(db_url='sqlite://:memory:', modules={'models': [
+            'applications.user.models.user_model', 'applications.wrq.agent.models.agent_model',
+            'applications.chat.models.chat_model', 'applications.chat.models.creator_model']},
+            use_tz=False, timezone='Asia/Shanghai')
+        await Tortoise.generate_schemas()
+        self.user = await User.create(username='creator1', password='unused', alias='Creator', email='creator@example.test')
+        self.other = await User.create(username='creator2', password='unused', alias='Other', email='other@example.test')
+        await TestStage.create(id=1, name='测试设计', code='design')
+        await DeveloperSkillClass.create(id=1, name='示例大类', test_stage_id=1, publication_status='PUBLISHED', published_revision=1)
+        await ResourceCategory.create(code='custom', name='自定义资源')
+        self.conversation = await ChatConversation.create(user_id=self.user.id)
+        await creator.initialize_history(self.conversation)
+        message = await ChatMessage.create(conversation_id=self.conversation.id, generation=1, role='user')
+        from applications.chat.services.history_files import write_history_events
+        await write_history_events(self.user.id, self.conversation.id, [{'type': 'message_content', 'generation': 1, 'message_id': message.id, 'content': '开始创作'}])
+        self.task = await ChatTask.create(conversation_id=self.conversation.id, generation=1, user_message_id=message.id, status='running')
+
+    async def asyncTearDown(self):
+        from applications.chat.services.history_files import close_history_workers
+        await close_history_workers()
+        await Tortoise.close_connections()
+        for item in reversed(self.patches):
+            item.stop()
+        self.temporary.cleanup()
+
+    async def make_skill(self):
+        row = await creator.register_package(self.task, archive(), self.user.id, {'mode': 'create'})
+        body = CreatorImport(package_id=row.id, name='我的技能', class_id=1, application_paso='app', test_stage_id=1)
+        result = await creator.import_package(body, self.user)
+        return row, body, await Skill.get(id=result['skill_id'])
+
+
+
+    async def test_create_open_needs_no_initial_management_fields(self):
+        result = await creator.open_creator(CreatorOpen(mode='create'), self.user)
+        conversation = await ChatConversation.get(id=result['conversation']['id'])
+        self.assertEqual(conversation.system_skills, ['skill-creator'])
+        self.assertEqual(conversation.workflow_context['suggested_context'], {})
+        self.assertIn('填写输入', result['prompt'])
+        self.assertEqual(await ChatTask.filter(conversation_id=conversation.id).count(), 0)
+        self.assertTrue((self.root / 'history' / str(self.user.id) / f'{conversation.id}.jsonl').is_file())
+
+    async def test_http_routes_enforce_ownership_and_serialize_waiting_task(self):
+        from fastapi import FastAPI
+        from services import DependAuth
+        from applications.chat.views.creator_view import creator_router, question_router
+        from applications.chat.views.chat_view import chat_router
+        app = FastAPI()
+        app.include_router(creator_router, prefix='/skills/creator')
+        app.include_router(question_router, prefix='/chat/question')
+        app.include_router(chat_router, prefix='/chat')
+        app.dependency_overrides[DependAuth.dependency] = lambda: self.user
+        question = await questions.create_question(self.task, self.user.id, 'http-q', [{'question': '选择格式'}])
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+            response = await client.get('/chat/question/list', params={'task_id': self.task.id})
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()['data'][0]['id'], question.id)
+            response = await client.post('/chat/question/answer', json={'question_id': question.id, 'response': 'Excel'})
+            self.assertEqual(response.status_code, 200, response.text)
+            response = await client.get('/skills/creator/package/detail', params={'package_id': 'f' * 32})
+            self.assertEqual(response.status_code, 404)
+            response = await client.post('/skills/creator/open', json={'mode': 'create'})
+            self.assertEqual(response.status_code, 200, response.text)
+            conversation_id = response.json()['data']['conversation']['id']
+            response = await client.get('/chat/message/list', params={'conversation_id': conversation_id})
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()['data'], [])
+
+    async def test_executor_question_to_real_package_registration(self):
+        context = {'mode': 'create', 'creator_version': builtin_info()['version'], 'scorecard': builtin_info()['scorecard']}
+        await self.run_executor(context)
+        result = await creator.creator_results(self.task.id)
+        self.assertEqual(len(result['packages']), 1)
+        self.assertEqual(result['packages'][0]['files'][0]['path'], 'SKILL.md')
+
+    async def run_executor(self, context):
+        from applications.chat.services import execution
+        assistant = await ChatMessage.create(conversation_id=self.conversation.id, generation=1, role='assistant')
+        from applications.chat.services.history_files import write_history_events
+        await write_history_events(self.user.id, self.conversation.id, [{'type': 'message_content', 'generation': 1, 'message_id': assistant.id, 'content': ''}])
+        await ChatTask.filter(id=self.task.id).update(status='pending', assistant_message_id=assistant.id, task_type=context['mode'], runtime_context=context)
+        class FakeProcess:
+            returncode = None
+            def __init__(self):
+                self.stdout = asyncio.StreamReader()
+                self.stdin = self
+                self.output_dir = None
+            def write(self, data):
+                answer = json.loads(data)
+                if answer.get('type') == 'question_answer':
+                    (self.output_dir / 'skill.zip').write_bytes(archive(RAW + b'\nHandle empty input explicitly.\n'))
+                    if context['mode'] == 'optimize':
+                        (self.output_dir / 'optimization-report.json').write_text(json.dumps({'summary':'补齐空输入说明', 'changes':[{'id':'P1-1','priority':'P1','title':'补齐边界','detail':'SKILL.md 增加空值说明'}], 'limitations':['未执行业务模型测试']}), encoding='utf-8')
+                    for event in [{'type': 'question_ack', 'id': answer['question_id']}, {'type': 'result', 'text': '技能包已生成'}]:
+                        self.stdout.feed_data(('CHAT_EVENT=' + json.dumps(event, ensure_ascii=False) + '\n').encode())
+                    self.stdout.feed_eof()
+            async def drain(self): pass
+            async def wait(self): self.returncode = 0; return 0
+            def kill(self): self.returncode = -1; self.stdout.feed_eof()
+        process = FakeProcess()
+        async def launch(*command, **kwargs):
+            output_mount = next(value for value in command if 'dst=/output' in str(value))
+            process.output_dir = Path(output_mount.split('src=', 1)[1].split(',dst=', 1)[0])
+            process.stdout.feed_data(('CHAT_EVENT=' + json.dumps({'type': 'question', 'id': 'bridge-question', 'questions': [{'question': '选择输出'}]}) + '\n').encode())
+            return process
+        request = {'model': 'test', 'skills': [], 'creator': context, 'case_workbook_headers': []}
+        with patch.object(execution, 'build_request', AsyncMock(return_value=(request, []))), \
+             patch.object(execution, 'sandbox_model_environment', return_value={'ANTHROPIC_MODEL': 'test'}), \
+             patch.object(execution, '_remove_container', AsyncMock(return_value=True)), \
+             patch.object(execution.asyncio, 'create_subprocess_exec', side_effect=launch):
+            worker = asyncio.create_task(execution.execute_task(self.task.id))
+            try:
+                for _ in range(100):
+                    row = await ChatUserQuestion.filter(task_id=self.task.id).first()
+                    if row: break
+                    await asyncio.sleep(0.03)
+                self.assertIsNotNone(row)
+                await questions.submit_answer(QuestionAnswer(question_id=row.id, response='Excel'), self.user)
+                await asyncio.wait_for(worker, 5)
+            finally:
+                if not worker.done(): worker.cancel(); await asyncio.gather(worker, return_exceptions=True)
+        await self.task.refresh_from_db()
+        self.assertEqual(self.task.status, 'success', self.task.error)
+    async def test_question_waits_for_valid_answer_then_resumes_original_task(self):
+        question = await questions.create_question(self.task, self.user.id, 'tool-1', [
+            {'question': '选择输出格式', 'options': [{'label': 'XLSX'}, {'label': 'JSON'}], 'multiSelect': False}])
+        await self.task.refresh_from_db()
+        self.assertEqual(self.task.status, 'waiting_input')
+        with self.assertRaises(HTTPException):
+            await questions.submit_answer(QuestionAnswer(question_id=question.id), self.user)
+        with self.assertRaises(HTTPException) as exc:
+            await questions.submit_answer(QuestionAnswer(question_id=question.id, response='XLSX'), self.other)
+        self.assertEqual(exc.exception.status_code, 404)
+        class Stdin:
+            payload = None
+            def write(self, value): self.payload = json.loads(value)
+            async def drain(self): pass
+        process = SimpleNamespace(stdin=Stdin())
+        waiting = asyncio.create_task(questions.wait_answer(question.id, process, None, self.task))
+        await asyncio.sleep(0.03)
+        self.assertFalse(waiting.done())
+        body = QuestionAnswer(question_id=question.id, answers={'选择输出格式': 'XLSX'})
+        await questions.submit_answer(body, self.user)
+        await questions.submit_answer(body, self.user)  # HTTP retry is idempotent.
+        await asyncio.wait_for(waiting, 3)
+        self.assertEqual(process.stdin.payload['answers'], {'选择输出格式': 'XLSX'})
+        await questions.acknowledge_answer(self.task.id, 'tool-1')
+        await self.task.refresh_from_db()
+        self.assertEqual(self.task.status, 'running')
+        self.assertGreater(self.task.waiting_duration_ms, 0)
+
+    async def test_cancelled_question_cannot_resume(self):
+        question = await questions.create_question(self.task, self.user.id, 'tool-2', [{'question': '补充信息'}])
+        await ChatTask.filter(id=self.task.id).update(status='cancelling')
+        with self.assertRaises(HTTPException) as exc:
+            await questions.submit_answer(QuestionAnswer(question_id=question.id, response='继续'), self.user)
+        self.assertEqual(exc.exception.status_code, 409)
+
+    async def test_import_reuses_full_existing_service_and_is_idempotent(self):
+        row, body, skill = await self.make_skill()
+        repeated = await creator.import_package(body, self.user)
+        self.assertEqual(repeated['skill_id'], skill.id)
+        self.assertEqual(await Skill.all().count(), 1)
+        form = await SkillForm.get(skill_version_id=skill.current_version_id)
+        self.assertEqual(form.definition_origin, 'import')
+        self.assertEqual(form.description, 'Test description')
+        self.assertEqual(await SkillResourceBinding.filter(skill_version_id=skill.current_version_id).count(), 1)
+        with self.assertRaises(HTTPException):
+            await creator.owned_package(row.id, self.other)
+
+    async def test_import_rejects_mismatched_stage_and_unpublished_class(self):
+        row = await creator.register_package(self.task, archive(), self.user.id, {'mode': 'create'})
+        with self.assertRaises(HTTPException) as exc:
+            await creator.import_package(CreatorImport(package_id=row.id, name='Wrong', class_id=1, application_paso='app', test_stage_id=2), self.user)
+        self.assertEqual(exc.exception.status_code, 422)
+        await DeveloperSkillClass.filter(id=1).update(publication_status='DRAFT', published_revision=None)
+        with self.assertRaises(DeveloperError):
+            await creator.import_package(CreatorImport(package_id=row.id, name='Wrong', class_id=1, application_paso='app', test_stage_id=1), self.user)
+        self.assertEqual(await Skill.all().count(), 0)
+
+
+
+
+
+
+
+
+
+
+
+
+
+    def test_package_blocks_zip_traversal_and_duplicate_definition(self):
+        for names in [['../SKILL.md'], ['a/SKILL.md', 'b/SKILL.md']]:
+            data = io.BytesIO()
+            with zipfile.ZipFile(data, 'w') as target:
+                for name in names: target.writestr(name, RAW)
+            with self.assertRaises((ValueError, DeveloperError)):
+                creator.inspect_package(data.getvalue())

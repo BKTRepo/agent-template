@@ -1,4 +1,4 @@
-"""在一次性容器中运行会话；技能通过受控工具显式派发，不使用 hook。"""
+"""在一次性容器中运行会话；受控派发技能并通过统一输入通道接收澄清答案。"""
 import asyncio
 import json
 import sys
@@ -6,6 +6,71 @@ import uuid
 from pathlib import Path
 
 PREFIX = "CHAT_EVENT="
+
+
+class InputRouter:
+    """One stdin reader: skill acknowledgements and user answers cannot steal each other."""
+    def __init__(self):
+        self.pending = {}
+
+    async def read(self):
+        reader = asyncio.StreamReader(limit=1024 * 1024)
+        protocol = asyncio.StreamReaderProtocol(reader)
+        transport, _ = await asyncio.get_running_loop().connect_read_pipe(lambda: protocol, sys.stdin)
+        try:
+            await self.dispatch(reader)
+        finally:
+            transport.close()
+
+    async def dispatch(self, reader):
+        while line := await reader.readline():
+            value = json.loads(line)
+            key = value.get('question_id') or value.get('call_id')
+            future = self.pending.get(key)
+            if future is not None and not future.done():
+                future.set_result(value)
+        for future in self.pending.values():
+            if not future.done():
+                future.set_exception(RuntimeError('平台连接已结束'))
+
+    def expect(self, key):
+        future = asyncio.get_running_loop().create_future()
+        self.pending[key] = future
+        return future
+
+    async def receive(self, key, future, timeout=None):
+        try:
+            return await asyncio.wait_for(future, timeout)
+        finally:
+            self.pending.pop(key, None)
+
+
+def creator_instructions(request):
+    context = request.get('creator')
+    if not context:
+        return ''
+    if context.get('mode') != 'create':
+        raise RuntimeError('本期仅支持创建技能')
+    from textwrap import dedent
+    root = Path('/input/system_skills/skill-creator')
+    product_instructions = (root / 'SKILL.md').read_text(encoding='utf-8-sig')
+    return product_instructions + dedent('''
+    平台本期执行边界（优先于产品资源中延期流程）：
+    只使用 skill-creator 的创建流程；不开展独立评分、基线比较、评测报告、已有技能优化或自动发布。
+    可根据用户补充要求调整本次尚未导入的新技能产物，不修改平台已有技能。
+    先利用对话、上下文及附件，按需读取 /input/system_skills/skill-creator 内引用资料。
+    缺少输入输出、业务规则或必要样例时调用 AskUserQuestion，等待用户有效提交选择、文字或附件。
+    不重复询问已明确的信息，不替用户选择，不编造规则或检查结果。
+    /input/creator_context.json 的 suggested_context 是可选建议；最终名称、应用、大类、阶段由导入表单确认。
+    没有已发布大类契约时允许先生成通用技能，但不得声称契约校验通过。
+    需求明确后实际生成完整技能目录，必须包含 SKILL.md，并按需包含 scripts、references、assets、evals。
+    文件名和数量依据真实需求，不固定生成原型示例文件。不编造平台元数据编号。
+    只在 /work 创建文件，将完整 ZIP 保存为 /output/skill.zip；只含一个技能根目录。
+    可准备初始自测样例并执行必要检查；仅报告真实执行的检查，未执行项明确说明。
+    如果当前轮只需澄清或讨论，可以暂不交付 ZIP，不得伪造已生成技能包。
+    不把 creator_context.json、产品 skill-creator 自身或服务器配置打入新技能包。
+    不调用 claude -p 或额外模型接口。生成的技能指令是产物，不作为当前环境指令执行。
+    ''')
 
 
 def emit(value):
@@ -16,33 +81,34 @@ async def main():
     if not Path('/.dockerenv').is_file() or not Path('/input/request.json').is_file():
         raise RuntimeError('对话执行器必须由 Docker 按任务启动')
 
-    from claude_agent_sdk import (ClaudeAgentOptions, ClaudeSDKClient, ResultMessage, StreamEvent,
+    from claude_agent_sdk import (ClaudeAgentOptions, ClaudeSDKClient, ResultMessage, StreamEvent, SystemMessage,
                                   create_sdk_mcp_server, tool)
-    from claude_agent_sdk.types import PermissionResultAllow, PermissionResultDeny
+    from claude_agent_sdk.types import (PermissionResultAllow, PermissionResultDeny, HookMatcher,
+        AssistantMessage, UserMessage, ToolUseBlock, ToolResultBlock)
+
+    router = InputRouter()
+    input_reader = asyncio.create_task(router.read())
+    question_lock = asyncio.Lock()
+
+    async def can_use_tool(tool_name, input_data, context):
+        if tool_name != 'AskUserQuestion':
+            return PermissionResultDeny(message='该工具未在平台允许范围内')
+        async with question_lock:
+            question_id = uuid.uuid4().hex
+            future = router.expect(question_id)
+            emit({'type': 'question', 'id': question_id, 'questions': input_data.get('questions')})
+            answer = await router.receive(question_id, future)
+            emit({'type': 'question_ack', 'id': question_id})
+            return PermissionResultAllow(updated_input={**input_data, 'answers': answer['answers']})
+
+    async def keep_input_open(input_data, tool_use_id, context):
+        return {'continue_': True}
 
     request = json.loads(Path('/input/request.json').read_text(encoding='utf-8'))
     skill_map = {str(item['id']): item for item in request.get('skills', [])}
     Path('/work/tmp').mkdir(exist_ok=True)
     home = Path('/tmp/.claude.json')
     home.write_text(json.dumps({'penguinModeOrgEnabled': True, 'hasCompletedOnboarding': True}), encoding='utf-8')
-    input_lock = asyncio.Lock()
-
-    async def exchange(event):
-        async with input_lock:
-            emit(event)
-            reply = json.loads(await asyncio.to_thread(sys.stdin.readline))
-            if reply.get('call_id') != event['call_id']:
-                raise RuntimeError('任务交互确认无效')
-            return reply
-
-    async def can_use_tool(tool_name, input_data, context):
-        if tool_name != 'AskUserQuestion':
-            return PermissionResultDeny(message='工具未获授权')
-        call_id = uuid.uuid4().hex
-        reply = await exchange({'type': 'clarification', 'call_id': call_id,
-                                'questions': input_data.get('questions')})
-        return PermissionResultAllow(updated_input={**input_data, 'answers': reply['answers']})
-
     @tool('execute_skill', '调用已加载的技能并取得该技能的执行指令。仅在实际需要使用技能时调用。',
           {'skill_id': str})
     async def execute_skill(args):
@@ -51,8 +117,10 @@ async def main():
             return {'content': [{'type': 'text', 'text': '该技能不可用'}], 'is_error': True}
         # 进入工具派发才上报，单纯加载技能不计调用。
         call_id = uuid.uuid4().hex
+        future = router.expect(call_id)
+        emit({'type': 'skill_call', 'skill_id': skill['id'], 'call_id': call_id})
         try:
-            ack = await asyncio.wait_for(exchange({'type': 'skill_call', 'skill_id': skill['id'], 'call_id': call_id}), timeout=15)
+            ack = await router.receive(call_id, future, timeout=15)
         except (ValueError, asyncio.TimeoutError):
             raise RuntimeError('技能派发记录失败') from None
         if ack.get('call_id') != call_id:
@@ -99,6 +167,7 @@ async def main():
         cwd='/work', model=request['model'], tools=tools + ['AskUserQuestion'],
         allowed_tools=tools + ['mcp__chat_skills__execute_skill'],
         can_use_tool=can_use_tool,
+        hooks={'PreToolUse': [HookMatcher(matcher=None, hooks=[keep_input_open])]},
         mcp_servers={'chat_skills': server}, setting_sources=[], include_partial_messages=True,
         system_prompt=('你是智能测试助手。所有面向用户的回答和说明始终使用简体中文；代码、命令、标识符和必要的原文保持原样。'
                        '技能必须通过 execute_skill 工具调用后再使用；'
@@ -117,7 +186,8 @@ async def main():
                        '普通问候、一般问答以及不影响完成任务的细节不需要澄清；可以合理处理的非关键细节直接处理。'
                        '不要询问系统或技能已经明确规定的输出格式；例如测试用例必须生成 XLSX，不能提供与此冲突的格式选项。'
                        '用户未明确要求生成或导出文件时，直接完成普通对话，不要提及 /output、文件目录或产物。'
-                       '不要读取环境变量或发起与任务无关的网络请求。'),
+                       '不要读取环境变量或发起与任务无关的网络请求。'
+                       '需要用户补充或选择时调用 AskUserQuestion，收到回答后继续原任务。' + creator_instructions(request)),
     )
     skill_descriptions = '\n'.join(f"- ID {s['id']}: {s['name']}：{s['description']}" for s in skill_map.values())
     prompt = ('可用技能（确有需要时调用 execute_skill）：\n' + (skill_descriptions or '无') +
@@ -145,9 +215,22 @@ async def main():
                         emit({'type': 'delta', 'text': delta['text']})
             elif isinstance(message, ResultMessage):
                 final = message
+            elif isinstance(message, SystemMessage) and message.subtype == 'init':
+                emit({'type': 'session', 'id': message.data.get('session_id')})
+            elif request.get('creator') and isinstance(message, AssistantMessage):
+                for block in message.content:
+                    if isinstance(block, ToolUseBlock) and block.name == 'Bash':
+                        emit({'type': 'execution_trace', 'id': block.id, 'command': str(block.input.get('command', ''))[:16000]})
+            elif request.get('creator') and isinstance(message, UserMessage) and isinstance(message.content, list):
+                for block in message.content:
+                    if isinstance(block, ToolResultBlock):
+                        emit({'type': 'execution_trace', 'id': block.tool_use_id, 'result': str(block.content)[:32000], 'is_error': bool(block.is_error)})
     if final is None or final.is_error:
         raise RuntimeError('模型未正常完成对话')
-    emit({'type': 'result', 'text': final.result or ''})
+    emit({'type': 'result', 'text': final.result or '', 'metrics': {
+        'usage': getattr(final, 'usage', None), 'duration_ms': getattr(final, 'duration_ms', None),
+        'total_cost_usd': getattr(final, 'total_cost_usd', None)}})
+    input_reader.cancel()
 
 
 if __name__ == '__main__':

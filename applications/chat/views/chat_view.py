@@ -106,7 +106,11 @@ async def list_messages(conversation_id: str, before_id: int | None = Query(None
             task = task_by_message.get(row['id'])
             vote = feedback.get(row['id'])
             snapshot = snapshots.get(task.id, {}) if task else {}
-            data.append({**row, 'artifacts': artifacts.get(row['id'], []), 'task_id': task.id if task else None,
+            from applications.chat.services.user_questions import pending_questions
+            from applications.chat.services.creator_service import creator_results
+            data.append({'questions': await pending_questions(task.id) if task and row['role'] == 'assistant' else [],
+                'creator_result': await creator_results(task.id) if task and task.task_type != 'chat' and task.status == 'success' and row['role'] == 'assistant' else None,
+                **row, 'artifacts': artifacts.get(row['id'], []), 'task_id': task.id if task else None,
                 'task_status': task.status if task else None, 'feedback': vote.rating if vote else None,
                 'feedback_reason': vote.reason if vote else None, 'context': snapshot.get('context'),
                 'attachments': snapshot.get('attachments', []) if row['role'] == 'user' else []})
@@ -313,7 +317,7 @@ async def submit_message(conversation_id, content, selected_model, user, directo
             if expected_generation is not None and conversation.generation != expected_generation:
                 raise HTTPException(409, '会话已清空，请重新上传附件')
             if await ChatTask.filter(conversation_id=conversation.id, generation=conversation.generation,
-                                     status__in=['pending', 'running', 'cancelling', 'recovering']).using_db(conn).exists():
+                                     status__in=['pending', 'running', 'waiting_input', 'cancelling', 'recovering']).using_db(conn).exists():
                 raise HTTPException(409, '当前会话有正在运行的任务')
             try:
                 model = selected_model or conversation.model or await select_model()
@@ -336,9 +340,15 @@ async def submit_message(conversation_id, content, selected_model, user, directo
                 {'type': 'message_content', 'generation': conversation.generation, 'message_id': message.id, 'content': content},
                 {'type': 'message_content', 'generation': conversation.generation, 'message_id': assistant.id, 'content': ''},
             ])
-            task = await ChatTask.create(conversation_id=conversation.id, generation=conversation.generation,
+            from applications.chat.services.creator_service import freeze_context
+            runtime = await freeze_context(conversation, user, conn)
+            task = await ChatTask.create(task_type=runtime['mode'] if runtime else 'chat', runtime_context=runtime,
+                                         conversation_id=conversation.id, generation=conversation.generation,
                                          user_message_id=message.id, assistant_message_id=assistant.id,
                                          model=model, worker_host=socket.gethostname() if directory else None, using_db=conn)
+            if runtime and runtime.get('optimization_id'):
+                from applications.chat.models.creator_model import SkillOptimizationRecord
+                await SkillOptimizationRecord.filter(id=runtime['optimization_id'], status='pending').using_db(conn).update(task_id=task.id, status='running')
             snapshot = source_snapshot or {'context': page_context, 'skills': list(conversation.skills or []),
                                             'knowledge_bases': list(conversation.knowledge_bases or [])}
             snapshot = {**snapshot, 'attachments': [file.name for file in directory.glob('*/*')] if directory else []}
@@ -398,7 +408,11 @@ async def task_data(task, contents=None):
         clarification_available = False
     # Timestamp the snapshot immediately after the Redis read, before slower artifact queries.
     clarification_observed_at = str(time.time_ns())
-    return {'task_id': task.id, 'status': task.status, 'message_id': task.assistant_message_id,
+    from applications.chat.services.user_questions import pending_questions
+    from applications.chat.services.creator_service import creator_results
+    return {'questions': await pending_questions(task.id),
+            'creator_result': await creator_results(task.id) if task.task_type != 'chat' and task.status == 'success' else None,
+            'task_type': task.task_type, 'task_id': task.id, 'status': task.status, 'message_id': task.assistant_message_id,
             'content': contents.get(message.id, '') if message else '', 'model': task.model,
             'error': task.error, 'duration_ms': duration,
             'clarification': clarification, 'clarification_observed_at': clarification_observed_at,
@@ -439,7 +453,7 @@ async def events(task_id: int = Query(gt=0), user: User = DependAuth):
                 yield 'event: closed\ndata: {}\n\n'
                 return
             data = await task_data(task)
-            payload = json.dumps(data, ensure_ascii=False)
+            payload = json.dumps(data, ensure_ascii=False, default=str)
             if payload != previous:
                 yield f'data: {payload}\n\n'
                 previous = payload
@@ -461,7 +475,7 @@ async def stop(body: TaskInput, user: User = DependAuth):
             await asyncio.to_thread(retain_task_uploads, task.id)
         except OSError:
             pass  # 后台清理会重试
-    await ChatTask.filter(id=task.id, status='running').update(status='cancelling', error=STOP_REQUESTED)
+    await ChatTask.filter(id=task.id, status__in=['running', 'waiting_input']).update(status='cancelling', error=STOP_REQUESTED)
     await ChatTask.filter(id=task.id, status='recovering').update(error=STOP_REQUESTED)
     return SuccessResponse(data=await task_data(await require_task(task.id, user)))
 
@@ -490,7 +504,7 @@ async def retry_task(old, user, directory=None):
         async with in_transaction() as conn:
             conversation = await require_conversation(old.conversation_id, user.id, connection=conn)
             latest = await ChatTask.filter(conversation_id=conversation.id, generation=conversation.generation).using_db(conn).order_by('-id').first()
-            if old.status not in ('success', 'failed', 'cancelled') or (latest and latest.status in ('pending', 'running', 'cancelling', 'recovering')):
+            if old.status not in ('success', 'failed', 'cancelled') or (latest and latest.status in ('pending', 'running', 'waiting_input', 'cancelling', 'recovering')):
                 raise HTTPException(409, '请等待当前会话任务结束后再重试')
             original_message = await ChatMessage.filter(id=old.user_message_id).using_db(conn).first()
             contents = await asyncio.to_thread(history_store().message_contents, user.id, conversation.id, conversation.generation)
@@ -508,7 +522,12 @@ async def retry_task(old, user, directory=None):
                                                  role='assistant', using_db=conn)
             await write_history_events(user.id, conversation.id, [
                 {'type': 'message_content', 'generation': conversation.generation, 'message_id': assistant.id, 'content': ''}])
-            task = await ChatTask.create(conversation_id=conversation.id, generation=conversation.generation,
+            if old.task_type == 'optimize':
+                raise HTTPException(409, '优化任务请通过报告重新发起，避免重复保存')
+            from applications.chat.services.creator_service import freeze_context
+            runtime = await freeze_context(conversation, user, conn)
+            task = await ChatTask.create(task_type=runtime['mode'] if runtime else 'chat', runtime_context=runtime,
+                conversation_id=conversation.id, generation=conversation.generation,
                 user_message_id=old.user_message_id, assistant_message_id=assistant.id,
                 retry_of_task_id=old.id, model=old.model,
                 worker_host=socket.gethostname() if directory else None, using_db=conn)

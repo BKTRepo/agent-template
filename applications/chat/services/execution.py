@@ -95,6 +95,8 @@ async def build_request(task, conversation):
     question = contents.get(task.user_message_id)
     if question is None:
         raise RuntimeError('用户消息正文不存在，请检查会话文件')
+    if task.runtime_context:
+        knowledge_ids.update(task.runtime_context.get('target', {}).get('knowledge_ids', []))
     if knowledge_ids:
         from applications.chat.services.retrieval import retrieve
         chunks = await retrieve(user, sorted(knowledge_ids), question)
@@ -122,7 +124,7 @@ async def build_request(task, conversation):
     metadata = next((entry['data'] for entry in events if entry.get('type') == 'created'), {})
     return {'page_context': snapshot.get('context'), 'model': task.model, 'skills': skills, 'knowledge': knowledge, 'messages': list(reversed(messages)),
             'summary': metadata.get('summary') or '', 'older_messages': list(reversed(older)),
-            'case_workbook_headers': STANDARD_CASE_HEADER}, packages
+            'creator': task.runtime_context, 'case_workbook_headers': STANDARD_CASE_HEADER}, packages
 
 
 def stage_skill_packages(packages, input_dir):
@@ -147,7 +149,7 @@ def stage_skill_packages(packages, input_dir):
                     shutil.copyfileobj(src, dst)
 
 
-async def _read_events(process, task, assistant_id, skill_ids, user_id, task_timeout=None):
+async def _read_events(process, task, assistant_id, skill_ids, user_id, input_dir=None, task_timeout=None):
     result, response, last_flush = None, '', 0.0
     while line := await process.stdout.readline():
         raw = line.decode('utf-8', errors='replace').strip()
@@ -213,7 +215,33 @@ async def _read_events(process, task, assistant_id, skill_ids, user_id, task_tim
                 await clarification.clear(task.id)
                 if task_timeout and remaining is not None:
                     task_timeout.reschedule(loop.time() + remaining)
+        elif event.get('type') == 'question':
+            from .user_questions import create_question, wait_answer
+            if not isinstance(event.get('id'), str) or len(event['id']) > 128:
+                raise RuntimeError('澄清问题标识无效')
+            question = await create_question(task, user_id, event['id'], event.get('questions'))
+            loop = asyncio.get_running_loop()
+            remaining = max(0, task_timeout.when() - loop.time()) if task_timeout and task_timeout.when() else None
+            if task_timeout:
+                task_timeout.reschedule(None)
+            try:
+                await wait_answer(question.id, process, input_dir, task)
+            finally:
+                if task_timeout and remaining is not None:
+                    task_timeout.reschedule(loop.time() + remaining)
+        elif event.get('type') == 'question_ack':
+            from .user_questions import acknowledge_answer
+            await acknowledge_answer(task.id, event.get('id'))
+        elif event.get('type') == 'session' and isinstance(event.get('id'), str):
+            await ChatTask.filter(id=task.id).update(sdk_session_id=event['id'][:128])
+        elif event.get('type') == 'execution_trace' and task.runtime_context is not None:
+            trace = task.runtime_context.setdefault('execution_trace', [])
+            if len(trace) < 100 and isinstance(event.get('id'), str):
+                trace.append({key: event[key] for key in ['id', 'command', 'result', 'is_error'] if key in event})
         elif event.get('type') == 'result':
+            if task.runtime_context is not None:
+                task.runtime_context['metrics'] = event.get('metrics', {})
+
             result = event.get('text') or response
             if not isinstance(result, str) or len(result) > 500000:
                 raise RuntimeError('回复超过长度上限')
@@ -232,11 +260,12 @@ async def _read_events(process, task, assistant_id, skill_ids, user_id, task_tim
     return result
 
 
+
 async def _watch_cancel(process, task_id, container_name):
     ticks = 0
     while process.returncode is None:
         await asyncio.sleep(1)
-        if not await ChatTask.filter(id=task_id, status='running').exists():
+        if not await ChatTask.filter(id=task_id, status__in=['running', 'waiting_input']).exists():
             try:
                 await _remove_container(container_name)
             finally:
@@ -248,7 +277,7 @@ async def _watch_cancel(process, task_id, container_name):
             return
         ticks += 1
         if ticks % 10 == 0:
-            await ChatTask.filter(id=task_id, status='running').update(heartbeat_at=datetime.now())
+            await ChatTask.filter(id=task_id, status__in=['running', 'waiting_input']).update(heartbeat_at=datetime.now())
 
 
 async def _remove_container(name):
@@ -271,7 +300,7 @@ async def _remove_container(name):
 
 async def recover_stale_tasks():
     cutoff = datetime.now() - timedelta(minutes=2)
-    rows = await ChatTask.filter(status__in=['running', 'cancelling', 'recovering'],
+    rows = await ChatTask.filter(status__in=['running', 'waiting_input', 'cancelling', 'recovering'],
         worker_host=socket.gethostname(), heartbeat_at__lt=cutoff).limit(50)
     for row in rows:
         if row.status != 'recovering':
@@ -282,6 +311,9 @@ async def recover_stale_tasks():
             if not claimed:
                 continue
         if await _remove_container(f'floating-chat-{row.id}'):
+            from applications.chat.models.creator_model import ChatUserQuestion, SkillOptimizationRecord
+            await ChatUserQuestion.filter(task_id=row.id, status__in=['pending', 'submitted']).update(status='cancelled')
+            await SkillOptimizationRecord.filter(task_id=row.id, status='running').update(status='failed')
             try:
                 await asyncio.to_thread(retain_task_uploads, row.id)
             except OSError:
@@ -315,7 +347,7 @@ def _read_artifact_manifest(path: Path) -> dict[str, str]:
         return {}
 
 
-def _collect_artifact_files(output_dir: Path) -> list[tuple[Path, str | None]]:
+def _collect_artifact_files(output_dir: Path, excluded_paths=()) -> list[tuple[Path, str | None]]:
     files = []
     manifest_types = {}
     for directory, _, names in output_dir.walk(follow_symlinks=False):
@@ -326,7 +358,8 @@ def _collect_artifact_files(output_dir: Path) -> list[tuple[Path, str | None]]:
                 manifest_types.setdefault((relative_dir / name).as_posix(), kind)
         for name in names:
             path = directory / name
-            if name == '_artifacts.json' or path.is_symlink() or not path.is_file():
+            if (name == '_artifacts.json' or path.relative_to(output_dir).as_posix() in excluded_paths
+                    or path.is_symlink() or not path.is_file()):
                 continue
             if len(files) >= 20 or path.stat().st_size > 20 * 1024 * 1024:
                 raise RuntimeError('生成文件超过数量或大小限制')
@@ -369,6 +402,7 @@ async def execute_task(task_id):
     if not await ChatTask.filter(id=task_id, status='pending').update(
             status='running', started_at=datetime.now(), heartbeat_at=datetime.now(), worker_host=socket.gethostname()):
         return
+    await task.refresh_from_db()
     process = watcher = None
     name = None
     temporary = None
@@ -392,6 +426,9 @@ async def execute_task(task_id):
         temporary = Path(tempfile.mkdtemp(prefix=f'task-{task.id}-', dir=work_root))
         input_dir, output_dir = temporary / 'input', temporary / 'output'
         input_dir.mkdir(); output_dir.mkdir()
+        from .creator_service import stage_creator
+        await asyncio.to_thread(stage_creator, task.runtime_context, input_dir)
+        await ChatTask.filter(id=task.id, status='running').update(workspace_key=temporary.relative_to(Path(PROJECT_CONFIG.OUTPUT_DATAGRAM_DIR).resolve()).as_posix(), runtime_context=task.runtime_context)
         await asyncio.to_thread(stage_skill_packages, packages, input_dir)
         request['attachments'] = await stage_attachments(task, input_dir)
         from applications.chat.services.page_context import request_snapshots
@@ -415,13 +452,15 @@ async def execute_task(task_id):
         try:
             async with asyncio.timeout(PROJECT_CONFIG.CHAT_SANDBOX_TIMEOUT_SECONDS) as task_timeout:
                 answer = await _read_events(process, task, task.assistant_message_id,
-                                            {s['id'] for s in request['skills']}, conversation.user_id, task_timeout)
+                                            {s['id'] for s in request['skills']}, conversation.user_id,
+                                            input_dir=input_dir, task_timeout=task_timeout)
                 returncode = await process.wait()
         except TimeoutError:
             raise RuntimeError('对话容器执行超时，请缩小任务范围后重试') from None
         if returncode or answer is None:
             raise RuntimeError('模型容器未正常完成，请检查网关配置和容器日志')
-        files = await asyncio.to_thread(_collect_artifact_files, output_dir)
+        excluded_paths = {'skill.zip', 'evaluation-report.json', 'optimization-report.json'} if task.runtime_context else set()
+        files = await asyncio.to_thread(_collect_artifact_files, output_dir, excluded_paths)
         final_dir = artifact_root() / 'conversations' / conversation.id / str(task.generation) / str(task.id)
         final_dir.mkdir(parents=True, exist_ok=False)
         staged = []
@@ -441,6 +480,16 @@ async def execute_task(task_id):
             running = await ChatTask.filter(id=task.id, status='running').using_db(conn).select_for_update().first()
             if not current or current.state or current.generation != task.generation or not running:
                 raise RuntimeError('会话已清空或任务已取消')
+            if task.runtime_context:
+                from .creator_service import register_package
+                context = task.runtime_context
+                if context.get('mode') != 'create':
+                    raise RuntimeError('本期暂不开放技能评测和优化')
+                archive = output_dir / 'skill.zip'
+                if archive.is_file() and not archive.is_symlink():
+                    if archive.stat().st_size > 50 * 1024 * 1024:
+                        raise RuntimeError('生成技能包超过50MB')
+                    await register_package(task, archive.read_bytes(), conversation.user_id, context, conn)
             existing = await ChatMessage.filter(id=task.assistant_message_id).using_db(conn).select_for_update().first()
             if existing:
                 if not existing.unread and answer:
@@ -462,12 +511,15 @@ async def execute_task(task_id):
         schedule_history(conversation.user_id, conversation.id)
     except Exception as exc:
         LOGGER.warning('悬浮窗任务执行失败: task_id={}, type={}', task_id, type(exc).__name__)
-        await ChatTask.filter(id=task_id, status='running').update(status='failed', error=str(exc)[:300], finished_at=datetime.now())
+        await ChatTask.filter(id=task_id, status__in=['running', 'waiting_input']).update(status='failed', error=str(exc)[:300], finished_at=datetime.now())
     finally:
         try:
             await asyncio.to_thread(retain_task_uploads, task_id)
         except OSError:
             LOGGER.warning('临时附件保留时间更新失败: task_id={}', task_id)
+        from applications.chat.models.creator_model import ChatUserQuestion, SkillOptimizationRecord
+        await ChatUserQuestion.filter(task_id=task_id, status__in=['pending', 'submitted']).update(status='cancelled')
+        await SkillOptimizationRecord.filter(task_id=task_id, status='running').update(status='failed')
         if watcher:
             watcher.cancel()
             await asyncio.gather(watcher, return_exceptions=True)

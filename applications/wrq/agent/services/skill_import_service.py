@@ -560,13 +560,27 @@ class SkillImportService:
             await self.import_one(request.import_id, selection, user)
         return await self.status(request.import_id, user)
 
-    async def import_one(self, batch_id, selection, user):
+    async def import_one(self, batch_id, selection, user, *, full_update=False, client_request_id=None):
         new_paths, definitions = [], []
         try:
             async with in_transaction() as db:
                 # Batch lock also serializes same-batch retries, regardless of HTTP request order.
                 batch = await SkillImportBatch.filter(id=batch_id, owner_login=user_login_name(user)).using_db(db).select_for_update().first()
                 item = await SkillImportItem.filter(id=selection.item_id, batch_id=batch_id).using_db(db).select_for_update().first()
+                if not batch or not item:
+                    raise DeveloperError('导入批次不存在或无权访问', 404)
+                is_update = item.payload.get('operation') == 'full_update'
+                if is_update != full_update:
+                    raise DeveloperError('请通过技能详情的确认覆盖更新入口操作', 409)
+                if full_update:
+                    frozen = item.payload['update_target']
+                    if (item.skill_id != frozen['skill_id'] or selection.expected_revision != frozen['revision'] or
+                        selection.name != frozen['name'] or selection.class_id != frozen['class_id'] or
+                        selection.application_paso != frozen['application_paso']):
+                        raise DeveloperError('更新目标或归属与准备记录不一致', 409)
+                    previous_request = item.payload.get('client_request_id')
+                    if previous_request and previous_request != client_request_id:
+                        raise DeveloperError('本候选已用于另一更新请求，请刷新结果', 409)
                 if item.status in ("SUCCEEDED", "INVALID"):
                     return
                 if batch.expires_at < now() and (not item.skill_id or item.payload.get('replace_content')):
@@ -587,6 +601,13 @@ class SkillImportService:
                 if not raw_path.is_file() or await asyncio.to_thread(file_hash, raw_path) != item.payload["markdown_hash"]:
                     raise DeveloperError("暂存定义文件缺失或已改变，请重新上传")
                 raw = raw_path.read_bytes().decode("utf-8-sig")
+                if full_update:
+                    from .skill_class_service import require_available_class, published_content
+                    from .skill_contract_validation import validate_declared_schemas
+                    klass = await require_available_class(selection.class_id, db, published_snapshot=True)
+                    declared = {f['relative_path']: (directory / f['storage']).read_bytes()
+                        for f in item.payload['attachments'] if f['relative_path'] in ('schema_input.json', 'schema_output.json')}
+                    validate_declared_schemas(declared, published_content(klass))
                 resources = []
                 source_dir = self.root / "sources"
                 source_dir.mkdir(parents=True, exist_ok=True)
@@ -612,14 +633,25 @@ class SkillImportService:
                     resource_usage=DEFAULT_USAGE, uploaded_resources=resources, skill_markdown=raw)
                 if item.skill_id:
                     existing = await self.crud.get(item.skill_id, user, db)
-                    if self.crud.status_value(existing.display_status) != 'DRAFT':
+                    if full_update:
+                        if self.crud.status_value(existing.display_status) == 'DEBUGGING':
+                            raise DeveloperError('技能正在调试，请结束调试后再覆盖更新', 409)
+                    elif self.crud.status_value(existing.display_status) != 'DRAFT':
                         raise DeveloperError("该技能已进入调试或发布流程，请在开发者中心详情中编辑", 409)
                     form.expected_revision = selection.expected_revision
-                    skill = await self.crud.save_in_transaction(item.skill_id, user, form, db, artifacts=definitions)
+                    if full_update:
+                        header, _ = parse_definition(raw)
+                        form = DeveloperSkillForm.model_validate({**form.model_dump(), 'resource_usage':
+                            header.get('resource_usage') or (DEFAULT_USAGE if resources else '本技能无额外挂载资源。')})
+                    skill = await self.crud.save_in_transaction(item.skill_id, user, form, db, artifacts=definitions,
+                        import_definition=full_update)
                 else:
                     skill = await self.crud.create_in_transaction(user, form, db, artifacts=definitions, definition_origin="import")
                 item.status, item.skill_id, item.errors, item.selection = "SUCCEEDED", skill.id, [], selection.model_dump()
-                await item.save(using_db=db, update_fields=['status', 'skill_id', 'errors', 'selection'])
+                if full_update:
+                    item.payload = {**item.payload, 'client_request_id': client_request_id,
+                        'applied_revision': skill.current_revision, 'applied_version_id': skill.current_version_id}
+                await item.save(using_db=db, update_fields=['status', 'skill_id', 'errors', 'selection', 'payload'])
         except BaseException as exc:
             for path in new_paths:
                 path.unlink(missing_ok=True)

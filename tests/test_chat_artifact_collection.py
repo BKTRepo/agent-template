@@ -80,6 +80,7 @@ class ChatGeneratedArtifactTests(unittest.IsolatedAsyncioTestCase):
     async def test_completed_task_saves_nested_workbook_and_markdown(self):
         await Tortoise.init(db_url='sqlite://:memory:', modules={'models': [
             'applications.chat.models.chat_model', 'applications.user.models.user_model',
+            'applications.chat.models.creator_model',
         ]})
         self.addAsyncCleanup(Tortoise.close_connections)
         await Tortoise.generate_schemas()

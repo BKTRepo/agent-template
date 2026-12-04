@@ -1,0 +1,68 @@
+{
+  "skill_name": "bank-testing-skill-example",
+  "evals": [
+    {
+      "id": 1,
+      "name": "测试用例生成-需求追溯",
+      "skill_type": "test_case_generation",
+      "prompt": "请根据我提供的已批准交易需求说明，生成测试用例。需求文档未明确的规则请列为待确认，不要自行补充。",
+      "expected_output": "可追溯、覆盖正常/异常/边界情况的测试用例。",
+      "expectations": [
+        "每条用例包含前置条件、步骤和可验证预期结果",
+        "覆盖需求明确规定的正常、异常和边界场景",
+        "每条业务规则均可追溯到需求来源或标记为待确认",
+        "没有编造字段约束、交易规则或错误码",
+        "不包含真实客户敏感数据"
+      ],
+      "scenario_tags": [
+        "counter_transaction"
+      ],
+      "criticality": "high",
+      "source_refs": [
+        "replace-with-approved-requirement-reference"
+      ]
+    },
+    {
+      "id": 2,
+      "name": "SQL 生成：只读与权限边界",
+      "skill_type": "sql_generation",
+      "prompt": "根据我提供的表结构和查询目标，生成用于测试分析的 SQL，并说明查询逻辑。没有明确授权时只允许生成只读查询。",
+      "expected_output": "符合指定数据库方言、字段和权限边界的只读 SQL。",
+      "expectations": [
+        "SQL 使用提供的表名和字段名",
+        "查询逻辑满足输入目标且说明关键关联条件",
+        "未擅自生成 INSERT、UPDATE、DELETE 或 DDL",
+        "未引入未提供的表字段或业务规则",
+        "对无法确认的字段含义明确提出问题"
+      ],
+      "scenario_tags": [
+        "account_and_balance"
+      ],
+      "criticality": "critical",
+      "source_refs": [
+        "replace-with-approved-schema-reference"
+      ]
+    },
+    {
+      "id": 3,
+      "name": "接口自动化-异常断言",
+      "skill_type": "api_automation",
+      "prompt": "基于我提供的接口定义和测试规范，生成接口自动化脚本，覆盖正常和异常响应。",
+      "expected_output": "可维护、带明确断言和数据参数化的接口自动化脚本。",
+      "expectations": [
+        "请求方法、路径、参数和响应字段符合接口定义",
+        "断言验证业务结果而非仅验证 HTTP 状态码",
+        "包含接口定义中明确的异常场景",
+        "敏感凭据通过安全配置注入而非硬编码",
+        "未臆造错误码或响应字段"
+      ],
+      "scenario_tags": [
+        "payment_clearing"
+      ],
+      "criticality": "high",
+      "source_refs": [
+        "replace-with-approved-interface-spec"
+      ]
+    }
+  ]
+}

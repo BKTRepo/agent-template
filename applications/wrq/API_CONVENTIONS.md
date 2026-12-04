@@ -1,5 +1,11 @@
 # WRQ 接口开发规范与当前清单
 
+## 内置 Skill Creator（2026-12-03）
+
+新增 `/skills/creator` 创作、包预览/导入、AI评测报告及优化接口，全部为 GET/POST，业务参数不使用路径占位符。导入及优化沿用既有技能事务和修订校验。完整接口表、迁移和依赖见 [Skill Creator 集成与部署](../chat/SKILL_CREATOR.md)。通用澄清接口位于 `/chat/question`，回答后继续原任务。
+
+报告正文及展示索引保存在 Markdown/JSON 文件中。`POST /skills/creator/optimization/start` 只创建会话并返回固定提示词，不自动执行或保存；`GET /skills/creator/optimization/detail?optimization_id=...` 查询优化记录和差异，`GET /skills/creator/optimization/export?optimization_id=...` 下载原 Markdown。用户确认后才调用 `POST /skills/creator/optimization/apply`，JSON为 `{optimization_id}`，成功保存回到草稿；评测/优化任务状态与技能状态独立。评测报告下载支持 `GET /skills/creator/evaluation/export?report_id=...&format=markdown`。
+
 ## 技能中心筛选联动
 
 应用目录的页面查询统一支持局部降级：`applications_status` 为 `ready`（正常）、
@@ -309,3 +315,12 @@ APPLICATION_CATALOG_CACHE_SECONDS 默认 3600 秒（1 小时）。原 WRQ_PORTAL
 `GET /skills/classes/list` 与 `GET /skills/classes/get` 对首次未发布的大类仅允许创建者查看，包括详情编号访问；管理员不额外获得草稿查看权限。已发布过的大类在待发布修改期间，其他用户继续读取上次发布的名称、阶段和契约。
 
 列表 `total/pages/items` 对应当前用户可见的已发布大类和本人草稿；`summary.total/stages[].count/covered_stages/unassigned` 仅统计已发布的大类及其发布阶段。因此创建者在计数为 0 的阶段下仍可能看到自己的草稿，统计不受当前筛选或分页影响。编辑界面重新读取详情，优先回填数据库描述字段；历史描述为空时兼容已有 schema 的描述或完整 JSON，不自动修改数据库或截断契约。
+
+## Skill Creator 创建与全量更新（2026-12-04）
+
+- Creator 仅开放 create；评测和优化路由本期不挂载，旧模式执行被拒绝。
+- GET `/skills/creator/package/download?package_id=...`：下载本人完整 ZIP，保持原内容及哈希。
+- POST `/skills/developer/import/update-prepare`：multipart `target_skill_id`、`expected_revision`、`manifest`、`files`；完整单技能校验后返回 `update_token`、冻结目标和清单。
+- POST `/skills/developer/import/update-confirm`：JSON `update_token`、`target_skill_id`、`expected_revision`、`client_request_id`；复用完整保存事务，全量替换当前内容及资源，原历史保留，回到草稿；版本号仅在上线时改变。
+- 更新候选复用现有导入明细，不新增表；不能经普通导入确认绕过目标绑定。修订冲突、无权操作、过期和重复请求按服务端结果处理。
+- 澄清 GET/POST 与附件接口、最终归属和完整接口说明见 `applications/chat/SKILL_CREATOR.md`。

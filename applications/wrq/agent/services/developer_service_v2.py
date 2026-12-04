@@ -290,7 +290,7 @@ class DeveloperSkillCrud:
                 raise DeveloperError('名称或版本发生冲突，请刷新后重试',409) from exc
             raise
 
-    async def save_in_transaction(self,skill_id,user,data,db,*,artifacts,definition=False):
+    async def save_in_transaction(self,skill_id,user,data,db,*,artifacts,definition=False,import_definition=False):
         await self.lock_name_catalog(db)
         from .knowledge_notification_service import lock_mount_knowledge
         await lock_mount_knowledge(skill_id, knowledge_ids(data.resource_ids), db)
@@ -300,7 +300,7 @@ class DeveloperSkillCrud:
         if not await self.name_available(data.name,skill.id,db):
             raise DeveloperError('该技能名称已存在，请更换',409,'name')
         _, previous_form = await version_and_form(skill.current_version_id,db)
-        imported = previous_form.definition_origin == 'import'
+        imported = import_definition or previous_form.definition_origin == 'import'
         markdown = (data.skill_markdown or read_markdown(previous_form.skill_markdown_path)) if imported else (data.skill_markdown if definition else None)
         skill.current_revision+=1
         skill.display_status='DRAFT'
