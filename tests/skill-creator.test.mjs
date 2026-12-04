@@ -1,0 +1,190 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import React from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { useAuthStore } from '../src/stores/authStore.ts'
+import { CreatorBanner, CreatorResultCards, CreatorPackageDialog } from '../src/components/assistant/CreatorDialogs.tsx'
+import UserQuestionCard from '../src/components/assistant/UserQuestionCard.tsx'
+import { openSkillCreator, answerQuestion, importCreatorPackage, downloadCreatorPackage } from '../src/api/skillCreator.ts'
+import { getChatConversation, getChatTask, listChatMessages } from '../src/api/assistant.ts'
+import { prepareSkillUpdate, confirmSkillUpdate } from '../src/api/skillUpdateImport.ts'
+import SkillUpdateImportDialog from '../src/components/developer/SkillUpdateImportDialog.tsx'
+import { downloaded } from './fixtures/resourceStorage.mjs'
+
+const success = data => Response.json({ status: 'success', data })
+async function mocked(handler, run) {
+  const original = globalThis.fetch
+  useAuthStore.getState().setSession({ token: 'creator-token', username: 'creator', alias: 'Creator' })
+  globalThis.fetch = handler
+  try { return await run() } finally { globalThis.fetch = original; useAuthStore.getState().setSession(null) }
+}
+
+test('新建入口允许不填管理信息，打开后仅预填提示词', async () => {
+  await mocked(async (url, options) => {
+    assert.equal(url, '/skills/creator/open')
+    assert.equal(options.method, 'POST')
+    assert.deepEqual(JSON.parse(options.body), { mode: 'create', suggested_context: {} })
+    return success({ conversation: { id: 'c1' }, prompt: '请澄清我的需求' })
+  }, async () => {
+    assert.deepEqual(await openSkillCreator('create'), { conversationId: 'c1', prompt: '请澄清我的需求' })
+  })
+  const html = renderToStaticMarkup(React.createElement(CreatorBanner, { onCreate() {} }))
+  assert.match(html, /用 AI 生成/)
+  assert.match(html, /type="button"/)
+})
+
+test('澄清问题支持多选和自由输入，未填完时提交按钮禁用', () => {
+  const question = { id: 'a'.repeat(32), status: 'pending', questions: [{ question: '输出哪些内容？', multiSelect: true, options: [{ label: '正向场景', description: '基本流程' }, { label: '异常场景' }] }] }
+  const html = renderToStaticMarkup(React.createElement(UserQuestionCard, { question }))
+  assert.match(html, /type="checkbox"/)
+  assert.match(html, /补充回答：输出哪些内容/)
+  assert.match(html, /提交并继续/)
+  assert.match(html, /disabled=""/)
+  const ended = renderToStaticMarkup(React.createElement(UserQuestionCard, { question: { ...question, status: 'cancelled' } }))
+  assert.doesNotMatch(ended, /提交并继续/)
+})
+
+test('回答提交到原问题，含附件时使用multipart；不创建新聊天任务', async () => {
+  let calls = 0
+  await mocked(async (url, options) => {
+    calls++
+    assert.equal(options.method, 'POST')
+    if (calls === 1) {
+      assert.equal(url, '/chat/question/answer')
+      assert.deepEqual(JSON.parse(options.body), { question_id: 'question1', answers: { Q: ['A', 'B'] }, response: '' })
+    } else {
+      assert.equal(url, '/chat/question/answer-with-files')
+      assert.ok(options.body instanceof FormData)
+      assert.equal(JSON.parse(options.body.get('answer')).response, '见附件')
+      assert.equal(options.body.get('files').name, 'sample.txt')
+    }
+    return success({ status: 'submitted' })
+  }, async () => {
+    await answerQuestion('question1', { Q: ['A', 'B'] })
+    await answerQuestion('question1', {}, '见附件', [new File(['sample'], 'sample.txt')])
+  })
+  assert.equal(calls, 2)
+})
+
+test('导入确认使用最终表单归属，字段全部放请求体', async () => {
+  const body = { package_id: 'p1', name: '确认名称', class_id: 8, application_paso: 'APP2', test_stage_id: 3 }
+  await mocked(async (url, options) => {
+    assert.equal(url, '/skills/creator/package/import')
+    assert.deepEqual(JSON.parse(options.body), body)
+    return success({ skill_id: 42 })
+  }, async () => assert.deepEqual(await importCreatorPackage(body), { skill_id: 42 }))
+})
+
+test('会话和等待任务保留内置技能、问题以及生成结果，刷新可恢复展示', async () => {
+  const question = { id: 'q1', questions: [{ question: '选择' }], status: 'pending' }
+  const result = { packages: [], reports: [], optimization: null }
+  await mocked(async url => {
+    if (url.startsWith('/chat/conversation/detail')) return success({ id: 'c1', title: 'Creator', system_skills: ['skill-creator'], workflow_context: { mode: 'create' } })
+    if (url.startsWith('/chat/task')) return success({ task_id: 5, status: 'waiting_input', message_id: 6, content: '', questions: [question], creator_result: result })
+    return success([{ id: 6, role: 'assistant', content: '准备创建', task_id: 5, task_status: 'waiting_input', questions: [question], creator_result: result }])
+  }, async () => {
+    assert.deepEqual((await getChatConversation('c1')).systemSkills, ['skill-creator'])
+    const task = await getChatTask(5)
+    assert.equal(task.status, 'waiting_input'); assert.equal(task.questions[0].id, 'q1')
+    const messages = await listChatMessages('c1')
+    assert.equal(messages[0].taskStatus, 'waiting_input'); assert.equal(messages[0].questions[0].id, 'q1')
+    assert.deepEqual(messages[0].creatorResult, result)
+  })
+})
+
+
+test('延期评测优化卡片不再展示，真实生成包可查看和导入', () => {
+  const old = renderToStaticMarkup(React.createElement(CreatorResultCards, { value: { packages: [], reports: [{ score: 82 }], optimization: { status: 'ready' } } }))
+  assert.equal(old, '')
+  const row = { id: 'p1', name: '生成技能', files: [{ path: 'SKILL.md', size: 20 }], validation: { format_valid: true, contract_verified: false }, suggested_context: {} }
+  const html = renderToStaticMarkup(React.createElement(CreatorResultCards, { value: { packages: [row] } }))
+  assert.match(html, /查看产出物/); assert.match(html, /一键导入/); assert.match(html, /格式校验通过/)
+  assert.doesNotMatch(html, /契约校验通过|评测|优化/)
+  const preview = renderToStaticMarkup(React.createElement(CreatorPackageDialog, { value: row, importing: false, onClose() {} }))
+  assert.match(preview, /生成产出物/); assert.match(preview, /导出完整 ZIP/); assert.match(preview, /一键导入/)
+})
+
+test('ZIP导出鉴权请求返回完整字节，不下载Markdown清单', async () => {
+  await mocked(async (url, options) => {
+    assert.equal(url, '/skills/creator/package/download?package_id=p1')
+    assert.equal(options.headers.token, 'creator-token')
+    return new Response(new Uint8Array([80, 75, 3, 4]), { headers: { 'Content-Type': 'application/zip' } })
+  }, async () => {
+    await downloadCreatorPackage('p1', '测试技能')
+    assert.equal(downloaded.name, 'Skill包_测试技能.zip')
+    assert.deepEqual([...new Uint8Array(await downloaded.blob.arrayBuffer())], [80,75,3,4])
+  })
+})
+
+test('全量更新准备绑定目标及修订，保留文件相对路径', async () => {
+  const files = [{ file: new File(['---'], 'SKILL.md'), path: 'root/SKILL.md' }, { file: new File(['data'], 'sample.txt'), path: 'root/references/sample.txt' }]
+  const limits = { max_files: 1000, max_batch_bytes: 10000, max_file_bytes: 10000 }
+  await mocked(async (url, options) => {
+    assert.equal(url, '/skills/developer/import/update-prepare'); assert.equal(options.method,'POST')
+    assert.ok(options.body instanceof FormData)
+    assert.equal(options.body.get('target_skill_id'),'41'); assert.equal(options.body.get('expected_revision'),'7')
+    const manifest = JSON.parse(options.body.get('manifest'))
+    assert.equal(manifest.upload_mode,'directory'); assert.equal(manifest.files[1].path,'root/references/sample.txt')
+    return success({ update_token:'candidate1' })
+  }, async () => assert.equal((await prepareSkillUpdate('41',7,files,limits)).update_token,'candidate1'))
+})
+
+test('更新确认只提交冻结候选及幂等键，业务参数不放URL', async () => {
+  const candidate={ update_token:'candidate1', target:{skill_id:41,revision:7} }
+  await mocked(async (url,options) => {
+    assert.equal(url,'/skills/developer/import/update-confirm')
+    assert.deepEqual(JSON.parse(options.body),{update_token:'candidate1',target_skill_id:41,expected_revision:7,client_request_id:'stable-request-identifier'})
+    return success({skill_id:41,revision:8,status:'DRAFT',version:'2.1.0'})
+  },async()=>assert.equal((await confirmSkillUpdate(candidate,'stable-request-identifier')).revision,8))
+})
+
+test('覆盖弹窗未选择文件时不可提交，说明全量替换和历史保留', () => {
+  const value={id:'41',name:'当前技能',version:'2.1.0',revision:7,classId:'1',applicationIds:['APP1']}
+  const html=renderToStaticMarkup(React.createElement(SkillUpdateImportDialog,{value,onClose(){},async onUpdated(){}}))
+  assert.match(html,/disabled=""[^>]*>确认覆盖更新/)
+  assert.match(html,/全量替换/); assert.match(html,/本期不支持回滚/);assert.match(html,/状态|草稿/)
+  assert.match(html,/选择文件夹/)
+})
+
+
+test('更新上传拒绝超限及规范化后重名路径，不发送请求', async () => {
+  let called=false
+  const limits={max_files:2,max_batch_bytes:5,max_file_bytes:4}
+  await mocked(async()=>{called=true;return success({})},async()=>{
+    await assert.rejects(prepareSkillUpdate('41',1,[{file:new File(['12345'],'SKILL.md'),path:'SKILL.md'}],limits),/数量或大小/)
+    await assert.rejects(prepareSkillUpdate('41',1,[{file:new File(['a'],'SKILL.md'),path:'root/SKILL.md'},{file:new File(['b'],'skill.md'),path:'ROOT/skill.md'}],limits),/相对路径重复/)
+    await assert.rejects(prepareSkillUpdate('41',1,[],limits),/请选择/)
+  })
+  assert.equal(called,false)
+})
+
+test('ZIP下载失败返回JSON错误，不保存成伪ZIP文件', async () => {
+  const previous=downloaded
+  await mocked(async()=>Response.json({status:'failure',message:'文件校验失败'},{status:409}),async()=>{
+    await assert.rejects(downloadCreatorPackage('p1','技能'),/文件校验失败/)
+  })
+  assert.equal(downloaded,previous)
+})
+
+test('下载途中账号变化时不交付前一个账号的ZIP', async () => {
+  const previous=downloaded
+  await mocked(async()=>{
+    useAuthStore.getState().setSession({token:'another-account',username:'other',alias:'Other'})
+    return new Response(new Uint8Array([80,75,3,4]),{headers:{'Content-Type':'application/zip'}})
+  },async()=>{await assert.rejects(downloadCreatorPackage('p1','技能'),/账号已改变|账号已切换|登录身份|重新操作/)} )
+  assert.equal(downloaded,previous)
+})
+
+test('过期澄清不显示继续按钮，已提交回答保留可见', () => {
+  const base={id:'a'.repeat(32),questions:[{question:'格式',options:[{label:'Excel'}]}],expires_at:'2020-01-01'}
+  const expired=renderToStaticMarkup(React.createElement(UserQuestionCard,{question:{...base,status:'expired'}}))
+  assert.match(expired,/该问题已结束/);assert.doesNotMatch(expired,/提交并继续/)
+  const delivered=renderToStaticMarkup(React.createElement(UserQuestionCard,{question:{...base,status:'delivered',answers:{'格式':'Excel'}}}))
+  assert.match(delivered,/回答已提交/);assert.match(delivered,/Excel/);assert.doesNotMatch(delivered,/提交并继续/)
+})
+
+test('产出物展示转义不可信名称，不执行HTML', () => {
+  const row={id:'p1',name:'<img src=x onerror=alert(1)>',files:[{path:'SKILL.md',size:10}],validation:{format_valid:true,contract_verified:false},suggested_context:{}}
+  const html=renderToStaticMarkup(React.createElement(CreatorResultCards,{value:{packages:[row]}}))
+  assert.match(html,/&lt;img/);assert.doesNotMatch(html,/<img src=x/)
+})

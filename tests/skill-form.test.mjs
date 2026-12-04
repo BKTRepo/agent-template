@@ -59,8 +59,12 @@ test('技能资源和沙箱需求文档分别按定稿格式校验', () => {
  const mb = 1024 * 1024
  assert.equal(validateResourceFiles([new File([new Uint8Array(50 * mb + 1)], 'large.pdf')], [], documentExtensions, debugDocumentLimits).accepted.length, 0)
 })
-test('知识库取消大小和个数控制，格式与空文件校验保留', () => {
- assert.equal(validateResourceFiles([{name:'large.pdf',size:800*1024*1024}],[],knowledgeExtensions,knowledgeFileLimits).accepted.length,1)
+test('知识库文件总量上限200MB、不限制个数，格式与空文件校验保留', () => {
+ const maxBytes=200*1024*1024
+ assert.equal(validateResourceFiles([{name:'boundary.pdf',size:maxBytes}],[],knowledgeExtensions,knowledgeFileLimits).accepted.length,1)
+ assert.equal(validateResourceFiles([{name:'large.pdf',size:maxBytes+1}],[],knowledgeExtensions,knowledgeFileLimits).accepted.length,0)
+ assert.equal(validateResourceFiles([{name:'new.txt',size:1}],[{name:'existing.pdf',size:maxBytes}],knowledgeExtensions,knowledgeFileLimits).accepted.length,0)
+ assert.equal(validateResourceFiles([{name:'first.pdf',size:100*1024*1024},{name:'second.pdf',size:100*1024*1024+1}],[],knowledgeExtensions,knowledgeFileLimits).accepted.length,1)
  assert.equal(validateResourceFiles(Array.from({length:101},(_,i)=>({name:`${i}.txt`,size:1})),[],knowledgeExtensions,knowledgeFileLimits).accepted.length,101)
  assert.equal(validateResourceFiles([{name:'empty.txt',size:0}],[],knowledgeExtensions,knowledgeFileLimits).accepted.length,0)
 })

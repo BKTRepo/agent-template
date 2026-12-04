@@ -89,7 +89,7 @@ test('复用知识库搜索参数，真实空结果不展示示例，401清除�
   globalThis.fetch = async request => { url = request; return response([]) }
   try {
     const result = await searchKnowledgeBases('  交易  ', '测试一组', new AbortController().signal)
-    assert.equal(url, '/knowledge-bases/list?search=%E4%BA%A4%E6%98%93&offset=0&limit=100')
+    assert.equal(url, '/knowledge-bases/list?search=%E4%BA%A4%E6%98%93&offset=0&limit=10')
     assert.equal(result.demo, false)
     assert.deepEqual(result.items, [])
     globalThis.fetch = async () => new Response('{}', { status: 401 })

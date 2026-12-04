@@ -1,8 +1,11 @@
 // 服务端版本/权限替代旧前端造数流程；此处仅在测试中模拟HTTP边界。
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import React from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import PlatformAccount from '../src/components/common/PlatformAccount.tsx'
 import { useAuthStore } from '../src/stores/authStore.ts'
+import { currentUser } from '../src/api/auth.ts'
 import { useDeveloperStore } from '../src/stores/developerStore.ts'
 import { listDeveloperSkills,createDeveloperSkill,updateDeveloperSkill,deleteDeveloperSkill,publishDeveloperSkill,
   getPlatformContext,persistSkillResources } from '../src/api/developerCenter.ts'
@@ -60,15 +63,19 @@ test('刷新通过接口取得列表和目录，空结果保持空白',async()=>
   assert.deepEqual(await listDeveloperSkills(),[])
  })
 })
-test('平台身份由认证接口返回，无登录表单或退出入口',async()=>{
+test('平台身份由认证接口返回，当前账号会话可清除且入口不写死团队',async()=>{
  await mocked(async(url)=>{assert.equal(url,'/skills/developer/get-current-user');return success({id:'1',name:'系统管理员'})},async()=>{
   assert.deepEqual(await getPlatformContext(),{id:'1',name:'系统管理员'})
+  assert.deepEqual(useAuthStore.getState().session,session)
+  // SSR读取Zustand初始快照；当前登录身份通过实际store验证，不模拟浏览器hydration。
+  const account=renderToStaticMarkup(React.createElement(PlatformAccount))
+  assert.match(account,/退出登录/)
+  assert.doesNotMatch(account,/当前团队：|测试一组/)
+  useAuthStore.getState().clearSession()
+  assert.equal(useAuthStore.getState().session,null)
+  assert.equal(JSON.parse(sessionStorage.getItem('znfwdd-session')).state.session,null)
+  assert.match(renderToStaticMarkup(React.createElement(PlatformAccount)),/未登录/)
  })
- const account=readFileSync('src/components/common/PlatformAccount.tsx','utf8')
- assert.doesNotMatch(account,/登录平台|退出登录|type="password"|<Dialog/)
-  assert.match(account,/当前团队：/)
-  assert.match(account,/<strong>测试一组<\/strong>/)
-  assert.match(account,/aria-label="用户头像">何/)
 })
 test('401与非JSON响应提供明确错误，不当作空列表',async()=>{
  await mocked(async()=>Response.json({},{status:401}),async()=>{
@@ -77,6 +84,13 @@ test('401与非JSON响应提供明确错误，不当作空列表',async()=>{
  })
  await mocked(async()=>new Response('<html>error</html>'),async()=>{
   await assert.rejects(listDeveloperSkills(),/返回格式异常/)
+ })
+})
+
+test('登录验证服务不可用时保留刚登录的会话，允许重试',async()=>{
+ await mocked(async()=>Response.json({status:'failure',code:'500500',message:'登录验证服务暂不可用，请稍后重试。'},{status:503}),async()=>{
+  await assert.rejects(currentUser(),/登录验证服务暂不可用/)
+  assert.deepEqual(useAuthStore.getState().session,session)
  })
 })
 test('挂载原文件可从服务器恢复，无需依赖浏览器缓存',async()=>{
