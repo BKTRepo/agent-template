@@ -1,26 +1,20 @@
 import asyncio
-import json
 from pathlib import Path
 import shutil
-from typing import Literal
 from fastapi import APIRouter, Query, File, Form, UploadFile, HTTPException
 from starlette.responses import Response
 from core.responses import SuccessResponse
 from services import DependAuth
 from configure import PROJECT_CONFIG
-from applications.chat.schemas.creator_schema import CreatorOpen, CreatorImport, QuestionAnswer, OptimizeInput, OptimizationApply
+from applications.chat.schemas.creator_schema import CreatorOpen, CreatorImport, QuestionAnswer
 from applications.chat.services import creator_service as service
 from applications.chat.services.creator_storage import builtin_info, read_file
 from applications.chat.services.user_questions import owned_question, pending_questions, submit_answer
 from applications.chat.services.attachments import save_uploads
-from applications.wrq.agent.services.developer_skill_crud import DeveloperSkillCrud
-from applications.chat.models.creator_model import SkillEvaluationReport
 from applications.wrq.http import WrqRoute
 
 creator_router = APIRouter(route_class=WrqRoute)
 question_router = APIRouter()
-# Deferred routes are deliberately not mounted in this release.
-deferred_router = APIRouter(route_class=WrqRoute)
 ID = r'^[0-9a-f]{32}$'
 
 
@@ -77,71 +71,6 @@ async def package_download(package_id: str = Query(pattern=ID), user=DependAuth)
 @creator_router.post('/package/import', summary='Skill Creator-将生成技能导入本人草稿')
 async def import_package(body: CreatorImport, user=DependAuth):
     return SuccessResponse(data=await service.import_package(body, user))
-
-
-@deferred_router.get('/evaluation/list', summary='Skill Creator-查询当前版本评测状态和历史报告')
-async def reports(skill_id: int = Query(gt=0, le=2147483647), user=DependAuth):
-    skill = await DeveloperSkillCrud().get(skill_id, user)
-    from applications.wrq.agent.models.agent_model import SkillForm, SkillVersion, DeveloperSkillClass
-    from applications.wrq.agent.services.skill_class_service import published_content
-    form = await SkillForm.get(skill_version_id=skill.current_version_id)
-    version = await SkillVersion.get(id=skill.current_version_id)
-    klass = await DeveloperSkillClass.get_or_none(id=form.skill_class_id)
-    rows = await SkillEvaluationReport.filter(owner_user_id=user.id, skill_id=skill_id).order_by('-created_at', '-id')
-    return SuccessResponse(data={'skill': {'name': skill.name, 'version': version.version,
-        'class_name': published_content(klass).get('name', '') if klass else '', 'application_paso': form.application_paso},
-        'current_version_id': skill.current_version_id, 'current_revision': skill.current_revision,
-        'evaluated': any(row.skill_version_id == skill.current_version_id and row.skill_revision == skill.current_revision for row in rows),
-        'items': [await service.report_summary(row) for row in rows]})
-
-
-@deferred_router.get('/evaluation/detail', summary='Skill Creator-查看不可变评测报告')
-async def report_detail(report_id: str = Query(pattern=ID), user=DependAuth):
-    row = await service.owned_report(report_id, user)
-    return SuccessResponse(data={**await service.report_summary(row), 'report': service.load_report(row.report_key, row.report_hash)})
-
-
-@deferred_router.get('/evaluation/export', summary='Skill Creator-导出HTML评测报告')
-async def report_export(report_id: str = Query(pattern=ID), format: Literal['html', 'markdown'] = 'html', user=DependAuth):
-    row = await service.owned_report(report_id, user)
-    if format == 'markdown':
-        contents = read_file(row.report_key, row.report_hash) if row.report_key.endswith('.md') else service.evaluation_markdown(row, service.load_report(row.report_key, row.report_hash))
-        return Response(contents, media_type='text/markdown', headers={
-            'Content-Disposition': f'attachment; filename="skill-evaluation-{row.id}.md"', 'X-Content-Type-Options': 'nosniff'})
-    contents = service.export_report_html(row, service.load_report(row.report_key, row.report_hash))
-    return Response(contents, media_type='text/html', headers={
-        'Content-Disposition': f'attachment; filename="skill-evaluation-{row.id}.html"',
-        'X-Content-Type-Options': 'nosniff', 'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'"})
-
-
-@deferred_router.post('/optimization/start', summary='Skill Creator-依据报告优化当前技能草稿')
-async def optimize(body: OptimizeInput, user=DependAuth):
-    return SuccessResponse(data=await service.start_optimization(body, user))
-
-
-@deferred_router.get('/optimization/detail', summary='Skill Creator-查看优化报告和文件差异')
-async def optimization_detail(optimization_id: str = Query(pattern=ID), user=DependAuth):
-    from applications.chat.services.creator_optimization import owned_optimization, optimization_summary
-    row = await owned_optimization(optimization_id, user)
-    if not row.report_key:
-        raise HTTPException(409, '优化报告尚未生成')
-    return SuccessResponse(data={**await optimization_summary(row), 'report': service.load_report(row.report_key, row.report_hash)})
-
-
-@deferred_router.get('/optimization/export', summary='Skill Creator-下载Markdown优化报告')
-async def optimization_export(optimization_id: str = Query(pattern=ID), user=DependAuth):
-    from applications.chat.services.creator_optimization import owned_optimization
-    row = await owned_optimization(optimization_id, user)
-    if not row.report_key:
-        raise HTTPException(409, '优化报告尚未生成')
-    return Response(read_file(row.report_key, row.report_hash), media_type='text/markdown', headers={
-        'Content-Disposition': f'attachment; filename="skill-optimization-{row.id}.md"', 'X-Content-Type-Options': 'nosniff'})
-
-
-@deferred_router.post('/optimization/apply', summary='Skill Creator-用户确认保存优化内容并回到草稿')
-async def optimization_apply(body: OptimizationApply, user=DependAuth):
-    from applications.chat.services.creator_optimization import apply_saved_optimization
-    return SuccessResponse(data=await apply_saved_optimization(body.optimization_id, user))
 
 
 @question_router.get('/list', summary='悬浮窗-查询当前任务的澄清问题')

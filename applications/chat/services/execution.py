@@ -311,9 +311,8 @@ async def recover_stale_tasks():
             if not claimed:
                 continue
         if await _remove_container(f'floating-chat-{row.id}'):
-            from applications.chat.models.creator_model import ChatUserQuestion, SkillOptimizationRecord
+            from applications.chat.models.creator_model import ChatUserQuestion
             await ChatUserQuestion.filter(task_id=row.id, status__in=['pending', 'submitted']).update(status='cancelled')
-            await SkillOptimizationRecord.filter(task_id=row.id, status='running').update(status='failed')
             try:
                 await asyncio.to_thread(retain_task_uploads, row.id)
             except OSError:
@@ -459,7 +458,7 @@ async def execute_task(task_id):
             raise RuntimeError('对话容器执行超时，请缩小任务范围后重试') from None
         if returncode or answer is None:
             raise RuntimeError('模型容器未正常完成，请检查网关配置和容器日志')
-        excluded_paths = {'skill.zip', 'evaluation-report.json', 'optimization-report.json'} if task.runtime_context else set()
+        excluded_paths = {'skill.zip'} if task.runtime_context else set()
         files = await asyncio.to_thread(_collect_artifact_files, output_dir, excluded_paths)
         final_dir = artifact_root() / 'conversations' / conversation.id / str(task.generation) / str(task.id)
         final_dir.mkdir(parents=True, exist_ok=False)
@@ -517,9 +516,8 @@ async def execute_task(task_id):
             await asyncio.to_thread(retain_task_uploads, task_id)
         except OSError:
             LOGGER.warning('临时附件保留时间更新失败: task_id={}', task_id)
-        from applications.chat.models.creator_model import ChatUserQuestion, SkillOptimizationRecord
+        from applications.chat.models.creator_model import ChatUserQuestion
         await ChatUserQuestion.filter(task_id=task_id, status__in=['pending', 'submitted']).update(status='cancelled')
-        await SkillOptimizationRecord.filter(task_id=task_id, status='running').update(status='failed')
         if watcher:
             watcher.cancel()
             await asyncio.gather(watcher, return_exceptions=True)

@@ -346,9 +346,6 @@ async def submit_message(conversation_id, content, selected_model, user, directo
                                          conversation_id=conversation.id, generation=conversation.generation,
                                          user_message_id=message.id, assistant_message_id=assistant.id,
                                          model=model, worker_host=socket.gethostname() if directory else None, using_db=conn)
-            if runtime and runtime.get('optimization_id'):
-                from applications.chat.models.creator_model import SkillOptimizationRecord
-                await SkillOptimizationRecord.filter(id=runtime['optimization_id'], status='pending').using_db(conn).update(task_id=task.id, status='running')
             snapshot = source_snapshot or {'context': page_context, 'skills': list(conversation.skills or []),
                                             'knowledge_bases': list(conversation.knowledge_bases or [])}
             snapshot = {**snapshot, 'attachments': [file.name for file in directory.glob('*/*')] if directory else []}

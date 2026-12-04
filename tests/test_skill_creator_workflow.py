@@ -16,11 +16,11 @@ from tortoise.transactions import in_transaction
 from configure import PROJECT_CONFIG
 from applications.user.models.user_model import User
 from applications.chat.models.chat_model import ChatConversation, ChatMessage, ChatTask
-from applications.chat.models.creator_model import ChatUserQuestion, SkillCreatorPackage, SkillEvaluationReport, SkillOptimizationRecord
+from applications.chat.models.creator_model import ChatUserQuestion, SkillCreatorPackage
 from applications.chat.services import creator_service as creator
-from applications.chat.services.creator_storage import builtin_info, read_file
+from applications.chat.services.creator_storage import builtin_info, read_file, stored_path
 from applications.chat.services import user_questions as questions
-from applications.chat.schemas.creator_schema import CreatorOpen, CreatorImport, QuestionAnswer, OptimizeInput
+from applications.chat.schemas.creator_schema import CreatorOpen, CreatorImport, QuestionAnswer
 from applications.wrq.agent.models.agent_model import Skill, SkillForm, SkillResourceBinding, ResourceCategory, DeveloperSkillClass, TestStage
 from applications.wrq.agent.services.developer_skill_crud import DeveloperSkillCrud, DeveloperError
 
@@ -37,6 +37,29 @@ def archive(raw=RAW, include_resource=True):
 
 
 class CreatorWorkflowTests(unittest.IsolatedAsyncioTestCase):
+    async def test_only_creation_and_question_tables_are_required(self):
+        import re
+        ddl = (Path(__file__).resolve().parents[1] / 'applications/wrq/migrations/skill_creator_tables.sql').read_text(encoding='utf8')
+        self.assertEqual(set(re.findall(r'CREATE TABLE IF NOT EXISTS `([^`]+)`', ddl)),
+                         {'chat_user_questions', 'skill_creator_packages'})
+        rows = await Tortoise.get_connection('default').execute_query_dict(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name IN "
+            "('chat_user_questions','skill_creator_packages','skill_evaluation_reports','skill_optimization_records')")
+        self.assertEqual({row['name'] for row in rows}, {'chat_user_questions', 'skill_creator_packages'})
+
+    async def test_stale_question_task_recovery_needs_no_retired_tables(self):
+        import socket
+        from datetime import datetime, timedelta
+        from applications.chat.services import execution
+        row = await questions.create_question(self.task, self.user.id, 'stale-worker', [{'question': '输出格式'}])
+        await ChatTask.filter(id=self.task.id).update(status='recovering', worker_host=socket.gethostname(),
+            heartbeat_at=datetime.now()-timedelta(days=1))
+        with patch.object(execution, '_remove_container', new=AsyncMock(return_value=True)):
+            await execution.recover_stale_tasks()
+        await self.task.refresh_from_db(); await row.refresh_from_db()
+        self.assertEqual(self.task.status, 'failed')
+        self.assertEqual(row.status, 'cancelled')
+
     async def test_package_preview_text_binary_and_file_ownership(self):
         from fastapi import FastAPI
         from services import DependAuth
@@ -196,7 +219,7 @@ class CreatorWorkflowTests(unittest.IsolatedAsyncioTestCase):
         from services import DependAuth
         from applications.chat.views.creator_view import creator_router
         row,_,_=await self.make_skill()
-        creator.stored_path(row.storage_key).write_bytes(b'corrupted zip')
+        stored_path(row.storage_key).write_bytes(b'corrupted zip')
         app=FastAPI();app.include_router(creator_router,prefix='/skills/creator')
         app.dependency_overrides[DependAuth.dependency]=lambda:self.user
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='http://test') as client:
@@ -431,7 +454,7 @@ class CreatorWorkflowTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.json()['data'], [])
 
     async def test_executor_question_to_real_package_registration(self):
-        context = {'mode': 'create', 'creator_version': builtin_info()['version'], 'scorecard': builtin_info()['scorecard']}
+        context = {'mode': 'create', 'creator_version': builtin_info()['version']}
         await self.run_executor(context)
         result = await creator.creator_results(self.task.id)
         self.assertEqual(len(result['packages']), 1)
@@ -453,8 +476,6 @@ class CreatorWorkflowTests(unittest.IsolatedAsyncioTestCase):
                 answer = json.loads(data)
                 if answer.get('type') == 'question_answer':
                     (self.output_dir / 'skill.zip').write_bytes(archive(RAW + b'\nHandle empty input explicitly.\n'))
-                    if context['mode'] == 'optimize':
-                        (self.output_dir / 'optimization-report.json').write_text(json.dumps({'summary':'补齐空输入说明', 'changes':[{'id':'P1-1','priority':'P1','title':'补齐边界','detail':'SKILL.md 增加空值说明'}], 'limitations':['未执行业务模型测试']}), encoding='utf-8')
                     for event in [{'type': 'question_ack', 'id': answer['question_id']}, {'type': 'result', 'text': '技能包已生成'}]:
                         self.stdout.feed_data(('CHAT_EVENT=' + json.dumps(event, ensure_ascii=False) + '\n').encode())
                     self.stdout.feed_eof()

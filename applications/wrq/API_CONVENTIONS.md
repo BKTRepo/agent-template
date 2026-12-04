@@ -2,9 +2,7 @@
 
 ## 内置 Skill Creator（2026-12-03）
 
-新增 `/skills/creator` 创作、包预览/导入、AI评测报告及优化接口，全部为 GET/POST，业务参数不使用路径占位符。导入及优化沿用既有技能事务和修订校验。完整接口表、迁移和依赖见 [Skill Creator 集成与部署](../chat/SKILL_CREATOR.md)。通用澄清接口位于 `/chat/question`，回答后继续原任务。
-
-报告正文及展示索引保存在 Markdown/JSON 文件中。`POST /skills/creator/optimization/start` 只创建会话并返回固定提示词，不自动执行或保存；`GET /skills/creator/optimization/detail?optimization_id=...` 查询优化记录和差异，`GET /skills/creator/optimization/export?optimization_id=...` 下载原 Markdown。用户确认后才调用 `POST /skills/creator/optimization/apply`，JSON为 `{optimization_id}`，成功保存回到草稿；评测/优化任务状态与技能状态独立。评测报告下载支持 `GET /skills/creator/evaluation/export?report_id=...&format=markdown`。
+新增 `/skills/creator` 新建技能、生成包预览、ZIP 下载和导入草稿接口，全部为 GET/POST，业务参数不使用路径占位符。已有技能全量覆盖更新复用既有技能保存事务和修订校验。完整接口表、迁移和依赖见 [Skill Creator 集成与部署](../chat/SKILL_CREATOR.md)。通用澄清接口位于 `/chat/question`，回答后继续原任务。本期只新增澄清记录、生成技能包记录两张表，不保留独立评测或优化的接口、模型和预留表。
 
 ## 技能中心筛选联动
 

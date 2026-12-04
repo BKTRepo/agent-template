@@ -26,22 +26,6 @@ async def migrate(apply=False):
                 columns = {row['Field'] for row in await cursor.fetchall()}
                 statements.extend(f'ALTER TABLE `{table}` ADD COLUMN `{name}` {definition}'
                     for name, definition in fields.items() if name not in columns)
-            # Also upgrade an already-installed first Creator schema. New installations
-            # receive these fields from CREATE above, so absent tables are skipped here.
-            await cursor.execute("SHOW TABLES LIKE 'skill_optimization_records'")
-            if await cursor.fetchone():
-                await cursor.execute('SHOW COLUMNS FROM `skill_optimization_records`')
-                columns = {row['Field'] for row in await cursor.fetchall()}
-                for name, size in [('conversation_id', 64), ('report_key', 512), ('report_hash', 64), ('context_key', 512), ('context_hash', 64)]:
-                    if name not in columns:
-                        statements.append(f'ALTER TABLE `skill_optimization_records` ADD COLUMN `{name}` VARCHAR({size}) NULL')
-            await cursor.execute("SHOW TABLES LIKE 'skill_evaluation_reports'")
-            if await cursor.fetchone():
-                await cursor.execute('SHOW COLUMNS FROM `skill_evaluation_reports`')
-                columns = {row['Field']: row for row in await cursor.fetchall()}
-                for name, definition in [('scorecard_snapshot', 'JSON'), ('evaluation_level', 'VARCHAR(24)'), ('verdict', 'VARCHAR(24)'), ('summary', 'LONGTEXT')]:
-                    if columns[name]['Null'] != 'YES':
-                        statements.append(f'ALTER TABLE `skill_evaluation_reports` MODIFY COLUMN `{name}` {definition} NULL')
             for sql in statements:
                 print(sql + ';')
                 if apply:

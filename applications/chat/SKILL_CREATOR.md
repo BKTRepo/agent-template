@@ -2,7 +2,7 @@
 
 ## 本期范围
 
-仅提供 Skill Creator 新建技能、生成包预览和 ZIP 导出、导入新草稿，以及已有技能详情中的全量导入更新。独立评测和优化接口不挂载，旧评测/优化会话不能继续执行；保留已有表和历史数据，不执行删除迁移。
+仅提供 Skill Creator 新建技能、生成包预览和 ZIP 导出、导入新草稿，以及已有技能详情中的全量导入更新。不包含独立评测、优化接口及其预留表，旧评测/优化会话不能继续执行。
 
 ## 创建与澄清
 
@@ -40,7 +40,9 @@ POST /skills/developer/import/update-confirm，JSON update_token、target_skill_
 
 ## 数据库与部署
 
-已具有的 chat_user_questions、skill_creator_packages 和会话/任务字段继续使用；评测/优化表不删除。本轮全量更新无需新增 DDL。新环境先显式迁移已有 Creator 基础表；服务启动不自动迁移或初始化用户。
+本期仅新增 chat_user_questions、skill_creator_packages 两张表；chat_conversations 新增 2 个字段，chat_tasks 新增 7 个字段。全量更新复用现有技能和导入表，不新增 DDL。新环境先显式执行 Creator 基础迁移；服务启动不自动迁移或初始化用户。已部署过旧版预留表的环境，由部署人员确认备份、停止依赖旧表的旧后端进程后，手动执行 [旧表清理 SQL](../wrq/migrations/remove_retired_creator_tables.sql)，再启动新后端。基础迁移不自动删除已有表。
+
+行内手动部署可直接执行 [完整两表及九字段迁移 SQL](../wrq/migrations/skill_creator_release_20261204.sql)。该脚本按当前数据库结构补充缺少的字段，已存在的新增字段会跳过；不包含旧预留表的建表语句。
 
 复用现有 Docker 聊天沙箱与模型网关，固定 SDK 版本及 CLI，需支持工具调用。产品脚本依赖离线环境应预置。未更改同事沙箱模块或 /realtime-test-case-gen 外部接口。
 

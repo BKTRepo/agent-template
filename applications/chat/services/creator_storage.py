@@ -54,8 +54,7 @@ def builtin_info():
         if path.is_file() and not path.is_symlink() and '__pycache__' not in path.parts:
             digest.update(path.relative_to(BUILTIN_ROOT).as_posix().encode())
             digest.update(path.read_bytes())
-    return {'id': 'skill-creator', 'name': 'Skill Creator', 'version': digest.hexdigest(),
-            'scorecard': json.loads((BUILTIN_ROOT / 'references/banking_scorecard.json').read_text(encoding='utf-8-sig'))}
+    return {'id': 'skill-creator', 'name': 'Skill Creator', 'version': digest.hexdigest()}
 
 
 def json_bytes(value):
