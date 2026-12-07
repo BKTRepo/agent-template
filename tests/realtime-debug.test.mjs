@@ -17,7 +17,7 @@ function fixture(changes={}) {
   const state={status:'queued',registered:false,current:true,buildId:'build-1',versionId:1,failRegister:0,failPoll:0,failDownload:0,auto:true,...changes}
   const runId='run/'+item.id, calls=[]
   const documents=()=>state.status==='completed'?[{filename:'测试.xlsx',format:'xlsx',size_bytes:bytes.length,test_case_count:18,
-    download_url:`/realtime-test-case-gen/runs/${encodeURIComponent(runId)}/document?filename=${encodeURIComponent('测试.xlsx')}`,expires_at:'2026-10-29T10:31:15+08:00'}]:[]
+    download_url:`/realtime-test-case-gen/runs/document?${new URLSearchParams({run_id:runId,filename:'测试.xlsx'})}`,expires_at:'2099-12-31T23:59:59+08:00'}]:[]
   const task=()=>({run_id:runId,skill_id:item.id,debugger:'系统管理员',status:state.status,started_at:null,finished_at:null,error_message:state.status==='failed'?'模型429：额度不足':null,documents:documents()})
   const link=()=>({run_id:runId,skill_id:item.id,build_id:state.buildId,skill_version_id:state.versionId,is_current_version:state.current,version:'1.0.0',task:null})
   const row=()=>({id:item.id,name:item.name,class_id:'class',application_ids:['*'],description:'描述',instructions:'指令',
@@ -25,22 +25,34 @@ function fixture(changes={}) {
     creator_id:'1',creator_name:'测试',updated_at:'2026-10-26',build_id:state.buildId})
   const handler=async(path,options={})=>{
     const method=options.method || 'GET'
+    const url=new URL(path,'http://test')
     calls.push({path,method,options})
+    assert.ok(['GET','POST'].includes(method))
+    assert.equal(options.headers.token,'test-only-token')
     if(path==='/realtime-test-case-gen/runs' && method==='POST') return json(task())
-    if(path.endsWith('/latest-run')) return json(task())
+    if(url.pathname==='/realtime-test-case-gen/skills/latest-run') {
+      assert.equal(method,'GET');assert.equal(url.searchParams.get('skill_id'),item.id)
+      return json(task())
+    }
     if(path==='/skills/developer/register-debug-run' && method==='POST') {
       if(state.failRegister-->0) return json({status:'failure',message:'运行记录暂未可见，请稍后重试'},409)
       const body=JSON.parse(options.body)
       state.registered=true;state.buildId=body.build_id;state.versionId=body.skill_version_id ?? 1
       return success(row())
     }
-    if(path.startsWith('/skills/developer/get-debug-run?')) return state.registered ? success(link()) : json({status:'failure',message:'任务尚未关联'},404)
-    if(path.includes('/document')) {
+    if(url.pathname==='/skills/developer/get-debug-run') {
+      assert.equal(method,'GET');assert.equal(url.searchParams.get('skill_id'),item.id)
+      assert.equal(url.searchParams.get('run_id'),runId)
+      return state.registered ? success(link()) : json({status:'failure',message:'任务尚未关联'},404)
+    }
+    if(url.pathname==='/realtime-test-case-gen/runs/document') {
+      assert.equal(method,'GET');assert.equal(url.searchParams.get('run_id'),runId)
       assert.equal(state.status,'completed','未完成时不得请求结果文档')
       if(state.failDownload-->0) return json({message:'文档暂不可下载'},503)
       return excel()
     }
-    if(path.startsWith('/realtime-test-case-gen/runs/')) {
+    if(url.pathname==='/realtime-test-case-gen/runs/get') {
+      assert.equal(method,'GET');assert.equal(url.searchParams.get('run_id'),runId)
       assert.ok(state.registered || state.failRegister>=0,'应先尝试登记')
       if(state.failPoll-->0) return json({message:'查询暂不可用'},503)
       if(state.auto) state.status=state.status==='queued'?'running':'completed'
@@ -123,7 +135,7 @@ test('关闭查询后找回同一任务，不重新创建；原始版本关联�
     f.state.status='completed'
     const recovered=await restoreRealtimeDebug(f.item,undefined,options)
     assert.equal(recovered.runId,f.runId);assert.equal(recovered.buildId,'build-1')
-    assert.ok(f.calls.some(c=>c.path.endsWith('/latest-run')))
+    assert.ok(f.calls.some(c=>new URL(c.path,'http://test').pathname==='/realtime-test-case-gen/skills/latest-run'))
     assert.equal(f.calls.filter(c=>c.path==='/realtime-test-case-gen/runs').length,1)
     assert.ok(!f.calls.some(c=>/cancel|delete/i.test(c.path)))
   })
@@ -173,18 +185,35 @@ test('latest-run没有版本关联时，只能查看，不能用当前版本替�
   })
 })
 
+test('latest-run返回404时表示没有任务，不查询版本关联或新建任务',async()=>{
+  const f=fixture(),requests=[]
+  f.handler=async(path,opt)=>{
+    requests.push(path)
+    assert.equal(opt.method||'GET','GET')
+    const url=new URL(path,'http://test')
+    assert.equal(url.pathname,'/realtime-test-case-gen/skills/latest-run')
+    assert.equal(url.searchParams.get('skill_id'),f.item.id)
+    return new Response(null,{status:404})
+  }
+  await use(f,async()=>{
+    assert.equal(await restoreRealtimeDebug(f.item,undefined,options),undefined)
+    assert.equal(requests.length,1)
+  })
+})
+
 test('登记已落库但响应丢失，重新打开只读取原关联，不重复创建或登记',async()=>{
   const f=fixture(),controller=new AbortController(),original=f.handler
   let lost=true
   f.handler=async(path,opt)=>{
     const response=await original(path,opt)
-    if(lost && opt?.method==='POST' && path.endsWith('/debug-runs')) {lost=false;throw new TypeError('连接在返回前断开')}
+    if(lost && opt?.method==='POST' && path==='/skills/developer/register-debug-run') {lost=false;throw new TypeError('连接在返回前断开')}
     return response
   }
   await use(f,async()=>{
     await assert.rejects(runRealtimeDebug(f.item,input,'# Skill',[],controller.signal,
       {...options,onProgress:()=>controller.abort()}),{name:'AbortError'})
     assert.equal(f.state.registered,true)
+    assert.equal(lost,false,'必须真实模拟登记已落库但响应丢失')
     f.state.status='completed'
     const restored=await restoreRealtimeDebug(f.item,undefined,options)
     assert.equal(restored.versionRegistered,true)
@@ -225,15 +254,31 @@ test('下载失败保留任务编号，重试下载不创建或重新登记任�
 test('完成响应包含多个documents时，按每项download_url下载并保存',async()=>{
   const f=fixture({status:'completed'})
   const docs=[
-    {filename:'登录功能.xlsx',download_url:`/realtime-test-case-gen/runs/${encodeURIComponent(f.runId)}/document?filename=${encodeURIComponent('登录功能.xlsx')}`,test_case_count:8},
-    {filename:'权限功能.xlsx',download_url:`/realtime-test-case-gen/runs/${encodeURIComponent(f.runId)}/document?filename=${encodeURIComponent('权限功能.xlsx')}`,test_case_count:10},
+    {filename:'登录功能.xlsx',download_url:`/realtime-test-case-gen/runs/document?${new URLSearchParams({run_id:f.runId,filename:'登录功能.xlsx'})}`,test_case_count:8},
+    {filename:'权限功能.xlsx',download_url:`/realtime-test-case-gen/runs/document?${new URLSearchParams({run_id:f.runId,filename:'权限功能.xlsx'})}`,test_case_count:10},
   ]
   await use(f,async()=>{
     const artifacts=await downloadRealtimeDocuments(f.runId,f.item.name,docs)
     assert.deepEqual(artifacts.map(row=>row.name),['登录功能.xlsx','权限功能.xlsx'])
     assert.deepEqual(artifacts.map(row=>row.count),[8,10])
-    assert.equal(f.calls.filter(c=>c.path.includes('/document?filename=')).length,2)
+    const downloads=f.calls.filter(c=>new URL(c.path,'http://test').pathname==='/realtime-test-case-gen/runs/document')
+    assert.equal(downloads.length,2)
+    assert.deepEqual(downloads.map(c=>new URL(c.path,'http://test').searchParams.get('filename')),['登录功能.xlsx','权限功能.xlsx'])
     assert.notEqual(artifacts[0].key,artifacts[1].key)
+  })
+})
+
+test('下载拒绝旧路径、其他任务及不匹配文件名，校验失败不发请求',async()=>{
+  const f=fixture({status:'completed'}),requests=[]
+  f.handler=async(path)=>{requests.push(path);throw new Error('非法地址不得发请求')}
+  const invalid=[
+    {filename:'测试.xlsx',download_url:`/realtime-test-case-gen/runs/${encodeURIComponent(f.runId)}/document?filename=测试.xlsx`},
+    {filename:'测试.xlsx',download_url:`/realtime-test-case-gen/runs/document?${new URLSearchParams({run_id:'another-run',filename:'测试.xlsx'})}`},
+    {filename:'测试.xlsx',download_url:`/realtime-test-case-gen/runs/document?${new URLSearchParams({run_id:f.runId,filename:'other.xlsx'})}`},
+  ]
+  await use(f,async()=>{
+    for(const document of invalid)await assert.rejects(downloadRealtimeDocuments(f.runId,f.item.name,[document]),/不属于当前任务|任务编号不匹配|filename/)
+    assert.equal(requests.length,0)
   })
 })
 
