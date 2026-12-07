@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { formatAuthErrorMessage } from '@/api/auth'
 import { useAuthStore } from '@/stores/authStore'
 import App from '@/App'
 
@@ -33,7 +34,9 @@ export default function TechnicalTestLoginPage({ showAppWhileWaiting = false }: 
           body: JSON.stringify({ loginName: raw.trim() }), signal: controller.signal,
         })
         const result = await response.json().catch(() => null)
-        if (!response.ok || result?.status !== 'success') throw new Error(result?.detail || result?.message || '登录失败，请稍后重试。')
+        if (!response.ok || result?.status !== 'success') {
+          throw new Error(formatAuthErrorMessage(result?.detail || result?.message || '登录失败，请稍后重试。'))
+        }
         const data = result.data
         if (!data?.access_token || !data?.username) throw new Error('登录服务返回的数据不完整。')
         useAuthStore.getState().setSession({ token: data.access_token, username: data.username, alias: data.alias || data.username })
