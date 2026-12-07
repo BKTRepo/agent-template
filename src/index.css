@@ -872,3 +872,40 @@ html body :is(.platform,.login-page,.assistant-float) textarea::placeholder { co
 .aip-message-time { color:#8b98ac; font-size:10.5px; font-variant-numeric:tabular-nums; line-height:20px; white-space:nowrap; }
 .aip-message.bot .aip-message-time { opacity:0; transition:opacity .16s ease; }
 .aip-message.bot:hover .aip-message-time,.aip-message.bot:focus-within .aip-message-time { opacity:1; }
+
+/* 悬浮窗澄清：作为对话消息显示，保持输入框可见。 */
+.assistant-float .aip-messages .aip-clarify { box-sizing:border-box; align-self:flex-start; flex:none; width:min(100%, 460px); margin:0 0 3px; border:1px solid #dfe9f7; border-radius:12px; background:#fff; box-shadow:0 3px 14px rgba(28,62,110,.06); }
+.assistant-float .aip-clarify .aip-clarify-header { display:flex; align-items:center; gap:9px; padding:12px 14px 9px; }
+.assistant-float .aip-clarify .aip-clarify-icon { display:grid; place-items:center; flex:none; width:30px; height:30px; border-radius:8px; color:#2569cf; background:#edf5ff; }
+.assistant-float .aip-clarify .aip-clarify-header>div { display:flex; flex-direction:column; gap:2px; }
+.assistant-float .aip-clarify .aip-clarify-header strong { color:#1d304a; font-size:12px; font-weight:600; }
+.assistant-float .aip-clarify .aip-clarify-header small { color:#92a0b3; font-size:10px; }
+.assistant-float .aip-clarify .aip-clarify-count { margin-left:auto; color:#8493a8; font-size:11px; font-variant-numeric:tabular-nums; }
+.assistant-float .aip-clarify .aip-clarify-progress { display:flex; gap:4px; padding:0 14px; }
+.assistant-float .aip-clarify .aip-clarify-progress span { flex:1; height:3px; border-radius:4px; background:#e9eef5; }
+.assistant-float .aip-clarify .aip-clarify-progress span.current { background:#397ff1; }
+.assistant-float .aip-clarify .aip-clarify-progress span.done { background:#a8c8f6; }
+.assistant-float .aip-clarify .aip-clarify-body { padding:12px 14px; }
+.assistant-float .aip-clarify .aip-clarify-question { display:flex; align-items:flex-start; gap:8px; margin-bottom:8px; }
+.assistant-float .aip-clarify .aip-clarify-question h3 { flex:1; margin:0; color:#263a55; font-size:12px; line-height:1.5; overflow-wrap:anywhere; }
+.assistant-float .aip-clarify .aip-clarify-question>span { padding:2px 5px; border-radius:4px; color:#8291a5; background:#f2f5f9; font-size:10px; white-space:nowrap; }
+.assistant-float .aip-clarify .aip-clarify-options { display:flex; flex-direction:column; gap:5px; }
+.assistant-float .aip-clarify .aip-clarify-option { box-sizing:border-box; width:100%; display:flex; align-items:center; gap:8px; padding:7px 9px; border:1px solid #e5ebf3; border-radius:7px; color:#34465f; background:#fff; font:inherit; text-align:left; cursor:pointer; }
+.assistant-float .aip-clarify .aip-clarify-option:hover { border-color:#a8c7f3; background:#f8fbff; }
+.assistant-float .aip-clarify .aip-clarify-option.selected { border-color:#76a7ed; background:#f1f7ff; }
+.assistant-float .aip-clarify .aip-clarify-option-index { display:grid; place-items:center; flex:none; width:19px; height:19px; border-radius:5px; color:#8695aa; background:#f2f5f9; font-size:10px; }
+.assistant-float .aip-clarify .aip-clarify-option-copy { display:flex; min-width:0; flex:1; flex-direction:column; gap:2px; overflow-wrap:anywhere; }
+.assistant-float .aip-clarify .aip-clarify-option-copy strong { font-size:11px; font-weight:600; }
+.assistant-float .aip-clarify .aip-clarify-option-copy small { color:#8d9bb0; font-size:10px; line-height:1.4; }
+.assistant-float .aip-clarify .aip-clarify-choice { display:grid; place-items:center; flex:none; width:15px; height:15px; border:1px solid #cbd7e6; border-radius:50%; color:#fff; }
+.assistant-float .aip-clarify .aip-clarify-choice.multi { border-radius:4px; }
+.assistant-float .aip-clarify .selected .aip-clarify-choice { border-color:#397ff1; background:#397ff1; }
+.assistant-float .aip-clarify .aip-clarify-custom { box-sizing:border-box; width:100%; min-height:54px; padding:8px; border:1px solid #c7d9ee; border-radius:7px; color:#263a55; background:#fbfdff; font:inherit; font-size:11px; resize:vertical; }
+.assistant-float .aip-clarify .aip-clarify-footer { display:flex; justify-content:space-between; align-items:center; gap:8px; padding:9px 14px; border-top:1px solid #edf2f8; }
+.assistant-float .aip-clarify .aip-clarify-hint { color:#a0adbe; font-size:10px; }
+.assistant-float .aip-clarify .aip-clarify-actions { display:flex; align-items:center; gap:5px; }
+.assistant-float .aip-clarify .aip-clarify-arrow,.assistant-float .aip-clarify .aip-clarify-next { display:inline-flex; align-items:center; justify-content:center; height:27px; border:0; border-radius:6px; font:inherit; font-size:11px; cursor:pointer; }
+.assistant-float .aip-clarify .aip-clarify-arrow { width:27px; padding:0; color:#58718f; background:#f1f5fa; }
+.assistant-float .aip-clarify .aip-clarify-next { padding:0 10px; color:#fff; background:#2774e5; font-weight:600; }
+.assistant-float .aip-clarify .aip-clarify-arrow:disabled,.assistant-float .aip-clarify .aip-clarify-next:disabled { color:#b3c1d2; background:#f2f5f9; cursor:not-allowed; }
+.assistant-float .aip-clarify button:focus-visible,.assistant-float .aip-clarify textarea:focus-visible { outline:2px solid #4b8cf5; outline-offset:2px; }

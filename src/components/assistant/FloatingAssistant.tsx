@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } f
 import { Bot, Check, ChevronDown, ChevronLeft, ChevronRight, Copy, FileText, History, ListTodo, Settings, LoaderCircle, Maximize2, MessageSquarePlus, Minimize2, Paperclip, Plus, RotateCcw, Send, Sparkles, Square, Star, ThumbsDown, ThumbsUp, Trash2, X } from 'lucide-react'
 import { createPortal } from 'react-dom'
 import AssistantSessions from './AssistantSessions'
+import ClarificationPanel from './ClarificationPanel'
 import AssistantFeedback from './AssistantFeedback'
 import useAssistantGeometry from './useAssistantGeometry'
 import Dialog from '@/components/developer/Dialog'
@@ -14,7 +15,7 @@ import { getKnowledgeBase } from '@/api/knowledge'
 import type { Implementation, KnowledgeBase } from '@/types/developer'
 import { copyText } from '@/lib/clipboard'
 import { validateResourceFiles } from '@/lib/skillForm'
-import { listChatTasks, chatFileExtensions, chatFileLimits, clearChatConversation, createChatConversation, deleteChatConversation, deleteAllChatConversations, favoriteChatConversation, getChatConversation, listChatConversations, listChatMessages, listChatModelHealth, listChatModels, readChatConversation, retryChatTask, saveChatResources, sendChatFeedback, sendChatMessage, stopChatTask, streamChatTask, type AssistantMessage, type ChatArtifactReference, type ChatConversation, type ChatModel, type ChatModelHealth, type ChatTask } from '@/api/assistant'
+import { answerChatClarification, listChatTasks, chatFileExtensions, chatFileLimits, clearChatConversation, createChatConversation, deleteChatConversation, deleteAllChatConversations, favoriteChatConversation, getChatConversation, listChatConversations, listChatMessages, listChatModelHealth, listChatModels, readChatConversation, retryChatTask, saveChatResources, sendChatFeedback, sendChatMessage, stopChatTask, streamChatTask, type AssistantMessage, type ChatArtifactReference, type ChatConversation, type ChatModel, type ChatModelHealth, type ChatTask } from '@/api/assistant'
 
 type ReplyStatus = 'generating' | 'completed' | 'stopped' | 'failed'
 type ChatMessage = AssistantMessage & { status?: ReplyStatus; taskId?: number; feedback?: 'up' | 'down' }
@@ -113,6 +114,10 @@ export default function FloatingAssistant({ contextLabel = '当前页面', conte
   const artifactListTrigger = useRef<HTMLButtonElement>(null)
   const artifactListClose = useRef<HTMLButtonElement>(null)
   const [runningTasks, setRunningTasks] = useState<Record<number, ActiveTask>>({}), [taskRows, setTaskRows] = useState<TaskRow[]>([]), [error, setError] = useState(''), [notice, setNotice] = useState(''), [loading, setLoading] = useState(false)
+  const [clarifications, setClarifications] = useState<Record<number, ChatTask['clarification']>>({})
+  const answeredClarifications = useRef(new Set<string>())
+  const clarificationVersions = useRef<Record<number, string>>({})
+  const [answering, setAnswering] = useState(false)
   const { geometry, setGeometry, reset: resetGeometry } = useAssistantGeometry()
   const offset = geometry.offset
   const setOffset = (value: typeof offset) => setGeometry(previous => ({ ...previous, offset: value }))
@@ -123,6 +128,8 @@ export default function FloatingAssistant({ contextLabel = '当前页面', conte
   const trigger = useRef<HTMLButtonElement>(null), bottom = useRef<HTMLDivElement>(null), loaded = useRef(false), taskRef = useRef<Record<number, ActiveTask>>({}), taskProgressStarted = useRef<Record<number, number>>({}), triggerDragged = useRef(false)
   const drag = useRef<{ x: number; y: number; offsetX: number; offsetY: number; source: 'panel' | 'trigger'; bounds: DOMRect } | null>(null)
   const task = Object.values(runningTasks).find(item => item.conversationId === activeId)
+  const activeTaskId = task?.taskId ?? taskRows.find(item => item.conversationId === activeId && item.status === 'running')?.taskId
+  const clarification = activeTaskId ? clarifications[activeTaskId] : null
   const active = sessions.find(session => session.id === activeId)
   const activeMessages = active ? messages[active.id] ?? [] : []
   const artifactMessage = artifactList?.conversationId === activeId
@@ -156,7 +163,7 @@ export default function FloatingAssistant({ contextLabel = '当前页面', conte
   useEffect(() => { taskRef.current = runningTasks }, [runningTasks])
   useEffect(() => () => Object.values(taskRef.current).forEach(item => item.controller.abort()), [])
   useEffect(() => { if (activeId) storeLastConversation(activeId) }, [activeId])
-  useEffect(() => { if (open) bottom.current?.scrollIntoView({ block: 'nearest' }) }, [open, activeId, activeMessages.length, task])
+  useEffect(() => { if (open) bottom.current?.scrollIntoView({ block: 'nearest' }) }, [open, activeId, activeMessages.length, task, clarification?.id])
   useEffect(() => { if (!notice) return; const timer = window.setTimeout(() => setNotice(''), 2200); return () => window.clearTimeout(timer) }, [notice])
   useEffect(() => {
     const activeTaskIds = [...Object.values(runningTasks).filter(item => item.conversationId === activeId).map(item => item.taskId), ...taskRows.filter(item => item.conversationId === activeId && ['pending', 'running', 'cancelling', 'recovering'].includes(item.status)).map(item => item.taskId)]
@@ -251,9 +258,9 @@ export default function FloatingAssistant({ contextLabel = '当前页面', conte
     try { const conversation = await createChatConversation(); patchSession(conversation); setActiveId(conversation.id); setMessages(current => ({ ...current, [conversation.id]: [] })); setSkillIds([]); setManualKnowledgeIds([]); setModel(null); setFiles([]); setText(''); setDrawer(false); setResendSource(undefined) }
     catch (reason) { setError((reason as Error).message) } finally { setLoading(false) }
   }
-  async function ensureConversation(title: string) {
+  async function ensureConversation() {
     if (active) return active
-    const conversation = await createChatConversation(title.trim().slice(0, 30) || '新对话'); patchSession(conversation); setActiveId(conversation.id); setMessages(current => ({ ...current, [conversation.id]: [] })); return conversation
+    const conversation = await createChatConversation(); patchSession(conversation); setActiveId(conversation.id); setMessages(current => ({ ...current, [conversation.id]: [] })); return conversation
   }
   function skillNumbers(ids = skillIds) { return ids.map(serverId).filter((id): id is number => !!id) }
   async function persistResources(conversation: ChatConversation, next = { skills: skillIds, manualKnowledge: manualKnowledgeIds, selectedModel: model }, rows = catalog) {
@@ -301,6 +308,15 @@ export default function FloatingAssistant({ contextLabel = '当前页面', conte
     })
   }
   function applyTask(conversationId: string, messageId: string, current: ChatTask) {
+    const incoming = current.clarification
+    const version = current.clarificationObservedAt
+    const previousVersion = clarificationVersions.current[current.taskId]
+    const stale = !!version && !!previousVersion && version < previousVersion
+    if (!stale && current.clarificationAvailable !== false) {
+      if (version) clarificationVersions.current[current.taskId] = version
+      setClarifications(existing => incoming && answeredClarifications.current.has(`${current.taskId}:${incoming.id}`)
+        ? existing : { ...existing, [current.taskId]: incoming })
+    }
     const apply = () => updateMessage(conversationId, messageId, message => ({ ...message, text: current.content || (current.status === 'failed' ? current.error || '生成失败，请稍后重试。' : message.text), status: statusOf(current), artifacts: current.artifacts, taskId: current.taskId, serverId: current.messageId, durationMs: current.durationMs ?? message.durationMs }))
     if (current.status === 'success') {
       setTaskProgress(100)
@@ -318,7 +334,7 @@ export default function FloatingAssistant({ contextLabel = '当前页面', conte
     if (busy || loading || (!prompt.trim() && !selectedFiles.length)) return
     setError('')
     try {
-      const conversation = await ensureConversation(prompt); const saved = await persistResources(conversation)
+      const conversation = await ensureConversation(); const saved = await persistResources(conversation)
       const context = useAssistantContextStore.getState().object
       const sent = await sendChatMessage(saved.id, prompt, saved.model, selectedFiles, context?.module === contextModule ? { ...context } : { module: contextModule }, resendSource)
       const createdAt = new Date().toISOString()
@@ -396,7 +412,15 @@ export default function FloatingAssistant({ contextLabel = '当前页面', conte
         {import.meta.env.VITE_ASSISTANT_ARTIFACT_MOCK === 'true' && <ArtifactDemo />}
         <section className="aip-resources" aria-label="本次会话资源"><div><b>SKILL</b><span>{selectedSkills.length ? selectedSkills.map(skill => <em key={skill.id}><Sparkles size={11} />{skill.name}<button disabled={busy} title="移除 Skill；仅移除它带入的知识库来源" aria-label={`移除 ${skill.name}`} onClick={() => void changeResources({ skills: skillIds.filter(id => id !== skill.id) })}>×</button></em>) : <small>未加载 · 使用通用对话</small>}<button className="aip-add" disabled={busy} onClick={() => setPickingSkills(true)}>+ 加载</button></span></div><div><b>知识库</b><span>{selectedKnowledge.length ? selectedKnowledge.map(item => { const id = String(item.id); const sources = knowledgeSourceMap.get(id) ?? []; const manual = manualKnowledgeIds.includes(id); return <em key={id} className={sources.length ? 'context' : ''} title={sources.length ? `由 Skill 自动挂载：${sources.join('、')}` : '手动挂载'}><Check size={11} />{item.name}{sources.length ? <i className="aip-resource-origin">来自 {sources.join('、')}</i> : manual ? <i className="aip-resource-origin">手动</i> : null}{!sources.length && manual && <button disabled={busy} aria-label={`移除 ${item.name}`} onClick={() => void changeResources({ manualKnowledge: manualKnowledgeIds.filter(knowledgeId => knowledgeId !== id) })}>×</button>}</em> }) : <small>未加载</small>}<button className="aip-add" disabled={busy} onClick={() => setPickingKnowledge(true)}>+ 加载</button></span></div></section>
         <div className="aip-conversation-body">
-        <div className="aip-messages" role="log" aria-live="polite">{loading && !active ? <p className="aip-working"><LoaderCircle size={13} className="spin" />正在加载会话记录…</p> : !activeMessages.length && <section className="aip-welcome"><h3>你好，我是AI 助手</h3><p>消息、会话、已选资源和模型均保存到后端；可加载已上线 Skill 后发起真实任务。</p><div>{suggestions.map(([tag, value]) => <button key={tag} onClick={() => setText(value)}><span>{tag}</span>{value}</button>)}</div></section>}{activeMessages.map(message => message.role === 'user' ? <article className="aip-message user" key={message.id}><p>{message.text}</p><footer><MessageTime value={message.createdAt} /><button className="aip-action" onClick={() => void copy(message.text)}>复制</button><button className="aip-action" disabled={busy} onClick={() => resend(message)}>修改后重发</button></footer>{message.attachments?.length ? <div className="aip-message-meta">{message.attachments.map(name => <span key={name}><Paperclip size={11} />{name}</span>)}</div> : null}</article> : <article className={`aip-message bot ${message.status ?? 'completed'}`} key={message.id}>{message.status === 'generating' ? <><header><Sparkles size={14} /><b>对话服务 · 生成中</b><span>流式返回</span></header><div className="aip-progress"><i /></div>{message.text ? <p>{message.text}</p> : <p className="aip-working"><LoaderCircle size={13} className="spin" />正在调用后端模型…</p>}<footer><MessageTime value={message.createdAt} />{task?.taskId === message.taskId && <button className="aip-action danger" onClick={() => void stop()}><Square size={12} />停止生成</button>}<button className="aip-action ghost" onClick={close}>转入后台</button></footer></> : <><header>{message.status === 'failed' ? <X size={14} /> : message.status === 'stopped' ? <Square size={13} /> : <Check size={14} />}<b>{message.status === 'failed' ? '生成失败' : message.status === 'stopped' ? '已停止生成' : 'AI 助手'}</b><span>{message.status === 'completed' || message.status === 'failed' || message.status === 'stopped' ? `耗时 ${formatTaskDuration(message.durationMs) || '—'}` : ''}</span></header><p>{message.text}</p>{messageArtifacts(message)}<footer><MessageTime value={message.createdAt} /><button className="aip-action" onClick={() => void copy(message.text)}><Copy size={12} />复制</button>{message.taskId && <><button className="aip-action" disabled={busy} onClick={() => void retry(message)}><RotateCcw size={12} />重新生成</button></>}{message.status === 'completed' && <span className="aip-feedback"><button className={message.feedback === 'up' ? 'selected up' : ''} aria-label="有帮助" onClick={() => void feedback(message, 'up').catch(reason => setError((reason as Error).message))}><ThumbsUp size={13} /></button><button className={message.feedback === 'down' ? 'selected down' : ''} aria-label="需改进" onClick={() => setFeedbackTarget(message)}><ThumbsDown size={13} /></button></span>}</footer></>}</article>)}<div ref={bottom} /></div>
+        <div className="aip-messages" role="log" aria-live="polite">{loading && !active ? <p className="aip-working"><LoaderCircle size={13} className="spin" />正在加载会话记录…</p> : !activeMessages.length && <section className="aip-welcome"><h3>你好，我是AI 助手</h3><p>消息、会话、已选资源和模型均保存到后端；可加载已上线 Skill 后发起真实任务。</p><div>{suggestions.map(([tag, value]) => <button key={tag} onClick={() => setText(value)}><span>{tag}</span>{value}</button>)}</div></section>}{activeMessages.map(message => message.role === 'user' ? <article className="aip-message user" key={message.id}><p>{message.text}</p><footer><MessageTime value={message.createdAt} /><button className="aip-action" onClick={() => void copy(message.text)}>复制</button><button className="aip-action" disabled={busy} onClick={() => resend(message)}>修改后重发</button></footer>{message.attachments?.length ? <div className="aip-message-meta">{message.attachments.map(name => <span key={name}><Paperclip size={11} />{name}</span>)}</div> : null}</article> : <article className={`aip-message bot ${message.status ?? 'completed'}`} key={message.id}>{message.status === 'generating' ? <><header><Sparkles size={14} /><b>对话服务 · 生成中</b><span>流式返回</span></header><div className="aip-progress"><i /></div>{message.text ? <p>{message.text}</p> : <p className="aip-working"><LoaderCircle size={13} className="spin" />正在调用后端模型…</p>}<footer><MessageTime value={message.createdAt} />{task?.taskId === message.taskId && <button className="aip-action danger" onClick={() => void stop()}><Square size={12} />停止生成</button>}<button className="aip-action ghost" onClick={close}>转入后台</button></footer></> : <><header>{message.status === 'failed' ? <X size={14} /> : message.status === 'stopped' ? <Square size={13} /> : <Check size={14} />}<b>{message.status === 'failed' ? '生成失败' : message.status === 'stopped' ? '已停止生成' : 'AI 助手'}</b><span>{message.status === 'completed' || message.status === 'failed' || message.status === 'stopped' ? `耗时 ${formatTaskDuration(message.durationMs) || '—'}` : ''}</span></header><p>{message.text}</p>{messageArtifacts(message)}<footer><MessageTime value={message.createdAt} /><button className="aip-action" onClick={() => void copy(message.text)}><Copy size={12} />复制</button>{message.taskId && <><button className="aip-action" disabled={busy} onClick={() => void retry(message)}><RotateCcw size={12} />重新生成</button></>}{message.status === 'completed' && <span className="aip-feedback"><button className={message.feedback === 'up' ? 'selected up' : ''} aria-label="有帮助" onClick={() => void feedback(message, 'up').catch(reason => setError((reason as Error).message))}><ThumbsUp size={13} /></button><button className={message.feedback === 'down' ? 'selected down' : ''} aria-label="需改进" onClick={() => setFeedbackTarget(message)}><ThumbsDown size={13} /></button></span>}</footer></>}</article>)}{clarification && activeTaskId && <ClarificationPanel key={clarification.id} clarification={clarification} submitting={answering} onSubmit={answers => {
+          setAnswering(true); setError('')
+          void answerChatClarification(activeTaskId, clarification.id, answers)
+            .then(() => {
+              answeredClarifications.current.add(`${activeTaskId}:${clarification.id}`)
+              setClarifications(current => current[activeTaskId]?.id === clarification.id ? { ...current, [activeTaskId]: null } : current)
+            })
+            .catch(reason => setError((reason as Error).message)).finally(() => setAnswering(false))
+        }} />}<div ref={bottom} /></div>
         {artifactMessage && <aside className="aip-artifact-list" id="aip-artifact-list" aria-label="产物列表"
           onKeyDown={event => { if (event.key === 'Escape') { event.stopPropagation(); closeArtifactList() } }}>
           <header><h3>产物（{artifactMessage.artifacts?.length}）</h3>
@@ -409,6 +433,7 @@ export default function FloatingAssistant({ contextLabel = '当前页面', conte
           </li>)}</ul>
         </aside>}
         </div>
+
         <section className="aip-composer"><button className="aip-action" disabled={busy || !active} onClick={() => setConfirmClear(true)}>清空当前会话</button>{resendSource && <p className="helper-text">正在修改原请求；发送后保留原消息。<button onClick={() => setResendSource(undefined)}>取消重发</button></p>}<div className="aip-attachments">{files.map((file, index) => <span key={`${file.name}-${index}`}><Paperclip size={11} />{file.name}<button disabled={busy} aria-label={`移除 ${file.name}`} onClick={() => setFiles(current => current.filter((_, fileIndex) => fileIndex !== index))}>×</button></span>)}</div><div className="aip-input"><textarea aria-label="向智能助手提问" placeholder="描述你的诉求，Enter 发送，Shift + Enter 换行" maxLength={40000} value={text} disabled={busy || loading} onChange={event => setText(event.target.value)} onKeyDown={event => { if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); void send() } }} /><div><label className={busy ? 'disabled' : ''}><Paperclip size={16} /><input type="file" multiple accept={chatFileExtensions.join(',')} disabled={busy} aria-label="上传本次对话文件" onChange={event => { addFiles(Array.from(event.target.files ?? [])); event.target.value = '' }} /></label><small>单文件 ≤ 20 MB，最多 10 个</small><span className="aip-model-picker"><button className={`aip-model ${modelOpen ? 'on' : ''}`} type="button" aria-label="选择对话模型" aria-haspopup="dialog" aria-expanded={modelOpen} disabled={busy} onClick={() => setModelOpen(value => !value)}><Sparkles size={12} /><span>{modelLabel}</span><ChevronDown size={12} /></button>{modelOpen && <span className="aip-model-pop" role="dialog" aria-label="模型选择"><button className={!model ? 'selected' : ''} onClick={() => { setModelOpen(false); void changeResources({ selectedModel: null }) }}><span><strong>自动 <em>推荐</em></strong><small>按诉求复杂度、已加载 Skill 和知识库自动选择健康模型</small></span>{!model && <Check size={16} />}</button>{models.map(item => <button key={item.name} className={model === item.name ? 'selected' : ''} disabled={['unavailable', 'unconfigured'].includes(healthFor(item.name)?.status ?? '')} onClick={() => { setModelOpen(false); void changeResources({ selectedModel: item.name }) }}><span><strong>{item.displayName}<em className={`model-tier ${healthFor(item.name)?.status ?? 'checking'}`}>{modelTier(item.name)}</em></strong><small>{modelDescription(item.name)}</small></span>{model === item.name && <Check size={16} />}</button>)}</span>}</span>{busy ? <button className="aip-stop" onClick={() => void stop()}><Square size={12} />停止</button> : <button className="aip-send" disabled={loading || (!text.trim() && !files.length)} onClick={() => void send()}><Send size={13} />发送</button>}</div></div>{error && <p className="aip-error" role="alert">{error}</p>}</section>
         {drawer && <AssistantSessions sessions={sessions} activeId={activeId} onClose={() => setDrawer(false)} onSelect={id => { setDrawer(false); void loadConversation(id) }}
           onNew={() => void newSession()} onFavorite={item => void toggleFavorite(item)} onDelete={removeSession} onRenamed={patchSession}
