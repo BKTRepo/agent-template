@@ -121,6 +121,7 @@ export default function FloatingAssistant({ contextLabel = '当前页面', conte
   const [clarifications, setClarifications] = useState<Record<number, ChatTask['clarification']>>({})
   const answeredClarifications = useRef(new Set<string>())
   const clarificationVersions = useRef<Record<number, string>>({})
+  const conversationLoadVersion = useRef(0)
   const [answering, setAnswering] = useState(false)
   const { geometry, setGeometry, reset: resetGeometry } = useAssistantGeometry()
   const offset = geometry.offset
@@ -251,18 +252,24 @@ export default function FloatingAssistant({ contextLabel = '当前页面', conte
   function updateMessages(conversationId: string, update: (items: ChatMessage[]) => ChatMessage[]) { setMessages(current => ({ ...current, [conversationId]: update(current[conversationId] ?? []) })) }
   function updateMessage(conversationId: string, messageId: string, update: (message: ChatMessage) => ChatMessage) { updateMessages(conversationId, items => items.map(item => item.id === messageId ? update(item) : item)) }
   async function loadConversation(conversationId: string) {
+    const version = ++conversationLoadVersion.current
+    const isCurrent = () => conversationLoadVersion.current === version
     setLoading(true); setError('')
     try {
-      const [conversation, history, tasks] = await Promise.all([getChatConversation(conversationId), listChatMessages(conversationId), listChatTasks()])
-      const durations = new Map(tasks.map(item => [String(item.messageId), item.durationMs]))
+      const [conversation, history] = await Promise.all([getChatConversation(conversationId), listChatMessages(conversationId)])
+      if (!isCurrent()) return
+      const durations = new Map(taskRows.map(item => [String(item.messageId), item.durationMs]))
       const messagesWithDurations = history.map(item => ({ ...item, durationMs: durations.get(item.id) }))
-      setTaskRows(tasks); patchSession({ ...conversation, unreadCount: 0 }); setActiveId(conversationId); setSkillIds(conversation.skills.map(String)); setModel(conversation.model); setMessages(current => ({ ...current, [conversationId]: messagesWithDurations })); setFiles([]); setText(''); setResendSource(undefined)
+      patchSession({ ...conversation, unreadCount: 0 }); setActiveId(conversationId); setSkillIds(conversation.skills.map(String)); setModel(conversation.model); setMessages(current => ({ ...current, [conversationId]: messagesWithDurations })); setFiles([]); setText(''); setResendSource(undefined)
       const [skillDetails, knowledgeDetails] = await Promise.all([Promise.all(conversation.skills.map(id => getCatalogSkill(String(id)).catch(() => undefined))), Promise.all(conversation.knowledgeBases.map(id => getKnowledgeBase(String(id)).catch(() => undefined)))])
+      if (!isCurrent()) return
       const resolvedSkills = skillDetails.filter((item): item is Implementation => !!item)
       const automaticKnowledge = new Set(knowledgeSources(conversation.skills.map(String), resolvedSkills).keys())
       setCatalog(resolvedSkills); setKnowledgeBases(knowledgeDetails.filter((item): item is KnowledgeBase => !!item)); setManualKnowledgeIds(readManualKnowledge(conversation.id, conversation.knowledgeBases.map(String), automaticKnowledge))
-      await readChatConversation(conversationId); setSessions(items => items.map(item => item.id === conversationId ? { ...item, unreadCount: 0 } : item))
-    } catch (reason) { setError((reason as Error).message) } finally { setLoading(false) }
+      setLoading(false)
+      await readChatConversation(conversationId)
+      if (isCurrent()) setSessions(items => items.map(item => item.id === conversationId ? { ...item, unreadCount: 0 } : item))
+    } catch (reason) { if (isCurrent()) setError((reason as Error).message) } finally { if (isCurrent()) setLoading(false) }
   }
   async function openPanel() {
     setOpen(true); setError('')
@@ -279,6 +286,7 @@ export default function FloatingAssistant({ contextLabel = '当前页面', conte
   }
   function close() { setOpen(false); setMaximized(false); setDrawer(false); setArtifactList(undefined); trigger.current?.focus() }
   async function newSession() {
+    conversationLoadVersion.current++
     setLoading(true); setError('')
     try { const conversation = await createChatConversation(); patchSession(conversation); setActiveId(conversation.id); setMessages(current => ({ ...current, [conversation.id]: [] })); setSkillIds([]); setManualKnowledgeIds([]); setModel(null); setFiles([]); setText(''); setDrawer(false); setResendSource(undefined) }
     catch (reason) { setError((reason as Error).message) } finally { setLoading(false) }

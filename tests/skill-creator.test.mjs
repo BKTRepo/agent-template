@@ -37,12 +37,13 @@ test('新建入口允许不填管理信息，打开后仅预填提示词', async
 test('澄清问题支持多选和自由输入，未填完时提交按钮禁用', () => {
   const question = { id: 'a'.repeat(32), status: 'pending', questions: [{ question: '输出哪些内容？', multiSelect: true, options: [{ label: '正向场景', description: '基本流程' }, { label: '异常场景' }] }] }
   const html = renderToStaticMarkup(React.createElement(UserQuestionCard, { question }))
-  assert.match(html, /type="checkbox"/)
-  assert.match(html, /补充回答：输出哪些内容/)
-  assert.match(html, /提交并继续/)
+  assert.match(html, /需要你补充信息/)
+  assert.match(html, /正向场景/)
+  assert.match(html, /提交回答/)
+  assert.doesNotMatch(html, /补充文件/)
   assert.match(html, /disabled=""/)
   const ended = renderToStaticMarkup(React.createElement(UserQuestionCard, { question: { ...question, status: 'cancelled' } }))
-  assert.doesNotMatch(ended, /提交并继续/)
+  assert.equal(ended, '')
 })
 
 test('回答提交到原问题，含附件时使用multipart；不创建新聊天任务', async () => {
@@ -176,12 +177,12 @@ test('下载途中账号变化时不交付前一个账号的ZIP', async () => {
   assert.equal(downloaded,previous)
 })
 
-test('过期澄清不显示继续按钮，已提交回答保留可见', () => {
+test('已结束和已提交的澄清不再显示', () => {
   const base={id:'a'.repeat(32),questions:[{question:'格式',options:[{label:'Excel'}]}],expires_at:'2020-01-01'}
   const expired=renderToStaticMarkup(React.createElement(UserQuestionCard,{question:{...base,status:'expired'}}))
-  assert.match(expired,/该问题已结束/);assert.doesNotMatch(expired,/提交并继续/)
+  assert.equal(expired, '')
   const delivered=renderToStaticMarkup(React.createElement(UserQuestionCard,{question:{...base,status:'delivered',answers:{'格式':'Excel'}}}))
-  assert.match(delivered,/回答已提交/);assert.match(delivered,/Excel/);assert.doesNotMatch(delivered,/提交并继续/)
+  assert.equal(delivered, '')
 })
 
 test('产出物展示转义不可信名称，不执行HTML', () => {
