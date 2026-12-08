@@ -20,6 +20,18 @@ SDK AskUserQuestion 通过 can_use_tool 等待；SQL 保存问题及答案，Red
 
 结果卡片显示建议大类、阶段及全部文件；查看产出物只展示文件清单，保留整包 ZIP 导出及一键导入，不再提供文件点击预览区和单文件下载按钮。导入表单刷新详情后按真实候选预填大类与阶段，可由用户调整并最终确认；同名等导入失败使用独立提示弹窗，不依赖滚动到清单底部。
 
+## 统一格式校验和自动修正
+
+格式规则唯一来源为 `builtin_skills/skill-creator/scripts/platform_validation.py`；平台通过 `common.skill_validation` 引用，`quick_validate.py` 和沙箱程序使用同一模块。`sync_platform_rules.py` 从代码生成 SKILL.md 中的字段要求、空值写法和标准模板；`--check` 用于检查规则说明是否过期。name、description、正文必填，compatibility 可省略或为空字符串，但不能为 null，最长500字符。
+
+AI 生成 `/output/skill.zip` 后，沙箱程序实际执行校验，将具体错误反馈给同一个 SDK 会话，最多修正两轮，每轮重新读取 ZIP 校验。讨论轮没有 ZIP 时不伪造产物。重试共享原任务超时和权限；修正中发生异常时保留原 ZIP 和已有部分产物。平台按原始字节独立复核，不信任模型输出或 `_creator_validation.json` 中的“通过”声明。
+
+格式未通过仍登记为 `invalid` 产物，文件清单、ZIP 下载和具体错误可见；一键导入禁用，服务端也再次校验。沙箱运行异常时，原用户可以查看保留包并下载脱敏运行日志。失败任务不计入成功用例统计。下一轮创作只挂载本用户当前会话本代最近一份未导入的产物，支持继续修正。
+
+正式导入重新读取并验证持久包哈希及格式，再使用最终所选大类已发布契约，沿用既有应用、权限、名称、修订与幂等规则。生成阶段的大类建议不代替导入确认，不提前声称业务契约已验证。
+
+运行时只读挂载平台当前 PyYAML、markdown-it-py 和 mdurl 的纯 Python 文件到 `/input/validator_runtime`，无需更改现有沙箱基础镜像或内网下载依赖。独立使用 Skill Creator 时可安装 `scripts/requirements-platform.in`。无数据库结构变更。
+
 ## 全量覆盖
 
 POST /skills/developer/import/update-prepare，multipart target_skill_id、expected_revision、manifest（原导入清单 JSON）、files。绑定本人目标技能与修订，只接受一个完整技能候选；普通导入确认接口不能消费该候选。返回 update_token、target、version、files、expires_at。
@@ -67,9 +79,9 @@ POST /skills/developer/import/update-confirm，JSON update_token、target_skill_
 - `stdout.log` / `stderr.log`：实时保存的沙箱输出；SDK 异常会输出堆栈，不再只留下通用错误文案。
 - `container-state.log` / `container.log` / `docker-probe.log`：清理前的 `.State`、容器日志尾部、诊断命令错误。仅读取 `.State`，不导出 Docker 环境变量。诊断命令超时也会记录。
 - `request.json`：本轮指令、资源说明及附件路径等请求上下文。原始附件不额外复制到诊断目录。
-- `output/`：失败、超时、取消或恢复任务的原始输出，包括未通过校验、未完成甚至损坏的 ZIP/XLSX；多份现场用 `output-<编号>/` 避免覆盖。文件留存不代表格式校验通过，也不自动登记为可导入技能包。
+- `output/`：失败、超时、取消或恢复任务的原始输出，包括未通过校验、未完成甚至损坏的 ZIP/XLSX；多份现场用 `output-<编号>/` 避免覆盖。文件留存不代表格式校验通过，Creator 的 ZIP 会登记为可查看、下载的产物；只有通过统一格式校验的包才允许导入。
 
-日志记录前隐藏 API Key、Bearer Token 等凭据，目录仅供服务器运维读取。流日志按约 8 MiB 轮转，保留当前及两个历史分卷；诊断元数据和原始失败输出不被会话清空或普通任务恢复自动删除，需纳入服务器磁盘监控及人工归档管理。
+日志记录前隐藏 API Key、Bearer Token 等凭据，完整诊断目录供服务器运维读取；Creator 所属用户仅可下载脱敏的运行日志副本及自己的保留产物。流日志按约 8 MiB 轮转，保留当前及两个历史分卷；诊断元数据和原始失败输出不被会话清空或普通任务恢复自动删除，需纳入服务器磁盘监控及人工归档管理。
 
 ### 临时清理影响范围
 

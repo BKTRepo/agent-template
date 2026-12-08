@@ -1,6 +1,7 @@
 import asyncio
 from pathlib import Path
 import shutil
+import zipfile
 from fastapi import APIRouter, Query, File, Form, UploadFile, HTTPException
 from starlette.responses import Response
 from core.responses import SuccessResponse
@@ -38,7 +39,11 @@ async def package_detail(package_id: str = Query(pattern=ID), user=DependAuth):
 async def package_file(package_id: str = Query(pattern=ID), file_key: str = Query(min_length=1, max_length=255),
                        download: bool = Query(False), user=DependAuth):
     row = await service.owned_package(package_id, user)
-    _, _, files = await asyncio.to_thread(service.inspect_package, read_file(row.storage_key, row.sha256))
+    from common.skill_validation import read_archive
+    try:
+        files = await asyncio.to_thread(read_archive, read_file(row.storage_key, row.sha256))
+    except (ValueError, zipfile.BadZipFile):
+        raise HTTPException(422, "技能包结构损坏，请下载原始ZIP查看") from None
     if file_key not in files:
         raise HTTPException(404, '文件不存在')
     data = files[file_key]

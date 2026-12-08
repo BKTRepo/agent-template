@@ -479,7 +479,7 @@ class SkillImportService:
                 await row.save(using_db=db, update_fields=['status', 'errors', 'selection', 'payload'])
         return await self.status(batch_id, user)
 
-    async def update_existing(self, item, selection, user, db, artifacts):
+    async def update_existing(self, item, selection, user, db, artifacts, *, change_source='local_import'):
         skill = await self.crud.get(item.skill_id, user, db)
         if self.crud.status_value(skill.display_status) != 'DRAFT':
             raise DeveloperError("该技能已进入调试或发布流程，请在开发者中心详情中编辑", 409)
@@ -499,7 +499,7 @@ class SkillImportService:
             expected_revision=selection.expected_revision, description=form.description, instructions=form.instructions,
             technical_name=form.technical_name, compatibility=form.compatibility or '', resource_usage=form.resource_usage or '',
             uploaded_resources=resources, resource_ids=knowledge, skill_markdown=read_markdown(form.skill_markdown_path))
-        return await self.crud.save_in_transaction(skill.id, user, data, db, artifacts=artifacts)
+        return await self.crud.save_in_transaction(skill.id, user, data, db, artifacts=artifacts, change_source=change_source)
 
     async def batch(self, batch_id, user):
         batch = await SkillImportBatch.get_or_none(id=batch_id, owner_login=user_login_name(user))
@@ -545,22 +545,22 @@ class SkillImportService:
                 errors[item.item_id] = messages
         return {'valid': not errors, 'errors': errors}
 
-    async def confirm(self, request, user):
+    async def confirm(self, request, user, *, change_source='local_import'):
         async with self.temp.lock(request.import_id):
             await self._materialize(request.import_id, user)
-            return await self._confirm(request, user)
+            return await self._confirm(request, user, change_source=change_source)
 
-    async def _confirm(self, request, user):
+    async def _confirm(self, request, user, *, change_source='local_import'):
         await self.batch(request.import_id, user)
         # Preflight identities before any draft is created.
         ids = await SkillImportItem.filter(batch_id=request.import_id, id__in=[row.item_id for row in request.items]).values_list('id', flat=True)
         if len(ids) != len(request.items):
             raise DeveloperError("候选技能不属于当前批次")
         for selection in request.items:
-            await self.import_one(request.import_id, selection, user)
+            await self.import_one(request.import_id, selection, user, change_source=change_source)
         return await self.status(request.import_id, user)
 
-    async def import_one(self, batch_id, selection, user, *, full_update=False, client_request_id=None):
+    async def import_one(self, batch_id, selection, user, *, full_update=False, client_request_id=None, change_source='local_import'):
         new_paths, definitions = [], []
         try:
             async with in_transaction() as db:
@@ -589,7 +589,7 @@ class SkillImportService:
                     raise DeveloperError("请填写名称并选择所属应用")
                 await self.crud.lock_name_catalog(db)
                 if item.skill_id and not item.payload.get('replace_content'):
-                    await self.update_existing(item, selection, user, db, definitions)
+                    await self.update_existing(item, selection, user, db, definitions, change_source=change_source)
                     item.status, item.errors, item.selection = 'SUCCEEDED', [], selection.model_dump()
                     await item.save(using_db=db, update_fields=['status', 'errors', 'selection'])
                     return
@@ -644,9 +644,9 @@ class SkillImportService:
                         form = DeveloperSkillForm.model_validate({**form.model_dump(), 'resource_usage':
                             header.get('resource_usage') or (DEFAULT_USAGE if resources else '本技能无额外挂载资源。')})
                     skill = await self.crud.save_in_transaction(item.skill_id, user, form, db, artifacts=definitions,
-                        import_definition=full_update)
+                        import_definition=full_update, change_source=change_source)
                 else:
-                    skill = await self.crud.create_in_transaction(user, form, db, artifacts=definitions, definition_origin="import")
+                    skill = await self.crud.create_in_transaction(user, form, db, artifacts=definitions, definition_origin="import", change_source=change_source)
                 item.status, item.skill_id, item.errors, item.selection = "SUCCEEDED", skill.id, [], selection.model_dump()
                 if full_update:
                     item.payload = {**item.payload, 'client_request_id': client_request_id,

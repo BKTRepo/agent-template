@@ -11,17 +11,21 @@ Example:
 """
 
 import fnmatch
+import json
 import sys
 import zipfile
 from pathlib import Path
-from scripts.quick_validate import validate_skill
+try:
+    from .quick_validate import validate_skill
+except ImportError:
+    from quick_validate import validate_skill
 
 # Patterns to exclude when packaging skills.
 EXCLUDE_DIRS = {"__pycache__", "node_modules"}
 EXCLUDE_GLOBS = {"*.pyc"}
 EXCLUDE_FILES = {".DS_Store"}
 # Directories excluded only at the skill root (not when nested deeper).
-ROOT_EXCLUDE_DIRS = {"evals"}
+ROOT_EXCLUDE_DIRS = set()  # Initial evals are part of the delivered Skill, too.
 
 
 def should_exclude(rel_path: Path) -> bool:
@@ -61,20 +65,13 @@ def package_skill(skill_path, output_dir=None):
         print(f"❌ Error: Path is not a directory: {skill_path}")
         return None
 
-    # Validate SKILL.md exists
-    skill_md = skill_path / "SKILL.md"
-    if not skill_md.exists():
-        print(f"❌ Error: SKILL.md not found in {skill_path}")
-        return None
-
-    # Run validation before packaging
-    print("🔍 Validating skill...")
+    # Packaging preserves original files even on validation failure. Importability
+    # is decided by the program-owned validator, never by this print message.
+    print("Validating skill...")
     valid, message = validate_skill(skill_path)
+    print(message)
     if not valid:
-        print(f"❌ Validation failed: {message}")
-        print("   Please fix the validation errors before packaging.")
-        return None
-    print(f"✅ {message}\n")
+        print("Format check failed; preserving the archive for inspection and correction.")
 
     # Determine output location
     skill_name = skill_path.name
@@ -91,7 +88,7 @@ def package_skill(skill_path, output_dir=None):
         with zipfile.ZipFile(skill_filename, 'w', zipfile.ZIP_DEFLATED) as zipf:
             # Walk through the skill directory, excluding build artifacts
             for file_path in skill_path.rglob('*'):
-                if not file_path.is_file():
+                if file_path.is_symlink() or not file_path.is_file():
                     continue
                 arcname = file_path.relative_to(skill_path.parent)
                 if should_exclude(arcname):
@@ -100,7 +97,10 @@ def package_skill(skill_path, output_dir=None):
                 zipf.write(file_path, arcname)
                 print(f"  Added: {arcname}")
 
-        print(f"\n✅ Successfully packaged skill to: {skill_filename}")
+        report = {"format_valid": valid, "errors": [] if valid else [message]}
+        skill_filename.with_suffix('.validation.json').write_text(
+            json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
+        print(f"Archive preserved: {skill_filename}; format_valid={valid}")
         return skill_filename
 
     except Exception as e:
@@ -127,7 +127,8 @@ def main():
     result = package_skill(skill_path, output_dir)
 
     if result:
-        sys.exit(0)
+        valid, _ = validate_skill(skill_path)
+        sys.exit(0 if valid else 1)
     else:
         sys.exit(1)
 

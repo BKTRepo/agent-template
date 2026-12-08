@@ -4,8 +4,6 @@ import hashlib
 import io
 from pathlib import Path
 import shutil
-import stat
-import tempfile
 import uuid
 import zipfile
 from fastapi import HTTPException, UploadFile
@@ -15,7 +13,6 @@ from applications.chat.models.creator_model import SkillCreatorPackage
 from applications.wrq.agent.models.agent_model import Skill, TestStage
 from applications.wrq.agent.services.developer_skill_crud import DeveloperSkillCrud, DeveloperError
 from applications.wrq.agent.services.skill_definition import parse_definition
-from applications.wrq.agent.services.skill_package_builder import safe_relative_path, NAME_RE
 from .creator_storage import BUILTIN_ROOT, builtin_info, put_file, read_file, json_bytes
 from .creator_context import extract_context, resolve_context, package_suggestions
 
@@ -73,6 +70,12 @@ async def freeze_context(conversation, user, db=None):
             stage = await TestStage.get_or_none(id=snapshot.get('test_stage_id')) if snapshot.get('test_stage_id') else None
             result['suggested_context'].update(class_name=snapshot.get('name'),
                 test_stage_id=snapshot.get('test_stage_id'), test_stage_name=stage.name if stage else None)
+    from applications.chat.models.chat_model import ChatTask
+    ids = await ChatTask.filter(conversation_id=conversation.id, generation=conversation.generation).values_list('id', flat=True)
+    previous = await SkillCreatorPackage.filter(source_task_id__in=ids, owner_user_id=user.id,
+        imported_skill_id__isnull=True).order_by('-created_at').first() if ids else None
+    if previous:
+        result['previous_package'] = {'storage_key': previous.storage_key, 'sha256': previous.sha256}
     return result
 
 
@@ -83,58 +86,47 @@ def stage_creator(context, input_dir):
         raise RuntimeError('本期暂不开放技能评测和优化')
     if builtin_info()['version'] != context['creator_version']:
         raise RuntimeError('Skill Creator 已更新，请重新发起任务')
-    shutil.copytree(BUILTIN_ROOT, input_dir / 'system_skills/skill-creator')
+    shutil.copytree(BUILTIN_ROOT, input_dir / 'system_skills/skill-creator',
+                    ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
+    # Mount the platform's pure-Python parser dependencies read-only. Existing offline
+    # sandbox images need no rebuild, network downloads, or model-managed pip install.
+    from importlib import import_module
+    for name in ('yaml', 'markdown_it', 'mdurl'):
+        source = Path(import_module(name).__file__).parent
+        shutil.copytree(source, input_dir / 'validator_runtime' / name,
+                        ignore=shutil.ignore_patterns('__pycache__', '*.pyc', '*.pyd', '*.so'))
+    from common.skill_validation import rules_markdown
+    skill_doc = input_dir / 'system_skills/skill-creator/SKILL.md'
+    document = skill_doc.read_text(encoding='utf-8-sig')
+    import re
+    document = re.sub(r'<!-- platform-format:start -->.*?<!-- platform-format:end -->', lambda _: rules_markdown(), document, flags=re.S)
+    skill_doc.write_text(document, encoding='utf-8')
+    if context.get('previous_package'):
+        previous = context['previous_package']
+        (input_dir / 'previous-skill.zip').write_bytes(read_file(previous['storage_key'], previous['sha256']))
     (input_dir / 'creator_context.json').write_bytes(json_bytes(context))
 
 
-def inspect_package(data):
-    if len(data) > 50 * 1024 * 1024:
-        raise ValueError('生成技能包超过50MB')
-    manifest, contents, keys, size = [], {}, set(), 0
-    with zipfile.ZipFile(io.BytesIO(data)) as archive:
-        if len(archive.infolist()) > 1000:
-            raise ValueError('技能包文件过多')
-        for info in archive.infolist():
-            name = safe_relative_path(info.filename.rstrip('/'))
-            if info.is_dir():
-                continue
-            mode = info.external_attr >> 16
-            if stat.S_ISLNK(mode) or (stat.S_IFMT(mode) not in (0, stat.S_IFREG)) or info.flag_bits & 1:
-                raise ValueError('技能包包含不支持的文件')
-            key = name.casefold()
-            if key in keys:
-                raise ValueError('技能包路径重复')
-            keys.add(key)
-            size += info.file_size
-            if size > 50 * 1024 * 1024 or info.file_size > 20 * 1024 * 1024:
-                raise ValueError('解压后文件超过限制')
-            contents[name] = archive.read(info)
-        definitions = [name for name in contents if name.split('/')[-1] == 'SKILL.md']
-        if len(definitions) != 1:
-            raise ValueError('生成包必须且只能包含一个SKILL.md')
-        definition = definitions[0]
-        prefix = definition[:-len('SKILL.md')]
-        if any(not name.startswith(prefix) for name in contents):
-            raise ValueError('技能包存在技能目录之外的文件')
-        normalized = {name[len(prefix):]: value for name, value in contents.items()}
-        raw = normalized['SKILL.md'].decode('utf-8-sig')
-        header, body = parse_definition(raw)
-        if not NAME_RE.fullmatch(str(header.get('name', ''))):
-            raise ValueError('生成技能的技术名称格式无效')
-        for name, value in normalized.items():
-            manifest.append({'path': name, 'size': len(value), 'sha256': hashlib.sha256(value).hexdigest()})
-        from applications.wrq.agent.services.skill_package_builder import SkillPackageBuilder
-        with tempfile.TemporaryDirectory(prefix='creator-package-check-') as temporary:
-            directory = Path(temporary)
-            for name, value in normalized.items():
-                target = directory / name
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(value)
-            SkillPackageBuilder(directory)._validate_directory(directory, header['name'])
-    return {'name': header.get('metadata', {}).get('display_name', header['name']) if isinstance(header.get('metadata'), dict) else header['name'],
-            'technical_name': header['name'], 'description': header['description'], 'instructions': body,
-            'compatibility': header.get('compatibility', ''),
-            'suggested_context': extract_context(header, body)}, manifest, normalized
+def inspect_package(data, *, allow_invalid=False):
+    """Keep safe file listing even when metadata is invalid; import always uses strict mode."""
+    from common.skill_validation import read_archive, validate_files
+    errors, files = [], {}
+    header, body = {}, ''
+    try:
+        files = read_archive(data)
+        header, body = validate_files(files)
+    except (ValueError, UnicodeError, zipfile.BadZipFile, RuntimeError, RecursionError) as exc:
+        if not allow_invalid:
+            raise ValueError(str(exc)) from exc
+        errors.append(str(exc))
+    manifest = [{'path': name, 'size': len(value), 'sha256': hashlib.sha256(value).hexdigest()}
+                for name, value in files.items()]
+    metadata = header.get('metadata')
+    name = metadata.get('display_name') if isinstance(metadata, dict) else None
+    return {'name': name if isinstance(name, str) and name.strip() else header.get('name', 'generated-skill'),
+            'technical_name': header.get('name', 'generated-skill'), 'description': header.get('description', ''),
+            'instructions': body, 'compatibility': header.get('compatibility', ''),
+            'format_errors': errors, 'suggested_context': extract_context(header, body)}, manifest, files
 
 
 async def owned_package(package_id, user):
@@ -155,10 +147,11 @@ def check_contract(files, contract):
 async def register_package(task, data, user_id, context, db=None):
     if context.get('mode') != 'create':
         raise HTTPException(409, '本期仅支持生成新技能包')
-    metadata, manifest, files = await asyncio.to_thread(inspect_package, data)
+    metadata, manifest, files = await asyncio.to_thread(inspect_package, data, allow_invalid=True)
     suggested = await package_suggestions(task, user_id, metadata['suggested_context'], context.get('suggested_context', {}))
     metadata['context_resolved'] = True
-    validation = check_contract(files, context.get('suggested_class_snapshot') or {})
+    validation = {'format_valid': not metadata['format_errors'], 'contract_verified': False,
+                  'errors': metadata['format_errors'], 'repair_attempts': context.get('format_validation', {}).get('repair_attempts', 0)}
     digest = hashlib.sha256(data).hexdigest()
     existing = await SkillCreatorPackage.get_or_none(source_task_id=task.id, sha256=digest)
     if existing:
@@ -169,7 +162,7 @@ async def register_package(task, data, user_id, context, db=None):
     return await SkillCreatorPackage.create(id=record_id, owner_user_id=user_id, source_task_id=task.id,
         purpose=context['mode'], storage_key=key, sha256=digest, manifest=manifest, parsed_metadata=metadata,
         suggested_context=suggested,
-        validation_result=validation, using_db=db)
+        validation_result=validation, status='ready' if validation['format_valid'] else 'invalid', using_db=db)
 
 
 def file_usage(path):
@@ -232,7 +225,10 @@ async def import_package(body, user):
         contract = published_content(klass)
         if body.test_stage_id != contract.get('test_stage_id', klass.test_stage_id):
             raise HTTPException(422, '测试阶段与所选技能大类不一致')
-        _, _, package_files = await asyncio.to_thread(inspect_package, read_file(row.storage_key, row.sha256))
+        try:
+            _, _, package_files = await asyncio.to_thread(inspect_package, read_file(row.storage_key, row.sha256))
+        except ValueError as exc:
+            raise HTTPException(422, '技能包格式未通过校验：' + str(exc)) from None
         row.validation_result = {**check_contract(package_files, contract), 'class_id': body.class_id,
                                  'class_revision': klass.published_revision}
         service = SkillImportService()
@@ -253,7 +249,8 @@ async def import_package(body, user):
             row.import_batch_id, row.import_item_id = batch['import_id'], batch['items'][0]['item_id']
             await row.save(using_db=db, update_fields=['import_batch_id', 'import_item_id'])
         batch = await service.confirm(ImportConfirm(import_id=row.import_batch_id, items=[ImportSelection(
-            item_id=row.import_item_id, name=body.name, class_id=body.class_id, application_paso=body.application_paso)]), user)
+            item_id=row.import_item_id, name=body.name, class_id=body.class_id, application_paso=body.application_paso)]), user,
+            change_source='skill_creator')
         item = batch['items'][0]
         if not item['skill_id'] or item['status'] != 'SUCCEEDED':
             raise HTTPException(422, '；'.join(item['errors']) or '导入失败')

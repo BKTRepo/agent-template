@@ -386,6 +386,7 @@ class CreatorWorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(skill.display_status, 'DRAFT')
         self.assertEqual(skill.current_revision, 2)
         self.assertEqual(skill.published_version_id, old_version)
+        self.assertEqual((await SkillVersion.get(id=skill.current_version_id)).change_source, 'local_import')
         self.assertEqual(await SkillResourceBinding.filter(skill_version_id=old_version).count(), 1)
         self.assertEqual(await SkillResourceBinding.filter(skill_version_id=skill.current_version_id).count(), 0)
         form = await SkillForm.get(skill_version_id=skill.current_version_id)
@@ -560,20 +561,24 @@ class CreatorWorkflowTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_invalid_generated_package_is_durable_and_remains_unimported(self):
         raw = archive(RAW.replace(b'compatibility: Python 3', b'compatibility: null'))
-        await self.run_executor({'mode': 'create'}, raw, expected_status='failed')
-        directory = self.root / 'output/chat_diagnostics' / str(self.task.id)
-        self.assertEqual((directory / 'output/skill.zip').read_bytes(), raw)
-        self.assertEqual(await SkillCreatorPackage.filter(source_task_id=self.task.id).count(), 0)
-        summary = json.loads((directory / 'summary.json').read_text(encoding='utf8'))
-        self.assertEqual(summary['failure_phase'], 'package_validation')
-        self.assertIn('compatibility', summary['error'])
-        self.assertIn('diagnostic stderr', (directory / 'stderr.log').read_text(encoding='utf8'))
+        await self.run_executor({'mode': 'create'}, raw)
+        row = await SkillCreatorPackage.get(source_task_id=self.task.id)
+        self.assertEqual(row.status, 'invalid')
+        self.assertFalse(row.validation_result['format_valid'])
+        self.assertIn('compatibility', row.validation_result['errors'][0])
+        self.assertEqual(read_file(row.storage_key, row.sha256), raw)
+        self.assertEqual(len((await creator.package_detail(row))['files']), 2)
+        with self.assertRaises(HTTPException) as exc:
+            await creator.import_package(CreatorImport(package_id=row.id, name='格式错误', class_id=1,
+                application_paso='app', test_stage_id=1), self.user)
+        self.assertEqual(exc.exception.status_code, 422)
+        self.assertEqual(await Skill.all().count(), 0)
         self.assertFalse(any((self.root / 'output/chat_work').iterdir()))
 
     async def test_failed_container_cleanup_keeps_live_output_until_recovery(self):
         from applications.chat.services import execution
         raw = archive(RAW.replace(b'compatibility: Python 3', b'compatibility: null'))
-        await self.run_executor({'mode': 'create'}, raw, expected_status='recovering', cleanup_ok=False)
+        await self.run_executor({'mode': 'create'}, raw, expected_status='recovering', cleanup_ok=False, runtime_error=True)
         original = self.root / 'output' / self.task.workspace_key / 'output/skill.zip'
         self.assertEqual(original.read_bytes(), raw)
         directory = self.root / 'output/chat_diagnostics' / str(self.task.id)
@@ -582,15 +587,86 @@ class CreatorWorkflowTests(unittest.IsolatedAsyncioTestCase):
             await execution.recover_stale_tasks()
         await self.task.refresh_from_db()
         self.assertEqual(self.task.status, 'failed')
-        self.assertIn('compatibility', self.task.error)
+        self.assertIn('simulated sandbox error', self.task.error)
         self.assertEqual((directory / 'output/skill.zip').read_bytes(), raw)
         self.assertFalse(original.exists())
+
+    async def test_runtime_failure_exposes_package_and_redacted_logs_to_owner(self):
+        from applications.chat.models.chat_model import ChatArtifact
+        from applications.chat.views.chat_view import task_data
+        await self.run_executor({'mode': 'create'}, archive(), expected_status='failed', runtime_error=True)
+        row = await SkillCreatorPackage.get(source_task_id=self.task.id)
+        self.assertIn('simulated sandbox error', row.validation_result['runtime_error'])
+        self.assertTrue(await ChatArtifact.filter(task_id=self.task.id, file_name='运行日志.txt').exists())
+        from applications.conversation.services.artifact_source import resolve_artifact
+        from applications.conversation.exceptions import ConversationBusinessError
+        log = await ChatArtifact.get(task_id=self.task.id, file_name='运行日志.txt')
+        resolved = await resolve_artifact(self.user.id, str(log.id))
+        self.assertIn('diagnostic stderr', resolved.path.read_text(encoding='utf-8'))
+        with self.assertRaises(ConversationBusinessError):
+            await resolve_artifact(self.other.id, str(log.id))
+        result = await task_data(self.task)
+        self.assertEqual(result['creator_result']['packages'][0]['id'], row.id)
+        self.assertTrue(result['artifacts'])
+
+    async def test_invalid_format_can_be_viewed_and_downloaded_but_never_imported(self):
+        from fastapi import FastAPI
+        from services import DependAuth
+        from applications.chat.views.creator_view import creator_router
+        raw = archive(RAW.replace(b'compatibility: Python 3', b'compatibility: null'))
+        # A forged success flag from the model cannot override platform validation.
+        row = await creator.register_package(self.task, raw, self.user.id,
+            {'mode': 'create', 'format_validation': {'format_valid': True}})
+        app = FastAPI()
+        app.include_router(creator_router, prefix='/skills/creator')
+        app.dependency_overrides[DependAuth.dependency] = lambda: self.user
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+            response = await client.get('/skills/creator/package/detail', params={'package_id': row.id})
+            self.assertFalse(response.json()['data']['validation']['format_valid'])
+            response = await client.get('/skills/creator/package/file', params={'package_id': row.id, 'file_key': 'SKILL.md'})
+            self.assertEqual(response.status_code, 200)
+            self.assertIn('compatibility: null', response.json()['data']['text'])
+            response = await client.get('/skills/creator/package/download', params={'package_id': row.id})
+            self.assertEqual(response.content, raw)
+            response = await client.post('/skills/creator/package/import', json={
+                'package_id': row.id, 'name': '无效技能', 'class_id': 1, 'application_paso': 'app', 'test_stage_id': 1})
+            self.assertEqual(response.status_code, 422)
+            self.assertEqual(await Skill.all().count(), 0)
+
+    async def test_next_turn_stages_only_own_unimported_previous_package(self):
+        row = await creator.register_package(self.task, archive(), self.user.id, {'mode': 'create'})
+        self.conversation.system_skills = ['skill-creator']
+        context = await creator.freeze_context(self.conversation, self.user)
+        target = self.root / 'next-input'
+        target.mkdir()
+        creator.stage_creator(context, target)
+        self.assertEqual((target / 'previous-skill.zip').read_bytes(), read_file(row.storage_key, row.sha256))
+        other_context = await creator.freeze_context(self.conversation, self.other)
+        self.assertNotIn('previous_package', other_context)
+
+    async def test_runtime_error_without_zip_still_keeps_partial_files_downloadable(self):
+        from applications.chat.services.task_diagnostics import TaskDiagnostics
+        from applications.chat.services.creator_failures import publish_failed_outputs
+        from applications.chat.models.chat_model import ChatArtifact
+        from applications.conversation.services.artifact_source import resolve_artifact
+        await ChatTask.filter(id=self.task.id).update(status='failed', task_type='create',
+            runtime_context={'mode': 'create'}, error='sandbox exited before packaging')
+        await self.task.refresh_from_db()
+        diagnostics = TaskDiagnostics(self.task.id)
+        directory = diagnostics.root / 'output'
+        directory.mkdir()
+        (directory / 'partial.md').write_text('existing generated instructions', encoding='utf-8')
+        await publish_failed_outputs(self.task, diagnostics)
+        self.assertFalse(await SkillCreatorPackage.filter(source_task_id=self.task.id).exists())
+        item = await ChatArtifact.get(task_id=self.task.id, file_name='partial.md')
+        artifact = await resolve_artifact(self.user.id, str(item.id))
+        self.assertEqual(artifact.path.read_text(encoding='utf-8'), 'existing generated instructions')
 
     async def test_persistence_error_never_deletes_the_only_generated_package(self):
         from applications.chat.services.task_diagnostics import TaskDiagnostics
         raw = archive(RAW.replace(b'compatibility: Python 3', b'compatibility: null'))
         with patch.object(TaskDiagnostics, 'preserve_output', side_effect=OSError('disk unavailable')):
-            await self.run_executor({'mode': 'create'}, raw, expected_status='failed')
+            await self.run_executor({'mode': 'create'}, raw, expected_status='failed', runtime_error=True)
         self.assertEqual((self.root / 'output' / self.task.workspace_key / 'output/skill.zip').read_bytes(), raw)
 
     async def test_user_stop_is_auditable(self):
@@ -626,7 +702,7 @@ class CreatorWorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('stop_requested', (directory / 'events.jsonl').read_text(encoding='utf8'))
 
     async def run_executor(self, context, package_data=None, expected_status='success', cleanup_ok=True,
-                           stop_during_question=False):
+                           stop_during_question=False, runtime_error=False):
         from applications.chat.services import execution
         context = {'creator_version': builtin_info()['version'], **context}
         assistant = await ChatMessage.create(conversation_id=self.conversation.id, generation=1, role='assistant')
@@ -647,7 +723,7 @@ class CreatorWorkflowTests(unittest.IsolatedAsyncioTestCase):
                 answer = json.loads(data)
                 if answer.get('type') == 'question_answer':
                     (self.output_dir / 'skill.zip').write_bytes(package_data or archive(RAW + b'\nHandle empty input explicitly.\n'))
-                    for event in [{'type': 'question_ack', 'id': answer['question_id']}, {'type': 'result', 'text': '技能包已生成'}]:
+                    for event in [{'type': 'question_ack', 'id': answer['question_id']}, ({'type': 'error', 'message': 'simulated sandbox error'} if runtime_error else {'type': 'result', 'text': '技能包已生成'})]:
                         self.stdout.feed_data(('CHAT_EVENT=' + json.dumps(event, ensure_ascii=False) + '\n').encode())
                     self.stdout.feed_eof()
             async def drain(self): pass
@@ -720,7 +796,9 @@ class CreatorWorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(exc.exception.status_code, 409)
 
     async def test_import_reuses_full_existing_service_and_is_idempotent(self):
+        from applications.wrq.agent.models.agent_model import SkillVersion
         row, body, skill = await self.make_skill()
+        self.assertEqual((await SkillVersion.get(id=skill.current_version_id)).change_source, 'skill_creator')
         repeated = await creator.import_package(body, self.user)
         self.assertEqual(repeated['skill_id'], skill.id)
         self.assertEqual(await Skill.all().count(), 1)

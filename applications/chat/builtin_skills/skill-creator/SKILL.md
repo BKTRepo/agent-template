@@ -46,6 +46,41 @@ description: 创建新 Skill、修改和优化现有 Skill，并衡量 Skill 的
 - `compatibility`：必要时说明运行环境、工具和依赖。
 - 正文：工作流程、输入输出规范、质量要求、异常处理、安全边界及资源引用。
 
+<!-- platform-format:start -->
+### 平台 SKILL.md 格式（由 scripts/platform_validation.py 生成）
+
+使用 UTF-8 文件，YAML 头部由独立的 `---` 行包围，后接非空 Markdown 正文。
+
+| 字段 | 必填 | 类型和限制 | 空值写法 |
+| --- | --- | --- | --- |
+| name | 是 | 非空字符串，最多 64 字符；小写英文、数字、单个连字符；不能使用系统保留名 | 不允许为空 |
+| description | 是 | 非空字符串，最多 1024 字符 | 不允许为空 |
+| compatibility | 否 | 字符串，最多 500 字符 | 省略字段或写 `compatibility: ""`；不能写 null、~ 或只写冒号 |
+| metadata | 否 | YAML 字段对象，可放平台归属建议 | 省略或写 `metadata: {}` |
+| 正文 | 是 | 非空 Markdown，最多 100000 字符 | 不允许为空 |
+
+标准示例：
+
+```yaml
+---
+name: credit-loan-testcase-gen
+description: 根据需求和接口文档生成信贷测试用例。
+compatibility: "Python 3.10+，依赖 python-docx、openpyxl"
+---
+```
+
+示例头部后必须编写实际执行指令。可保留 license、allowed-tools 等扩展字段。
+YAML 不支持锚点、别名或重复字段。布尔值、数字、列表不能代替上述字符串。
+SKILL.md 最多 200000 字符；本地 Markdown 链接必须指向包内真实文件，不能越界。
+一个包只包含一个技能根目录及一个 SKILL.md，最多 50 个附件；ZIP、单文件和解压总量均不超过 50MiB。
+应用、大类、测试阶段可以根据上下文建议，最终以导入表单确认及所选大类已发布契约为准。
+自检命令：`python scripts/quick_validate.py <技能目录或ZIP路径>`。
+独立使用前安装 `scripts/requirements-platform.in`；平台会只读挂载相同版本的校验依赖，内网沙箱无需临时下载。
+平台程序会在生成后强制执行相同校验，失败时最多发起两轮 AI 格式修正。
+打包脚本 package_skill.py 即使校验失败也保留 ZIP 格式的 .skill 文件及 .validation.json；命令返回非零代表仍需修正。
+仍未通过时保留完整文件、报告具体错误，允许查看、下载、继续修改，禁止导入或声称校验成功。
+<!-- platform-format:end -->
+
 ### 4. Skill 目录结构
 
 ```text

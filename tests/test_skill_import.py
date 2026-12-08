@@ -29,7 +29,7 @@ from applications.wrq.agent.services.skill_package_service import SkillPackageSe
 from applications.wrq.markdown_storage import read_markdown
 
 RAW = b'---\nname: imported-test\ndescription: |\n  Imported description\ncompatibility: Python 3\nlicense: MIT\n---\n\n# Steps\nRead [config](data/config.json).\n'
-SIMPLE = b'---\ndescription: A skill\n---\nBody'
+SIMPLE = b'---\nname: simple-skill\ndescription: A skill\n---\nBody'
 
 
 def package(files):
@@ -89,6 +89,7 @@ class ImportTests(unittest.IsolatedAsyncioTestCase):
         version = await SkillVersion.get(id=skill.current_version_id)
         form = await SkillForm.get(skill_version_id=version.id)
         self.assertEqual(form.definition_origin, 'import')
+        self.assertEqual(version.change_source, 'local_import')
         self.assertEqual(form.description, 'Imported description')
         self.assertEqual(form.name, 'Imported')
         self.assertEqual(form.skill_class_id, 1)
@@ -130,6 +131,18 @@ class ImportTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('Read [config](data/config.json).', raw)
         await skill.refresh_from_db()
         current_version = await SkillVersion.get(id=skill.current_version_id)
+        self.assertEqual(current_version.change_source, 'platform')
+        with zipfile.ZipFile(current_version.package_storage_key) as package:
+            self.assertEqual(current_version.package_file_count, sum(not item.is_dir() for item in package.infolist()))
+        # Reusing a pre-migration build fills the metric without rebuilding it.
+        expected_count = current_version.package_file_count
+        await SkillVersion.filter(id=current_version.id).update(package_file_count=None)
+        repeated_build = await SkillPackageService().build_form(SkillDeveloperForm(skill_id=skill.id,skill_name='Renamed',
+            description='Updated',instructions=edited.instructions,skill_class_id=1,application_paso='app',
+            resource_usage='See attachments'), self.user, [])
+        await current_version.refresh_from_db()
+        self.assertEqual(repeated_build['build_id'], current_version.build_id)
+        self.assertEqual(current_version.package_file_count, expected_count)
         self.user.is_superuser = False
         with patch('applications.zhaoyunlong.services.online_debug_run_service.OnlineDebugRunService.get_authorized_run', AsyncMock()), \
              patch.object(self.service.crud.sandbox, 'get', AsyncMock(return_value={'status': 'PASSED'})):
@@ -153,7 +166,7 @@ class ImportTests(unittest.IsolatedAsyncioTestCase):
         app.dependency_overrides[AuthControl.is_authed] = lambda: self.user
         with patch.object(skill_import_view, 'service', self.service):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
-                response = await client.post('/skills/import/prepare', data={'manifest':json.dumps({'upload_mode':'file','files':[{'index':0,'path':'SKILL.md'}]})}, files=[('files',('SKILL.md',b'---\ndescription: Test\n---\nBody','text/markdown'))])
+                response = await client.post('/skills/import/prepare', data={'manifest':json.dumps({'upload_mode':'file','files':[{'index':0,'path':'SKILL.md'}]})}, files=[('files',('SKILL.md',b'---\nname: simple-skill\ndescription: Test\n---\nBody','text/markdown'))])
                 self.assertEqual(response.status_code,200,response.text)
                 batch=response.json()['data']
                 response=await client.post('/skills/import/confirm',json=self.selection(batch).model_dump())
@@ -230,14 +243,14 @@ class ImportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await Source.get(id=other_rows[0]['fileId'])).create_user_login_name,'other')
 
     async def test_single_markdown_no_attachments(self):
-        result = await self.prepare([('skill.md', b'---\ndescription: A skill\n---\nDo the work')], 'file')
+        result = await self.prepare([('skill.md', b'---\nname: simple-skill\ndescription: A skill\n---\nDo the work')], 'file')
         self.assertTrue(result['items'][0]['valid'])
         imported = await self.service.confirm(self.selection(result), self.user)
         self.assertEqual(imported['items'][0]['status'],'SUCCEEDED')
         self.assertEqual(await SkillResourceBinding.all().count(),0)
 
     async def test_partial_failure_and_retry(self):
-        simple = b'---\ndescription: Test\n---\nBody'
+        simple = b'---\nname: simple-skill\ndescription: Test\n---\nBody'
         batch = await self.prepare([('one/SKILL.md', simple),('two/SKILL.md',simple)])
         request = ImportConfirm(import_id=batch['import_id'],items=[{'item_id':row['item_id'],'name':'Same','class_id':1,'application_paso':'app'} for row in batch['items']])
         result = await self.service.confirm(request,self.user)
@@ -264,7 +277,7 @@ class ImportTests(unittest.IsolatedAsyncioTestCase):
         for legacy in [False, True]:
             data=io.BytesIO()
             root='04-工单信息'
-            definition='---\ndescription: 工单查询\n---\n读取[规则](资料/规则.json)。'
+            definition='---\nname: simple-skill\ndescription: 工单查询\n---\n读取[规则](资料/规则.json)。'
             with zipfile.ZipFile(data,'w') as archive:
                 for path,content in [(root+'/SKILL.md',definition),(root+'/资料/规则.json','{}')]:
                     archive.writestr(GbkZipInfo(path) if legacy else path,content.encode('utf-8'))
@@ -284,7 +297,7 @@ class ImportTests(unittest.IsolatedAsyncioTestCase):
             data = io.BytesIO()
             with zipfile.ZipFile(data, 'w') as archive:
                 for index, root in enumerate(roots):
-                    for path, content in [(root + '/SKILL.md', '---\ndescription: 生成测试方案\n---\n读取[资料](附件/参考资料.json)。'),
+                    for path, content in [(root + '/SKILL.md', '---\nname: simple-skill\ndescription: 生成测试方案\n---\n读取[资料](附件/参考资料.json)。'),
                                           (root + '/附件/参考资料.json', '{}')]:
                         archive.writestr(GbkZipInfo(path) if legacy else path, content.encode('utf-8'))
             batch = await self.prepare([('技能合集.zip', data.getvalue())], 'zip')
@@ -299,8 +312,8 @@ class ImportTests(unittest.IsolatedAsyncioTestCase):
         for damaged_path in ['合集/04-\ufffd\ufffd/SKILL.md', '合集/正常技能/附件/\ufffd.json']:
             data = io.BytesIO()
             with zipfile.ZipFile(data, 'w') as archive:
-                archive.writestr('合集/正常技能/SKILL.md', '---\ndescription: 正常技能\n---\n正文')
-                archive.writestr(damaged_path, '---\ndescription: 另一技能\n---\n正文')
+                archive.writestr('合集/正常技能/SKILL.md', '---\nname: simple-skill\ndescription: 正常技能\n---\n正文')
+                archive.writestr(damaged_path, '---\nname: simple-skill\ndescription: 另一技能\n---\n正文')
             with self.assertRaisesRegex(DeveloperError, '名称已损坏.*重新解压'):
                 await self.prepare([('技能合集.zip', data.getvalue())], 'zip')
         with self.assertRaisesRegex(DeveloperError, '名称已损坏'):
@@ -313,7 +326,7 @@ class ImportTests(unittest.IsolatedAsyncioTestCase):
             data=io.BytesIO()
             with zipfile.ZipFile(data,'w') as archive:
                 if valid:
-                    archive.writestr('SKILL.md','---\ndescription: A skill\n---\nBody')
+                    archive.writestr('SKILL.md','---\nname: simple-skill\ndescription: A skill\n---\nBody')
                     archive.writestr('assets/rules.json','{}')
                 else:
                     archive.writestr('README.md','ordinary project')
@@ -337,8 +350,8 @@ class ImportTests(unittest.IsolatedAsyncioTestCase):
     async def test_skill_folder_and_zip_keep_nested_zip_attachment(self):
         package=io.BytesIO()
         with zipfile.ZipFile(package,'w') as archive:
-            archive.writestr('child/SKILL.md','---\ndescription: Second\n---\nBody')
-        batch=await self.prepare([('group/first/SKILL.md',b'---\ndescription: First\n---\nBody'),
+            archive.writestr('child/SKILL.md','---\nname: simple-skill\ndescription: Second\n---\nBody')
+        batch=await self.prepare([('group/first/SKILL.md',b'---\nname: simple-skill\ndescription: First\n---\nBody'),
                                   ('group/first/assets/data.zip',b'opaque attachment'),
                                   ('group/second.zip',package.getvalue())])
         valid=[item for item in batch['items'] if item['valid']]
@@ -358,7 +371,7 @@ class ImportTests(unittest.IsolatedAsyncioTestCase):
                 await self.prepare([('skill.zip',data.getvalue())],'zip')
 
     async def test_invalid_definition_missing_reference_and_ownership(self):
-        for raw in [b'---\ndescription: ""\n---\nBody', RAW, b'not a skill']:
+        for raw in [b'---\nname: simple-skill\ndescription: ""\n---\nBody', RAW, b'not a skill']:
             batch=await self.prepare([('SKILL.md',raw)],'file')
             self.assertFalse(batch['items'][0]['valid'])
         with self.assertRaises(DeveloperError):
@@ -378,7 +391,7 @@ class ImportTests(unittest.IsolatedAsyncioTestCase):
     async def test_upload_modes_and_nested_container_matrix(self):
         one = package([('SKILL.md', SIMPLE), ('说明.txt', b'attachment')])
         cases = [
-            ('single-bom-crlf', [('SKILL.MD', b'\xef\xbb\xbf---\r\ndescription: Test\r\n---\r\nBody')], 'file', 1),
+            ('single-bom-crlf', [('SKILL.MD', b'\xef\xbb\xbf---\r\nname: simple-skill\r\ndescription: Test\r\n---\r\nBody')], 'file', 1),
             ('folder-minimal', [('一级/二级/技能/skill.md', SIMPLE)], 'directory', 1),
             ('two-folders', [('集合/一/SKILL.md', SIMPLE), ('集合/二/SKILL.md', SIMPLE)], 'directory', 2),
             ('zip-root', [('单技能.ZIP', one)], 'zip', 1),
@@ -433,14 +446,14 @@ class ImportTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.staged_directories(), [], label)
 
     async def test_invalid_definition_matrix_cannot_create_drafts(self):
-        cases = [b'', b'not yaml', b'---\ndescription: Test', b'---\ndescription: [\n---\nBody',
+        cases = [b'', b'not yaml', b'---\nname: simple-skill\ndescription: Test', b'---\nname: simple-skill\ndescription: [\n---\nBody',
                  b'---\n- one\n---\nBody', b'---\nname: example\n---\nBody',
-                 b'---\ndescription: 123\n---\nBody', b'---\ndescription: ""\n---\nBody',
-                 b'---\ndescription: Test\n---\n  ', b'---\ndescription: &a Test\nother: *a\n---\nBody',
-                 b'---\ndescription: Test\nname: Invalid_Name\n---\nBody',
-                 b'---\ndescription: Test\ncompatibility: []\n---\nBody', b'\xff\xfeBad',
-                 ('---\ndescription: ' + 'x'*1025 + '\n---\nBody').encode(),
-                 ('---\ndescription: Test\n---\n' + 'x'*100001).encode()]
+                 b'---\nname: simple-skill\ndescription: 123\n---\nBody', b'---\nname: simple-skill\ndescription: ""\n---\nBody',
+                 b'---\nname: simple-skill\ndescription: Test\n---\n  ', b'---\nname: simple-skill\ndescription: &a Test\nother: *a\n---\nBody',
+                 b'---\nname: simple-skill\ndescription: Test\nname: Invalid_Name\n---\nBody',
+                 b'---\nname: simple-skill\ndescription: Test\ncompatibility: []\n---\nBody', b'\xff\xfeBad',
+                 ('---\nname: simple-skill\ndescription: ' + 'x'*1025 + '\n---\nBody').encode(),
+                 ('---\nname: simple-skill\ndescription: Test\n---\n' + 'x'*100001).encode()]
         for index, raw in enumerate(cases):
             with self.subTest(index=index):
                 batch = await self.prepare([('SKILL.md', raw)], 'file')
@@ -578,7 +591,7 @@ class ImportTests(unittest.IsolatedAsyncioTestCase):
         result = await self.service.confirm(self.selection(batch),self.user)
         skill_id = result['items'][0]['skill_id']
         editable = await self.service.restart(batch['import_id'],self.user)
-        replacement = await self.prepare([('new/SKILL.md',b'---\ndescription: Replaced\n---\nNew body'),('new/file.txt',b'new attachment')],replaces_import_id=editable['import_id'])
+        replacement = await self.prepare([('new/SKILL.md',b'---\nname: simple-skill\ndescription: Replaced\n---\nNew body'),('new/file.txt',b'new attachment')],replaces_import_id=editable['import_id'])
         self.assertEqual(replacement['items'][0]['skill_id'],skill_id)
         result = await self.service.confirm(self.selection(replacement),self.user)
         self.assertEqual(result['items'][0]['status'],'SUCCEEDED',result)

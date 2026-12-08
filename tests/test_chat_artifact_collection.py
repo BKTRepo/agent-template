@@ -18,6 +18,54 @@ def write_manifest(directory, **types):
     }), encoding='utf-8')
 
 
+class ChatArtifactClassificationTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+
+    def workbook(self, name, header):
+        path = self.root / name
+        book = Workbook()
+        book.active.append(header)
+        book.active.append(['CASE-1', 1, '验证案例'])
+        book.save(path)
+        book.close()
+        return path
+
+    def test_named_logs_are_ordinary_even_when_model_marks_them_as_cases(self):
+        for name in ('全量功能测试案例_verify.txt', '测试用例.md', '案例校验.json', 'test-case.csv', '用例.xls'):
+            path = self.root / name
+            path.write_text('verification output', encoding='utf-8')
+            for declared in (None, 'test_case', 'other'):
+                with self.subTest(name=name, declared=declared), patch.object(execution, 'read_workbook') as read:
+                    self.assertEqual(execution._generated_artifact_kind(path, declared), 'other')
+                    read.assert_not_called()
+
+    def test_ordinary_xlsx_is_not_checked_against_case_headers(self):
+        path = self.workbook('贷款统计.xlsx', ['业务日期', '金额'])
+        for declared in (None, 'test_case', 'other'):
+            with self.subTest(declared=declared), patch.object(execution, 'read_workbook') as read:
+                self.assertEqual(execution._generated_artifact_kind(path, declared), 'other')
+                read.assert_not_called()
+
+    def test_broader_case_names_and_uppercase_extensions_are_checked(self):
+        for name in ('信贷测试用例.xlsx', '信贷测试案例.xlsx', '信贷用例.xlsx', '信贷案例.xlsx',
+                     'loan_TEST_CASES.XLSX', 'loan-test-case.xlsx'):
+            path = self.workbook(name, execution.STANDARD_CASE_HEADER)
+            for declared in (None, 'test_case', 'other'):
+                with self.subTest(name=name, declared=declared):
+                    self.assertEqual(execution._generated_artifact_kind(path, declared), 'test_case')
+
+    def test_case_named_xlsx_with_wrong_headers_is_rejected_regardless_of_manifest(self):
+        from applications.conversation.exceptions import ConversationBusinessError
+        path = self.workbook('信贷案例.xlsx', ['自定义列', '其他列'])
+        for declared in (None, 'test_case', 'other'):
+            with self.subTest(declared=declared), self.assertRaises(ConversationBusinessError) as exc:
+                execution._generated_artifact_kind(path, declared)
+            self.assertIn(path.name, str(exc.exception))
+
+
 class ChatArtifactCollectionTests(unittest.TestCase):
     def setUp(self):
         temporary = TemporaryDirectory()
@@ -103,6 +151,7 @@ class ChatGeneratedArtifactTests(unittest.IsolatedAsyncioTestCase):
             workbook.save(project / '测试用例.xlsx')
             workbook.close()
             (project / '测试用例.md').write_text('测试说明', encoding='utf-8')
+            (project / '测试案例_verify.txt').write_text('headers verified', encoding='utf-8')
             write_manifest(project, **{'测试用例.xlsx': 'test_case', '测试用例.md': 'other'})
             return []
 
@@ -135,6 +184,6 @@ class ChatGeneratedArtifactTests(unittest.IsolatedAsyncioTestCase):
             artifacts = {artifact.file_name: artifact for artifact in
                          await execution.ChatArtifact.filter(task_id=task.id)}
             self.assertEqual({name: artifact.artifact_type for name, artifact in artifacts.items()},
-                             {'测试用例.xlsx': 'test_case', '测试用例.md': 'other'})
+                             {'测试用例.xlsx': 'test_case', '测试用例.md': 'other', '测试案例_verify.txt': 'other'})
             self.assertTrue(all((saved / artifact.storage_key).is_file() for artifact in artifacts.values()))
             prepare_groups.assert_awaited_once_with(artifacts['测试用例.xlsx'].id)

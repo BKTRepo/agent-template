@@ -63,6 +63,13 @@ async def detail(skill_id: int = Query(..., ge=1), current_user=DependAuth):
     return success(await catalog.detail(skill_id, current_user))
 
 
+@skill_catalog.get('/catalog/list-update-history', summary='技能更新历史-所有登录用户只读查询成功上线版本')
+async def update_history(skill_id: int = Query(..., ge=1), page: int = Query(1, ge=1),
+                         page_size: int = Query(20, ge=1, le=50), current_user=DependAuth):
+    from applications.wrq.agent.services.skill_update_history import list_update_history
+    return success(await list_update_history(skill_id, current_user, page=page, page_size=page_size))
+
+
 @skill_catalog.get('/catalog/get-build', summary='技能中心-查询固定发布构建及资源清单')
 async def build(skill_id: int = Query(..., ge=1), build_id: str = Query(..., min_length=1, max_length=64), current_user=DependAuth):
     _, built, _ = await catalog.package(skill_id, build_id)

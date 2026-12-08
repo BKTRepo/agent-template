@@ -109,6 +109,8 @@ class SkillVersion(models.Model):
     revision = fields.IntField(description="技能内修订次数")
     build_id = fields.CharField(max_length=64, null=True, description="本版不可变构建编号")
     package_storage_key = fields.CharField(max_length=512, null=True, description="本版构建包位置")
+    change_source = fields.CharField(max_length=32, null=True, description="修订来源：platform/local_import/skill_creator；历史未记录为空")
+    package_file_count = fields.IntField(null=True, description="本版构建包文件总数，包含SKILL.md，不包含目录")
     manifest_hash = fields.CharField(max_length=64, null=True, description="本版指令与固定资源校验摘要")
     create_user_login_name = fields.CharField(max_length=10, description="保存本版的工号；历史缺失不伪造")
     update_user_login_name = fields.CharField(max_length=10, null=True, description="更新版本元数据的工号")

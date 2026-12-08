@@ -1,5 +1,9 @@
 # WRQ 接口开发规范与当前清单
 
+## 技能更新历史（2026-12-08）
+
+新增 `GET /skills/catalog/list-update-history?skill_id=123&page=1&page_size=20`，平台 token 鉴权，所有登录用户只读查看曾成功上线技能的版本历史。只取 `PUBLISH` 事件，当前草稿、调试或下线不隐藏以前的上线记录；从未上线技能仅创建者或管理员可查询空记录。接口字段、两个新增列、旧来源兼容及历史文件数回填见 [技能更新历史](../../docs/skill-update-history.md)。
+
 ## 内置 Skill Creator（2026-12-03）
 
 新增 `/skills/creator` 新建技能、生成包预览、ZIP 下载和导入草稿接口，全部为 GET/POST，业务参数不使用路径占位符。已有技能全量覆盖更新复用既有技能保存事务和修订校验。完整接口表、迁移和依赖见 [Skill Creator 集成与部署](../chat/SKILL_CREATOR.md)。通用澄清接口位于 `/chat/question`，回答后继续原任务。本期只新增澄清记录、生成技能包记录两张表，不保留独立评测或优化的接口、模型和预留表。

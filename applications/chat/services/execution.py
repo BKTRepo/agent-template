@@ -268,6 +268,13 @@ async def _read_events(process, task, assistant_id, skill_ids, user_id, input_di
             trace = task.runtime_context.setdefault('execution_trace', [])
             if len(trace) < 100 and isinstance(event.get('id'), str):
                 trace.append({key: event[key] for key in ['id', 'command', 'result', 'is_error'] if key in event})
+        elif event.get('type') == 'creator_validation' and task.runtime_context is not None:
+            task.runtime_context['format_validation'] = {
+                'format_valid': event.get('format_valid') is True,
+                'errors': [str(item)[:2000] for item in (event.get('errors') or [])[:20]],
+                'repair_attempts': min(2, max(0, int(event.get('repair_attempts', 0))))}
+            if diagnostics:
+                diagnostics.event('creator_validation', **task.runtime_context['format_validation'])
         elif event.get('type') == 'result':
             if task.runtime_context is not None:
                 task.runtime_context['metrics'] = event.get('metrics', {})
@@ -428,6 +435,8 @@ async def recover_stale_tasks():
                 await query.filter(Q(error__isnull=True) | ~Q(error=STOP_REQUESTED)).update(
                     status='failed', error=row.error or diagnostics.summary.get('error') or '任务执行中断，请重试', finished_at=datetime.now())
                 await query.filter(error=STOP_REQUESTED).update(status='cancelled', error=None, finished_at=datetime.now())
+                from .creator_failures import publish_failed_outputs
+                await publish_failed_outputs(row, diagnostics)
 
 
 async def recover_finished_containers():
@@ -519,23 +528,16 @@ def _collect_artifact_files(output_dir: Path, excluded_paths=()) -> list[tuple[P
 
 
 def _generated_artifact_kind(file, declared_kind):
+    # Only filename-matched XLSX workbooks are case deliverables. A model's
+    # manifest label must neither promote TXT/logs nor bypass this explicit gate.
     name = file.stem.lower().replace('_', '').replace('-', '').replace(' ', '')
-    case_expected = declared_kind == 'test_case' or (
-        declared_kind is None and any(marker in name for marker in ('用例', '测试案例', 'testcase'))
-    )
-    if file.suffix.lower() != '.xlsx':
-        if case_expected:
-            raise ConversationBusinessError(f'{file.name}：测试用例须使用标准表头的 XLSX 文件')
-        return 'other'
-    if declared_kind == 'other':
+    if file.suffix.lower() != '.xlsx' or not any(marker in name for marker in ('用例', '案例', 'testcase')):
         return 'other'
     try:
         workbook, _, _, _ = read_workbook(file.read_bytes(), standard_only=True)
         workbook.close()
     except ConversationBusinessError as exc:
-        if case_expected:
-            raise ConversationBusinessError(f'{exc}（{file.name}）') from exc
-        return 'other'
+        raise ConversationBusinessError(f'{exc}（{file.name}）') from exc
     return 'test_case'
 
 
@@ -674,8 +676,9 @@ async def execute_task(task_id):
                                           artifact_type=kind, using_db=conn)
                 if kind == "test_case":
                     generated_artifact_ids.append(artifact.id)
+            running.runtime_context = task.runtime_context
             running.status = 'success'; running.finished_at = datetime.now()
-            await running.save(using_db=conn, update_fields=['status', 'finished_at'])
+            await running.save(using_db=conn, update_fields=['status', 'finished_at', 'runtime_context'])
             final_dir = None
         succeeded = True
         diagnostics.update(status='success')
@@ -733,9 +736,12 @@ async def execute_task(task_id):
                 if temporary:
                     await asyncio.to_thread(diagnostics.preserve_output, temporary)
                 preserved = diagnostics.healthy
+                from .creator_failures import publish_failed_outputs
+                await publish_failed_outputs(task, diagnostics)
                 LOGGER.info('失败任务现场已留存: task_id={}, directory={}', task_id, diagnostics.root)
-            except (OSError, ValueError) as exc:
+            except Exception as exc:
                 diagnostics.exception(exc, 'preserve_failed_output')
+                preserved = False
         if not cleanup_ok or not preserved:
             # Do not move live output, or delete the only copy when persistence failed.
             if diagnostics:

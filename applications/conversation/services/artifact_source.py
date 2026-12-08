@@ -2,6 +2,7 @@
 
 import re
 from pathlib import Path
+from tortoise.expressions import Q
 
 from applications.chat.models.chat_model import ChatArtifact
 from applications.chat.services.artifacts import artifact_path, artifact_root
@@ -14,7 +15,8 @@ async def resolve_artifact(owner_id: int, artifact_id: str) -> Artifact:
         return mock_artifact(owner_id, artifact_id)
     if not re.fullmatch(r"[1-9][0-9]{0,18}", artifact_id) or int(artifact_id) > 9223372036854775807:
         raise ConversationBusinessError("产出物不存在或无权访问")
-    row = await ChatArtifact.filter(id=int(artifact_id), task__status="success",
+    visible = Q(task__status='success') | Q(task__status__in=['failed', 'recovering'], task__task_type='create')
+    row = await ChatArtifact.filter(visible, id=int(artifact_id),
         task__conversation__user_id=owner_id, task__conversation__state=0).select_related("task__conversation").first()
     if not row or row.task.generation != row.task.conversation.generation:
         raise ConversationBusinessError("产出物不存在或无权访问")
