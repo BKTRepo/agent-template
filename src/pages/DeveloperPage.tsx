@@ -408,7 +408,7 @@ export default function DeveloperPage() {
       {online && !readonly && <p className="helper-text">保存修改后回到草稿状态，重新调试通过并上线时生成新版本。{selected?.pendingChangedAt && `编辑稿保存于 ${dateText(selected.pendingChangedAt)}。`}</p>}
       {selected?.status === '已下线' && <p className="helper-text">该技能已下线。可继续编辑，重新调试通过后重新上线。</p>}
       {!selectedId && <CreatorBanner busy={creatorBusy} onCreate={() => void createWithAI()} />}
-      <div ref={formRoot}><SkillFields form={form} update={update} skillClasses={formSkillClasses} applications={applications} resourceCategories={resourceCategories} errors={errors} disabled={!!busy || readonly} editing={!!selected} activeIds={activeUploads.map(row => row.id)} onAdd={addFiles} onRemove={removeFile} /></div>
+      <div ref={formRoot}><SkillFields skillId={selected?.id} form={form} update={update} skillClasses={formSkillClasses} applications={applications} resourceCategories={resourceCategories} errors={errors} disabled={!!busy || readonly} editing={!!selected} activeIds={activeUploads.map(row => row.id)} onAdd={addFiles} onRemove={removeFile} /></div>
     </Dialog>}
 
     {panel === 'form' && !selectedId && polishOriginal && <SkillPolishDialog original={polishOriginal}

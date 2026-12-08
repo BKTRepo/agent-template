@@ -1,0 +1,23 @@
+.skill-history-button { display:inline-flex; align-items:center; gap:2px; padding:3px 10px; margin-left:10px; border:1px solid #d7e6ff; border-radius:18px; background:#f0f6ff; color:#1265cf; font-size:13px; font-weight:600; vertical-align:middle; cursor:pointer; }
+.skill-history-button:hover { background:#e5efff; }
+.skill-history-button:focus-visible { outline:2px solid #1677ff; outline-offset:3px; }
+.developer-dialog.skill-update-history-dialog { width:min(750px, calc(100vw - 32px)); }
+.skill-update-history-dialog .dialog-subtitle { line-height:1.7; }
+.skill-update-history-dialog .dialog-subtitle strong { color:#172b4d; }
+.skill-update-history-dialog .dialog-body { padding:28px; }
+.skill-update-history-dialog .dialog-footer { justify-content:space-between; gap:16px; }
+.skill-history-timeline { list-style:none; margin:0; padding:4px 0 0 22px; }
+.skill-history-timeline li { position:relative; padding:0 0 30px 22px; border-left:1px solid #cfe0fb; }
+.skill-history-timeline li:last-child { padding-bottom:8px; }
+.skill-history-timeline li::before { content:""; position:absolute; left:-6px; top:7px; width:11px; height:11px; border:3px solid #1665d8; border-radius:50%; background:#fff; box-sizing:border-box; }
+.skill-history-timeline li.first-publication::before { border-color:#07966b; }
+.skill-history-main { display:flex; align-items:center; flex-wrap:wrap; gap:10px; }
+.skill-history-main strong { color:#172b4d; font-size:16px; }
+.skill-history-main .status-tag { margin-left:auto; }
+.skill-history-version { padding:4px 9px; background:#f4f8ff; border:1px solid #dce7f8; border-radius:7px; font-family:monospace; color:#435b7d; }
+.skill-history-meta { margin:8px 0 0; color:#889bb6; font-size:14px; line-height:1.7; overflow-wrap:anywhere; }
+.skill-history-empty { padding:32px 0; text-align:center; color:#8293aa; }
+.skill-history-error { color:#a52c2c; padding:18px 0; }
+.skill-history-error .button { margin-top:12px; }
+.skill-history-pagination { display:flex; justify-content:center; align-items:center; gap:14px; margin-top:20px; }
+@media (max-width:600px) { .skill-update-history-dialog .dialog-body { padding:20px 14px; } .skill-history-timeline { padding-left:8px; } .skill-history-timeline li { padding-left:16px; } .skill-history-version { font-size:12px; } }

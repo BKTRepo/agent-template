@@ -136,6 +136,32 @@ test('生成卡片展示建议归属和全部文件，产出物弹窗只有清�
   assert.match(dialog, />导出<|>导出<\//)
 })
 
+test('格式未通过仍可查看下载，具体错误可见且导入禁用', () => {
+  const row = { id: 'invalid-package', name: '待修正技能', files: [{ path: 'SKILL.md', size: 100 }],
+    suggested_context: {}, validation: { format_valid: false, contract_verified: false,
+      repair_attempts: 2, errors: ['compatibility 是 null，请改为空字符串'] } }
+  const card = renderToStaticMarkup(React.createElement(CreatorResultCards, { value: { packages: [row] } }))
+  assert.match(card, /已生成，需修正格式/)
+  assert.match(card, /compatibility 是 null/)
+  assert.match(card, /disabled="">一键导入/)
+  const dialog = renderToStaticMarkup(React.createElement(CreatorPackageDialog, { value: row, importing: true, onClose() {} }))
+  assert.match(dialog, /生成产出物/)
+  assert.match(dialog, /compatibility 是 null/)
+  assert.match(dialog, />导出<\/button>/)
+  assert.match(dialog, /disabled="">一键导入/)
+  assert.doesNotMatch(dialog, /格式校验通过/)
+})
+
+test('运行异常的产物显示真实错误及日志保留提示', () => {
+  const row = { id: 'failed-package', name: '保留技能', files: [], suggested_context: {},
+    validation: { format_valid: false, contract_verified: false, runtime_error: '沙箱退出码 137', errors: ['ZIP损坏'] } }
+  const card = renderToStaticMarkup(React.createElement(CreatorResultCards, { value: { packages: [row] } }))
+  assert.match(card, /运行异常，已保留产物/)
+  const dialog = renderToStaticMarkup(React.createElement(CreatorPackageDialog, { value: row, importing: false, onClose() {} }))
+  assert.match(dialog, /沙箱退出码 137/)
+  assert.match(dialog, /运行日志可在对话中下载/)
+})
+
 test('AI建议按真实候选预填，测试阶段随大类发布配置核对', () => {
   const classes = [{ id: '7', name: '智能用例生成', test_stage_id: 2 }]
   const stages = [{ id: '2', name: '测试设计', code: 'design' }, { id: '3', name: '测试执行', code: 'execution' }]

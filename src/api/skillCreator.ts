@@ -11,7 +11,7 @@ export interface UserQuestion {
 export interface CreatorPackage {
   id: string; name: string; description: string; status: string; imported_skill_id?: number
   files: { path: string; size: number; sha256: string; type?: string; usage?: string }[]
-  validation: { format_valid: boolean; contract_verified: boolean }
+  validation: { format_valid: boolean; contract_verified: boolean; errors?: string[]; repair_attempts?: number; runtime_error?: string }
   suggested_context: { name?: string; class_id?: string | number; application_paso?: string; test_stage_id?: number; class_name?: string; test_stage_name?: string }
 }
 export interface CreatorResult { packages: CreatorPackage[] }
