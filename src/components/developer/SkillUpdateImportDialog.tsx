@@ -8,7 +8,7 @@ import { applicationText } from '@/lib/access'
 import { useDeveloperStore } from '@/stores/developerStore'
 
 const sizeText = (size: number) => size < 1024 ? `${size} B` : `${(size / 1024).toFixed(1)} KB`
-export default function SkillUpdateImportDialog({ value, onClose, onUpdated }: { value: Implementation; onClose: () => void; onUpdated: () => Promise<void> }) {
+export default function SkillUpdateImportDialog({ value, onClose, onUpdated }: { value: Implementation; onClose: () => void; onUpdated: (name: string) => Promise<void> }) {
   const classes = useDeveloperStore(state => state.filterSkillClasses)
   const [skill, setSkill] = useState(value), [limits, setLimits] = useState<ImportLimits>(), [files, setFiles] = useState<ImportUpload[]>([])
   const [candidate, setCandidate] = useState<UpdateCandidate>(), [busy, setBusy] = useState(false), [error, setError] = useState('')
@@ -35,7 +35,7 @@ export default function SkillUpdateImportDialog({ value, onClose, onUpdated }: {
   async function confirm() {
     if (!candidate) return
     setBusy(true); setError('')
-    try { await confirmSkillUpdate(candidate, requestId.current); receipt.current = undefined; await onUpdated() }
+    try { await confirmSkillUpdate(candidate, requestId.current); receipt.current = undefined; await onUpdated(candidate.target.name) }
     catch (reason) { if (alive.current) setError((reason as Error).message) } finally { if (alive.current) setBusy(false) }
   }
   const directories = new Set(files.filter(row => row.path.includes('/')).map(row => row.path.split('/')[0]))

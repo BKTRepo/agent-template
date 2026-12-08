@@ -375,7 +375,7 @@ export default function DeveloperPage() {
     </section>
 
     </div>
-    {updateTarget && <SkillUpdateImportDialog value={updateTarget} onClose={() => setUpdateTarget(undefined)} onUpdated={async () => { setUpdateTarget(undefined); await refresh(1); setNotice('已覆盖更新，状态转为草稿；上线时生成新版本。') }} />}
+    {updateTarget && <SkillUpdateImportDialog value={updateTarget} onClose={() => setUpdateTarget(undefined)} onUpdated={async name => { setUpdateTarget(undefined); await refresh(1); setNotice(`已覆盖更新“${name}”，状态转为草稿。`) }} />}
     {importOpen && <SkillImportDialog onClose={() => setImportOpen(false)} onImported={async () => { await refresh(1) }} onOpen={async id => {
       const item = await getDeveloperSkill(String(id))
       replace(item)

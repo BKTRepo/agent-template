@@ -3,7 +3,8 @@ import assert from 'node:assert/strict'
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { useAuthStore } from '../src/stores/authStore.ts'
-import { CreatorBanner, CreatorResultCards, CreatorPackageDialog } from '../src/components/assistant/CreatorDialogs.tsx'
+import { CreatorBanner, CreatorResultCards, CreatorPackageDialog, CreatorImportErrorDialog } from '../src/components/assistant/CreatorDialogs.tsx'
+import { creatorImportDefaults } from '../src/lib/creatorContext.ts'
 import UserQuestionCard from '../src/components/assistant/UserQuestionCard.tsx'
 import ClarificationPanel from '../src/components/assistant/ClarificationPanel.tsx'
 import { openSkillCreator, answerQuestion, importCreatorPackage, downloadCreatorPackage } from '../src/api/skillCreator.ts'
@@ -116,6 +117,42 @@ test('ZIP导出鉴权请求返回完整字节，不下载Markdown清单', async 
     assert.equal(downloaded.name, 'Skill包_测试技能.zip')
     assert.deepEqual([...new Uint8Array(await downloaded.blob.arrayBuffer())], [80,75,3,4])
   })
+})
+
+test('生成卡片展示建议归属和全部文件，产出物弹窗只有清单及整包操作', () => {
+  const paths = ['SKILL.md', 'scripts/run.py', 'evals/evals.json', 'references/rules.md', 'assets/template.xlsx']
+  const row = { id: 'all-files', name: '生成技能', files: paths.map(path => ({ path, size: 20 })),
+    validation: { format_valid: true, contract_verified: false },
+    suggested_context: { class_name: '智能用例生成', test_stage_name: '测试设计' } }
+  const card = renderToStaticMarkup(React.createElement(CreatorResultCards, { value: { packages: [row] } }))
+  assert.match(card, /AI 建议：智能用例生成 · 测试设计/)
+  for (const path of paths) assert.ok(card.includes(path), path)
+  const dialog = renderToStaticMarkup(React.createElement(CreatorPackageDialog, { value: row, importing: false, onClose() {} }))
+  for (const path of paths) assert.ok(dialog.includes(path), path)
+  assert.doesNotMatch(dialog, /下载此文件|creator-preview|<pre|点击预览/)
+  const list = dialog.match(/<div class="creator-file-list"[^>]*>(.*?)<\/div><p class="helper-text">/s)?.[1]
+  assert.ok(list)
+  assert.doesNotMatch(list, /<button/)
+  assert.match(dialog, />导出<|>导出<\//)
+})
+
+test('AI建议按真实候选预填，测试阶段随大类发布配置核对', () => {
+  const classes = [{ id: '7', name: '智能用例生成', test_stage_id: 2 }]
+  const stages = [{ id: '2', name: '测试设计', code: 'design' }, { id: '3', name: '测试执行', code: 'execution' }]
+  assert.deepEqual(creatorImportDefaults({ class_name: '智能用例生成', test_stage_name: '测试设计' }, classes, stages), { classId: '7', stageId: '2' })
+  assert.deepEqual(creatorImportDefaults({ class_id: 7, test_stage_id: 3 }, classes, stages), { classId: '7', stageId: '2' })
+  assert.deepEqual(creatorImportDefaults({ class_id: 999, test_stage_name: '测试执行' }, classes, stages), { classId: '', stageId: '3' })
+  assert.deepEqual(creatorImportDefaults({ class_name: '不存在的大类', test_stage_id: 999 }, classes, stages), { classId: '', stageId: '' })
+})
+
+test('同名拦截使用独立弹窗，错误说明转义且不依赖滚动到清单底部', () => {
+  const html = renderToStaticMarkup(React.createElement(CreatorImportErrorDialog,
+    { message: '422: 该技能名称已存在，请更换 <测试>', onClose() {} }))
+  assert.match(html, /<dialog/)
+  assert.match(html, /导入失败/)
+  assert.match(html, /role="alert"[^>]*>该技能名称已存在，请更换 &lt;测试&gt;/)
+  assert.match(html, /知道了/)
+  assert.doesNotMatch(html, /422:/)
 })
 
 test('全量更新准备绑定目标及修订，保留文件相对路径', async () => {
