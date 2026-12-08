@@ -466,6 +466,8 @@ async def stop(body: TaskInput, user: User = DependAuth):
     from applications.chat.services.execution import STOP_REQUESTED
 
     task = await require_task(body.task_id, user)
+    from applications.chat.services.task_diagnostics import record_event
+    record_event(task.id, 'stop_requested', user_id=user.id, previous_status=task.status)
     cancelled = await ChatTask.filter(id=task.id, status='pending').update(status='cancelled', finished_at=datetime.now())
     if cancelled and task.worker_host == socket.gethostname():
         try:

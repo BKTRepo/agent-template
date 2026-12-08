@@ -37,6 +37,104 @@ def archive(raw=RAW, include_resource=True):
 
 
 class CreatorWorkflowTests(unittest.IsolatedAsyncioTestCase):
+    async def write_creator_prompt(self, text, message_id=None):
+        from applications.chat.services.history_files import write_history_events
+        await write_history_events(self.user.id, self.conversation.id, [{
+            'type': 'message_content', 'generation': self.task.generation,
+            'message_id': message_id or self.task.user_message_id, 'content': text}])
+
+    async def test_generated_suggestions_resolve_names_and_use_published_class_stage(self):
+        raw = ('---\nname: creator-sample\ndescription: Generate cases\nmetadata:\n'
+               '  skill_class_name: 示例大类\n  test_stage_name: 测试执行\n---\n# Instructions\n')
+        await TestStage.create(id=2, name='测试执行', code='execution')
+        row = await creator.register_package(self.task, archive(raw.encode(), False), self.user.id, {'mode': 'create'})
+        detail = await creator.package_detail(row)
+        self.assertEqual(detail['suggested_context'], {
+            'class_id': 1, 'class_name': '示例大类', 'test_stage_id': 1, 'test_stage_name': '测试设计'})
+        self.assertFalse(detail['validation']['contract_verified'])
+
+    async def test_default_prompt_user_filled_class_and_stage_are_extracted(self):
+        await self.write_creator_prompt('用skill-creator帮我生成一个Skill：把需求变成用例，面向核心应用/测试设计，所属大类为示例大类。')
+        row = await creator.register_package(self.task, archive(), self.user.id, {'mode': 'create'})
+        self.assertEqual(row.suggested_context['class_id'], 1)
+        self.assertEqual(row.suggested_context['test_stage_name'], '测试设计')
+        self.assertEqual((await creator.package_detail(row))['suggested_context'], row.suggested_context)
+
+    async def test_later_user_correction_overrides_initial_form_and_generated_hint(self):
+        await self.write_creator_prompt('面向测试设计，所属大类为示例大类。')
+        await TestStage.create(id=2, name='测试执行', code='execution')
+        await DeveloperSkillClass.create(id=2, name='脚本执行', test_stage_id=2,
+            publication_status='PUBLISHED', published_revision=1)
+        message = await ChatMessage.create(conversation_id=self.conversation.id, generation=1, role='user')
+        await self.write_creator_prompt('改为测试执行，所属大类为脚本执行。', message.id)
+        await ChatTask.filter(id=self.task.id).update(user_message_id=message.id)
+        await self.task.refresh_from_db()
+        raw = ('---\nname: creator-sample\ndescription: Generate scripts\nmetadata:\n'
+               '  skill_class_id: 1\n---\n# Instructions\n')
+        row = await creator.register_package(self.task, archive(raw.encode(), False), self.user.id,
+            {'mode': 'create', 'suggested_context': {'class_id': 1}})
+        self.assertEqual(row.suggested_context['class_id'], 2)
+        self.assertEqual(row.suggested_context['test_stage_id'], 2)
+
+    async def test_stage_correction_does_not_keep_an_incompatible_old_class(self):
+        await TestStage.create(id=2, name='测试执行', code='execution')
+        await self.write_creator_prompt('不要测试设计，改为测试执行。')
+        row = await creator.register_package(self.task, archive(), self.user.id,
+            {'mode': 'create', 'suggested_context': {'class_id': 1}})
+        self.assertEqual(row.suggested_context, {'test_stage_id': 2, 'test_stage_name': '测试执行'})
+
+    async def test_clarification_uses_submitted_answer_not_option_names_in_question(self):
+        await TestStage.create(id=2, name='测试执行', code='execution')
+        question = await questions.create_question(self.task, self.user.id, 'stage-choice',
+            [{'question': '测试设计还是测试执行？', 'options': [{'label': '测试设计'}, {'label': '测试执行'}]}])
+        await questions.submit_answer(QuestionAnswer(question_id=question.id,
+            answers={'测试设计还是测试执行？': '测试执行'}), self.user)
+        row = await creator.register_package(self.task, archive(), self.user.id, {'mode': 'create'})
+        self.assertEqual(row.suggested_context, {'test_stage_id': 2, 'test_stage_name': '测试执行'})
+
+    async def test_older_package_ignores_later_messages_and_other_users(self):
+        await self.write_creator_prompt('面向测试设计，所属大类为示例大类。')
+        row = await creator.register_package(self.task, archive(), self.user.id, {'mode': 'create'})
+        await TestStage.create(id=2, name='测试执行', code='execution')
+        message = await ChatMessage.create(conversation_id=self.conversation.id, generation=1, role='user')
+        await self.write_creator_prompt('改为测试执行。', message.id)
+        detail = await creator.package_detail(row)
+        self.assertEqual(detail['suggested_context']['class_id'], 1)
+        from applications.chat.services.creator_context import package_suggestions
+        self.assertEqual(await package_suggestions(self.task, self.other.id, {}, {}), {})
+
+    async def test_unknown_and_unpublished_generated_classes_are_not_prefilled(self):
+        await DeveloperSkillClass.create(id=2, name='未发布大类', test_stage_id=1)
+        raw = ('---\nname: creator-sample\ndescription: Generate cases\nmetadata:\n'
+               '  skill_class_id: 2\n  skill_class_name: 未发布大类\n  test_stage_name: 测试设计\n---\n# Instructions\n')
+        row = await creator.register_package(self.task, archive(raw.encode(), False), self.user.id, {'mode': 'create'})
+        self.assertEqual(row.suggested_context, {'test_stage_id': 1, 'test_stage_name': '测试设计'})
+
+    async def test_legacy_package_recovers_generated_metadata_without_rewriting_zip(self):
+        raw = ('---\nname: creator-sample\ndescription: Generate cases\nmetadata:\n'
+               '  skill_class_name: 示例大类\n---\n# Instructions\n')
+        data = archive(raw.encode(), False)
+        row = await creator.register_package(self.task, data, self.user.id, {'mode': 'create'})
+        row.parsed_metadata.pop('suggested_context')
+        row.parsed_metadata.pop('context_resolved')
+        row.suggested_context = {}
+        await row.save(update_fields=['parsed_metadata', 'suggested_context'])
+        detail = await creator.package_detail(row)
+        self.assertEqual(detail['suggested_context']['class_id'], 1)
+        self.assertEqual(read_file(row.storage_key, row.sha256), data)
+        await row.refresh_from_db()
+        self.assertEqual(row.suggested_context, {})
+
+    async def test_creator_candidates_only_expose_available_published_snapshots(self):
+        await DeveloperSkillClass.create(id=2, name='不可见草稿', test_stage_id=1)
+        await DeveloperSkillClass.filter(id=1).update(name='编辑中的新名称', publication_status='DRAFT',
+            revision=2, published_content={'name': '已发布名称', 'description': '公开说明', 'test_stage_id': 1})
+        self.conversation.system_skills = ['skill-creator']
+        self.conversation.workflow_context = {'mode': 'create'}
+        context = await creator.freeze_context(self.conversation, self.user)
+        self.assertEqual([row['name'] for row in context['available_skill_classes']], ['已发布名称'])
+        self.assertEqual(context['available_test_stages'][0]['name'], '测试设计')
+
     async def test_only_creation_and_question_tables_are_required(self):
         import re
         ddl = (Path(__file__).resolve().parents[1] / 'applications/wrq/migrations/skill_creator_tables.sql').read_text(encoding='utf8')
@@ -460,8 +558,77 @@ class CreatorWorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(result['packages']), 1)
         self.assertEqual(result['packages'][0]['files'][0]['path'], 'SKILL.md')
 
-    async def run_executor(self, context):
+    async def test_invalid_generated_package_is_durable_and_remains_unimported(self):
+        raw = archive(RAW.replace(b'compatibility: Python 3', b'compatibility: null'))
+        await self.run_executor({'mode': 'create'}, raw, expected_status='failed')
+        directory = self.root / 'output/chat_diagnostics' / str(self.task.id)
+        self.assertEqual((directory / 'output/skill.zip').read_bytes(), raw)
+        self.assertEqual(await SkillCreatorPackage.filter(source_task_id=self.task.id).count(), 0)
+        summary = json.loads((directory / 'summary.json').read_text(encoding='utf8'))
+        self.assertEqual(summary['failure_phase'], 'package_validation')
+        self.assertIn('compatibility', summary['error'])
+        self.assertIn('diagnostic stderr', (directory / 'stderr.log').read_text(encoding='utf8'))
+        self.assertFalse(any((self.root / 'output/chat_work').iterdir()))
+
+    async def test_failed_container_cleanup_keeps_live_output_until_recovery(self):
         from applications.chat.services import execution
+        raw = archive(RAW.replace(b'compatibility: Python 3', b'compatibility: null'))
+        await self.run_executor({'mode': 'create'}, raw, expected_status='recovering', cleanup_ok=False)
+        original = self.root / 'output' / self.task.workspace_key / 'output/skill.zip'
+        self.assertEqual(original.read_bytes(), raw)
+        directory = self.root / 'output/chat_diagnostics' / str(self.task.id)
+        self.assertFalse((directory / 'output').exists())
+        with patch.object(execution, '_remove_container', AsyncMock(return_value=True)):
+            await execution.recover_stale_tasks()
+        await self.task.refresh_from_db()
+        self.assertEqual(self.task.status, 'failed')
+        self.assertIn('compatibility', self.task.error)
+        self.assertEqual((directory / 'output/skill.zip').read_bytes(), raw)
+        self.assertFalse(original.exists())
+
+    async def test_persistence_error_never_deletes_the_only_generated_package(self):
+        from applications.chat.services.task_diagnostics import TaskDiagnostics
+        raw = archive(RAW.replace(b'compatibility: Python 3', b'compatibility: null'))
+        with patch.object(TaskDiagnostics, 'preserve_output', side_effect=OSError('disk unavailable')):
+            await self.run_executor({'mode': 'create'}, raw, expected_status='failed')
+        self.assertEqual((self.root / 'output' / self.task.workspace_key / 'output/skill.zip').read_bytes(), raw)
+
+    async def test_user_stop_is_auditable(self):
+        from applications.chat.views.chat_view import stop
+        from applications.chat.schemas.chat_schema import TaskInput
+        await stop(TaskInput(task_id=self.task.id), self.user)
+        log = self.root / 'output/chat_diagnostics' / str(self.task.id) / 'events.jsonl'
+        events = [json.loads(line) for line in log.read_text(encoding='utf8').splitlines()]
+        self.assertTrue(any(event['event'] == 'stop_requested' and event['user_id'] == self.user.id for event in events))
+
+    async def test_conversation_cleanup_keeps_failure_evidence(self):
+        from applications.chat.services.task_diagnostics import TaskDiagnostics
+        from applications.chat.services.chat_service import clear_conversation
+        from applications.chat.services.cleanup import process_cleanup
+        from applications.chat.models.chat_model import ChatCleanup
+        diagnostics = TaskDiagnostics(self.task.id)
+        diagnostics.append('stderr.log', 'saved failure evidence')
+        diagnostics.root.joinpath('output').mkdir()
+        diagnostics.root.joinpath('output/skill.zip').write_bytes(b'failed package')
+        await clear_conversation(self.conversation.id, self.user.id)
+        await ChatTask.filter(id=self.task.id).update(status='cancelled')
+        cleanup = await ChatCleanup.get(conversation_id=self.conversation.id, generation=1)
+        with patch('applications.chat.services.cleanup.artifact_root', return_value=self.root / 'artifacts'):
+            await process_cleanup(cleanup.id)
+        self.assertFalse(await ChatTask.filter(id=self.task.id).exists())
+        self.assertEqual(diagnostics.root.joinpath('output/skill.zip').read_bytes(), b'failed package')
+        self.assertTrue(diagnostics.root.joinpath('stderr.log').exists())
+
+    async def test_user_cancel_keeps_partial_generated_output(self):
+        await self.run_executor({'mode': 'create'}, expected_status='cancelled', stop_during_question=True)
+        directory = self.root / 'output/chat_diagnostics' / str(self.task.id)
+        self.assertEqual((directory / 'output/skill.zip').read_bytes(), b'partial package')
+        self.assertIn('stop_requested', (directory / 'events.jsonl').read_text(encoding='utf8'))
+
+    async def run_executor(self, context, package_data=None, expected_status='success', cleanup_ok=True,
+                           stop_during_question=False):
+        from applications.chat.services import execution
+        context = {'creator_version': builtin_info()['version'], **context}
         assistant = await ChatMessage.create(conversation_id=self.conversation.id, generation=1, role='assistant')
         from applications.chat.services.history_files import write_history_events
         await write_history_events(self.user.id, self.conversation.id, [{'type': 'message_content', 'generation': 1, 'message_id': assistant.id, 'content': ''}])
@@ -469,13 +636,17 @@ class CreatorWorkflowTests(unittest.IsolatedAsyncioTestCase):
         class FakeProcess:
             returncode = None
             def __init__(self):
+                self.pid = 100
                 self.stdout = asyncio.StreamReader()
+                self.stderr = asyncio.StreamReader()
+                self.stderr.feed_data(b'comparison diagnostic stderr\n')
+                self.stderr.feed_eof()
                 self.stdin = self
                 self.output_dir = None
             def write(self, data):
                 answer = json.loads(data)
                 if answer.get('type') == 'question_answer':
-                    (self.output_dir / 'skill.zip').write_bytes(archive(RAW + b'\nHandle empty input explicitly.\n'))
+                    (self.output_dir / 'skill.zip').write_bytes(package_data or archive(RAW + b'\nHandle empty input explicitly.\n'))
                     for event in [{'type': 'question_ack', 'id': answer['question_id']}, {'type': 'result', 'text': '技能包已生成'}]:
                         self.stdout.feed_data(('CHAT_EVENT=' + json.dumps(event, ensure_ascii=False) + '\n').encode())
                     self.stdout.feed_eof()
@@ -486,12 +657,14 @@ class CreatorWorkflowTests(unittest.IsolatedAsyncioTestCase):
         async def launch(*command, **kwargs):
             output_mount = next(value for value in command if 'dst=/output' in str(value))
             process.output_dir = Path(output_mount.split('src=', 1)[1].split(',dst=', 1)[0])
+            if stop_during_question:
+                (process.output_dir / 'skill.zip').write_bytes(b'partial package')
             process.stdout.feed_data(('CHAT_EVENT=' + json.dumps({'type': 'question', 'id': 'bridge-question', 'questions': [{'question': '选择输出'}]}) + '\n').encode())
             return process
         request = {'model': 'test', 'skills': [], 'creator': context, 'case_workbook_headers': []}
         with patch.object(execution, 'build_request', AsyncMock(return_value=(request, []))), \
              patch.object(execution, 'sandbox_model_environment', return_value={'ANTHROPIC_MODEL': 'test'}), \
-             patch.object(execution, '_remove_container', AsyncMock(return_value=True)), \
+             patch.object(execution, '_remove_container', AsyncMock(return_value=cleanup_ok)), \
              patch.object(execution.asyncio, 'create_subprocess_exec', side_effect=launch):
             worker = asyncio.create_task(execution.execute_task(self.task.id))
             try:
@@ -500,12 +673,17 @@ class CreatorWorkflowTests(unittest.IsolatedAsyncioTestCase):
                     if row: break
                     await asyncio.sleep(0.03)
                 self.assertIsNotNone(row)
-                await questions.submit_answer(QuestionAnswer(question_id=row.id, response='Excel'), self.user)
+                if stop_during_question:
+                    from applications.chat.views.chat_view import stop
+                    from applications.chat.schemas.chat_schema import TaskInput
+                    await stop(TaskInput(task_id=self.task.id), self.user)
+                else:
+                    await questions.submit_answer(QuestionAnswer(question_id=row.id, response='Excel'), self.user)
                 await asyncio.wait_for(worker, 5)
             finally:
                 if not worker.done(): worker.cancel(); await asyncio.gather(worker, return_exceptions=True)
         await self.task.refresh_from_db()
-        self.assertEqual(self.task.status, 'success', self.task.error)
+        self.assertEqual(self.task.status, expected_status, self.task.error)
     async def test_question_waits_for_valid_answer_then_resumes_original_task(self):
         question = await questions.create_question(self.task, self.user.id, 'tool-1', [
             {'question': '选择输出格式', 'options': [{'label': 'XLSX'}, {'label': 'JSON'}], 'multiSelect': False}])

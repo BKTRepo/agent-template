@@ -1,3 +1,4 @@
+import asyncio
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -107,6 +108,8 @@ class ChatGeneratedArtifactTests(unittest.IsolatedAsyncioTestCase):
 
         with TemporaryDirectory() as directory:
             saved = Path(directory) / 'saved'
+            stderr = asyncio.StreamReader()
+            stderr.feed_eof()
             with (
                 patch.object(execution.PROJECT_CONFIG, 'OUTPUT_DATAGRAM_DIR', directory),
                 patch.object(execution, 'artifact_root', return_value=saved),
@@ -116,7 +119,7 @@ class ChatGeneratedArtifactTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(execution, 'history_store', return_value=Mock(read=Mock(return_value=[]))),
                 patch.object(execution, 'sandbox_command', side_effect=write_sandbox_output),
                 patch.object(execution.asyncio, 'create_subprocess_exec', new=AsyncMock(return_value=Mock(
-                    returncode=0, wait=AsyncMock(return_value=0),
+                    pid=100, stderr=stderr, returncode=0, wait=AsyncMock(return_value=0),
                 ))),
                 patch.object(execution, '_watch_cancel', new=AsyncMock()),
                 patch.object(execution, '_read_events', new=AsyncMock(return_value='生成成功')),

@@ -40,6 +40,12 @@ async def clear_conversation(conversation_id, user_id, *, delete=False):
     async with in_transaction() as conn:
         conversation = await require_conversation(conversation_id, user_id, connection=conn)
         generation = conversation.generation
+        from applications.chat.services.task_diagnostics import record_event
+        affected = await ChatTask.filter(conversation_id=conversation.id, generation=generation,
+            status__in=['pending', 'running', 'waiting_input', 'recovering']).using_db(conn).values_list('id', flat=True)
+        for task_id in affected:
+            record_event(task_id, 'conversation_clear_requested', user_id=user_id,
+                         conversation_id=conversation.id, generation=generation, delete=delete)
         await ChatCleanup.get_or_create(conversation_id=conversation.id, generation=generation, using_db=conn)
         await ChatTask.filter(conversation_id=conversation.id, generation=generation,
                               status="pending").using_db(conn).update(status="cancelled")

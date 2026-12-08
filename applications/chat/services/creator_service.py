@@ -17,6 +17,7 @@ from applications.wrq.agent.services.developer_skill_crud import DeveloperSkillC
 from applications.wrq.agent.services.skill_definition import parse_definition
 from applications.wrq.agent.services.skill_package_builder import safe_relative_path, NAME_RE
 from .creator_storage import BUILTIN_ROOT, builtin_info, put_file, read_file, json_bytes
+from .creator_context import extract_context, resolve_context, package_suggestions
 
 
 async def initialize_history(conversation):
@@ -57,8 +58,11 @@ async def freeze_context(conversation, user, db=None):
     flow = conversation.workflow_context or {}
     if flow.get('mode', 'create') != 'create':
         raise HTTPException(409, '本期暂不开放技能评测和优化，请新建创作会话')
+    from applications.wrq.agent.services.skill_class_service import class_options, stage_options
+    classes, stages = await class_options(), await stage_options()
     result = {'mode': 'create', 'creator_version': info['version'],
-              'suggested_context': dict(flow.get('suggested_context', {}))}
+              'available_skill_classes': classes, 'available_test_stages': stages,
+              'suggested_context': await resolve_context(flow.get('suggested_context', {}), classes, stages)}
     hint = result['suggested_context'].get('class_id')
     if str(hint).isdigit() and 0 < int(hint) <= 2147483647:
         from applications.wrq.agent.services.skill_class_service import available_classes, published_content
@@ -129,7 +133,8 @@ def inspect_package(data):
             SkillPackageBuilder(directory)._validate_directory(directory, header['name'])
     return {'name': header.get('metadata', {}).get('display_name', header['name']) if isinstance(header.get('metadata'), dict) else header['name'],
             'technical_name': header['name'], 'description': header['description'], 'instructions': body,
-            'compatibility': header.get('compatibility', '')}, manifest, normalized
+            'compatibility': header.get('compatibility', ''),
+            'suggested_context': extract_context(header, body)}, manifest, normalized
 
 
 async def owned_package(package_id, user):
@@ -151,6 +156,8 @@ async def register_package(task, data, user_id, context, db=None):
     if context.get('mode') != 'create':
         raise HTTPException(409, '本期仅支持生成新技能包')
     metadata, manifest, files = await asyncio.to_thread(inspect_package, data)
+    suggested = await package_suggestions(task, user_id, metadata['suggested_context'], context.get('suggested_context', {}))
+    metadata['context_resolved'] = True
     validation = check_contract(files, context.get('suggested_class_snapshot') or {})
     digest = hashlib.sha256(data).hexdigest()
     existing = await SkillCreatorPackage.get_or_none(source_task_id=task.id, sha256=digest)
@@ -161,7 +168,7 @@ async def register_package(task, data, user_id, context, db=None):
     await asyncio.to_thread(put_file, key, data)
     return await SkillCreatorPackage.create(id=record_id, owner_user_id=user_id, source_task_id=task.id,
         purpose=context['mode'], storage_key=key, sha256=digest, manifest=manifest, parsed_metadata=metadata,
-        suggested_context=context.get('suggested_context', {}),
+        suggested_context=suggested,
         validation_result=validation, using_db=db)
 
 
@@ -175,9 +182,34 @@ def file_usage(path):
 
 
 async def package_detail(row):
+    if row.parsed_metadata.get('context_resolved'):
+        suggested = await resolve_context(row.suggested_context or {})
+    else:
+        suggested = await legacy_package_context(row)
     return {'id': row.id, 'name': row.parsed_metadata['name'], 'description': row.parsed_metadata['description'],
             'files': [{**item, 'type': Path(item['path']).suffix.lstrip('.').upper() or 'FILE', 'usage': file_usage(item['path'])} for item in row.manifest], 'status': row.status, 'validation': row.validation_result,
-            'suggested_context': row.suggested_context or {}, 'imported_skill_id': row.imported_skill_id}
+            'suggested_context': suggested, 'imported_skill_id': row.imported_skill_id}
+
+
+async def legacy_package_context(row):
+    hints = row.parsed_metadata.get('suggested_context')
+    if hints is None:
+        # Read-only compatibility for previously generated packages; no data migration.
+        try:
+            def read_hints():
+                with zipfile.ZipFile(io.BytesIO(read_file(row.storage_key, row.sha256))) as archive:
+                    definitions = [item for item in archive.infolist() if item.filename.split('/')[-1] == 'SKILL.md']
+                    if len(definitions) != 1 or definitions[0].file_size > 20 * 1024 * 1024:
+                        return {}
+                    header, body = parse_definition(archive.read(definitions[0]).decode('utf-8-sig'))
+                    return extract_context(header, body)
+            hints = await asyncio.to_thread(read_hints)
+        except (OSError, ValueError, DeveloperError, HTTPException, zipfile.BadZipFile):
+            hints = {}
+    from applications.chat.models.chat_model import ChatTask
+    task = await ChatTask.get_or_none(id=row.source_task_id)
+    return (await package_suggestions(task, row.owner_user_id, hints, row.suggested_context or {})
+            if task else await resolve_context({**hints, **(row.suggested_context or {})}))
 
 
 async def creator_results(task_id):

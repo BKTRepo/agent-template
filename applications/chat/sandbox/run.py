@@ -2,6 +2,7 @@
 import asyncio
 import json
 import sys
+import traceback
 import uuid
 from pathlib import Path
 
@@ -65,6 +66,13 @@ def creator_instructions(request):
     没有已发布大类契约时允许先生成通用技能，但不得声称契约校验通过。
     需求明确后实际生成完整技能目录，必须包含 SKILL.md，并按需包含 scripts、references、assets、evals。
     文件名和数量依据真实需求，不固定生成原型示例文件。不编造平台元数据编号。
+    creator_context.json 中的 available_skill_classes 和 available_test_stages 是平台真实的已发布大类及可用阶段。
+    根据已经澄清的用途和输入输出，为新技能推荐最匹配的大类；有初始建议时先核对。
+    用户在默认提示词中填写的应用/测试阶段、后续对话和澄清回答都属于归属上下文，以用户最新明确的表述为准。
+    默认模板中的“填写应用/测试阶段”等占位文字不代表具体归属；用户已明确的内容不得被初始表单建议覆盖。
+    将推荐写入 SKILL.md 的 YAML metadata：skill_class_id、skill_class_name、test_stage_id、test_stage_name。
+    大类与阶段必须取自上述候选且保持对应关系；不得编造候选之外的编号或名称。
+    不能可靠判断大类时省略对应建议，允许只填写明确的测试阶段，不为填写归属而中断技能生成。
     只在 /work 创建文件，将完整 ZIP 保存为 /output/skill.zip；只含一个技能根目录。
     可准备初始自测样例并执行必要检查；仅报告真实执行的检查，未执行项明确说明。
     如果当前轮只需澄清或讨论，可以暂不交付 ZIP，不得伪造已生成技能包。
@@ -237,5 +245,6 @@ if __name__ == '__main__':
     try:
         asyncio.run(main())
     except Exception as exc:
-        emit({'type': 'error', 'message': f'{type(exc).__name__}: 对话执行失败'})
+        traceback.print_exc(file=sys.stderr)
+        emit({'type': 'error', 'message': f'{type(exc).__name__}: {str(exc)[:2000]}'})
         sys.exit(1)
