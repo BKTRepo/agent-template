@@ -2,6 +2,8 @@ import { request } from './developerCenter'
 import { authFetch } from './authFetch'
 import { downloadBlob } from '@/lib/resourceStorage'
 import { useAuthStore } from '@/stores/authStore'
+import { fromArtifact, type ArtifactResponse } from './assistantArtifacts'
+import type { ArtifactRevision, FileChanges, SheetPage } from '@/types/assistantArtifact'
 
 export interface UserQuestion {
   id: string; status: 'pending' | 'submitted' | 'delivered' | 'cancelled' | 'expired'
@@ -9,7 +11,10 @@ export interface UserQuestion {
   answers?: Record<string, string>; expires_at: string
 }
 export interface CreatorPackage {
-  id: string; name: string; description: string; status: string; imported_skill_id?: number
+  revision?: number; package_hash?: string
+  id: string; name: string; description: string; status: string; imported_skill_id?: number | null
+  imported_version_id?: number | null
+  imported_context?: { name?: string; application_paso?: string | null; application_name?: string; class_id?: number; class_name?: string | null; test_stage_id?: number | null; test_stage_name?: string | null } | null
   files: { path: string; size: number; sha256: string; type?: string; usage?: string }[]
   validation: { format_valid: boolean; contract_verified: boolean; errors?: string[]; repair_attempts?: number; runtime_error?: string }
   suggested_context: { name?: string; class_id?: string | number; application_paso?: string; test_stage_id?: number; class_name?: string; test_stage_name?: string }
@@ -32,6 +37,23 @@ export async function answerQuestion(questionId: string, answers: Record<string,
   return request('/chat/question/answer-with-files', { method: 'POST', body })
 }
 export const getCreatorPackage = (id: string) => request<CreatorPackage>(`/skills/creator/package/detail?package_id=${encodeURIComponent(id)}`)
+export interface CreatorFileDetail extends ArtifactResponse { package_hash: string; file_key: string }
+export const getCreatorFile = (id: string, key: string) => request<CreatorFileDetail>(`/skills/creator/package/file/detail?${new URLSearchParams({ package_id: id, file_key: key })}`)
+export async function saveCreatorFile(id: string, key: string, packageHash: string, revision: ArtifactRevision, changes: FileChanges) {
+  const result = await request<{ file: CreatorFileDetail; package: CreatorPackage }>('/skills/creator/package/file/save-content', {
+    method: 'POST', body: JSON.stringify({ package_id: id, file_key: key, package_hash: packageHash, base_hash: revision.baseHash, ...changes }),
+  })
+  return { file: fromArtifact(result.file), package: result.package, packageHash: result.file.package_hash }
+}
+export function getCreatorSheet(id: string, key: string, packageHash: string, revision: ArtifactRevision, index: number, offset: number, columnOffset: number, signal: AbortSignal) {
+  return request<SheetPage>(`/skills/creator/package/file/sheet?${new URLSearchParams({ package_id: id, file_key: key, package_hash: packageHash, base_hash: revision.baseHash,
+    sheet_index: String(index), offset: String(offset), column_offset: String(columnOffset), limit: '25', column_limit: '20' })}`, { signal })
+}
+export async function readCreatorFile(id: string, key: string, signal: AbortSignal) {
+  const response = await authFetch(`/skills/creator/package/file?${new URLSearchParams({ package_id: id, file_key: key, download: 'true' })}`, { cache: 'no-store', signal })
+  if (!response.ok || response.headers.get('content-type')?.includes('application/json')) throw new Error('文件读取失败，请重新打开后重试')
+  return response.blob()
+}
 export const previewCreatorFile = (id: string, key: string) => request<{ text: string | null; reason?: string }>(`/skills/creator/package/file?package_id=${encodeURIComponent(id)}&file_key=${encodeURIComponent(key)}`)
 export const importCreatorPackage = (body: { package_id: string; name: string; class_id: number; application_paso: string; test_stage_id: number }) => request<{ skill_id: number }>('/skills/creator/package/import', { method: 'POST', body: JSON.stringify(body) })
 async function download(path: string, filename: string) {

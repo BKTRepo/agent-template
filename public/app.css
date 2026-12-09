@@ -14562,6 +14562,12 @@ button:not(#\#):not(#\#):not(#\#):not(#\#):not(#\#):not(#\#):not(#\#):not(#\#):n
     font-size: 12px;
   }
 }
+.creator-dialog:not(#\#):not(#\#):not(#\#):not(#\#):not(#\#):not(#\#):not(#\#):not(#\#):not(#\#):not(#\#):not(#\#):not(#\#):not(#\#):not(#\#):not(#\#):not(#\#) .creator-fields input:disabled {
+  background: #f8fafc;
+  color: #65758c;
+  opacity: 1;
+  cursor: not-allowed;
+}
 .login-page:not(#\#):not(#\#):not(#\#):not(#\#):not(#\#):not(#\#):not(#\#):not(#\#):not(#\#):not(#\#):not(#\#):not(#\#):not(#\#):not(#\#):not(#\#):not(#\#) {
   min-height: 100vh;
   height: 100dvh;

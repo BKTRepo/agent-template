@@ -13,7 +13,7 @@ try {
       builder.onResolve({ filter: /\?url$/ }, args => ({ path: args.path, namespace: 'url-asset' }))
       builder.onLoad({ filter: /.*/, namespace: 'url-asset' }, args => ({ contents: `export default ${JSON.stringify(args.path)}`, loader: 'js' }))
     } }
-    await build({ entryPoints: [`tests/${filename}.test.mjs`], bundle: true, platform: 'node', format: 'esm', outfile, banner: { js: storageSetup }, plugins: filename === 'asset-stages' ? [urlAssets] : [], alias: filename !== 'skill-client' ? { '@/lib/resourceStorage': path.resolve('tests/fixtures/resourceStorage.mjs') } : {} })
+    await build({ entryPoints: [`tests/${filename}.test.mjs`], bundle: true, platform: 'node', format: 'esm', outfile, banner: { js: storageSetup }, plugins: ['asset-stages', 'skill-creator'].includes(filename) ? [urlAssets] : [], alias: filename !== 'skill-client' ? { '@/lib/resourceStorage': path.resolve('tests/fixtures/resourceStorage.mjs') } : {} })
     outputs.push(outfile)
   }
   const result = spawnSync(process.execPath, ['--test', ...outputs], { stdio: 'inherit' })

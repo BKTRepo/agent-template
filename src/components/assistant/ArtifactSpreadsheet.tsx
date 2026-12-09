@@ -10,8 +10,9 @@ const cellTypes: { id: EditableCellType; label: string }[] = [
   { id: 'formula', label: '公式' }, { id: 'blank', label: '清空单元格' },
 ]
 
-export default function ArtifactSpreadsheet({ artifact, editing, changes, onChange }: {
+export default function ArtifactSpreadsheet({ artifact, editing, changes, onChange, loadSheet = getArtifactSheet }: {
   artifact: SheetArtifact; editing: boolean; changes: Partial<Record<string, CellEdit>>; onChange: (edit: CellEdit, original: SheetCell) => void
+  loadSheet?: typeof getArtifactSheet
 }) {
   const [index, setIndex] = useState(artifact.sheets[0]?.index ?? 0)
   const [offset, setOffset] = useState(0)
@@ -30,7 +31,7 @@ export default function ArtifactSpreadsheet({ artifact, editing, changes, onChan
     if (offset === 0) setPage(undefined)
     setError('')
     setLoading(true)
-    if (hasSheet) void getArtifactSheet({ artifactId, baseHash }, index, offset, columnOffset, controller.signal)
+    if (hasSheet) void loadSheet({ artifactId, baseHash }, index, offset, columnOffset, controller.signal)
       .then(result => {
         if (!controller.signal.aborted) setPage(previous => offset > 0 && previous
           ? { ...result, offset: 0, rows: [...previous.rows, ...result.rows] } : result)
@@ -38,7 +39,7 @@ export default function ArtifactSpreadsheet({ artifact, editing, changes, onChan
       .catch(reason => { if (!controller.signal.aborted) setError((reason as Error).message) })
       .finally(() => { if (!controller.signal.aborted) setLoading(false) })
     return () => controller.abort()
-  }, [artifactId, baseHash, hasSheet, index, offset, columnOffset, retry])
+  }, [artifactId, baseHash, hasSheet, index, offset, columnOffset, retry, loadSheet])
 
   const invalid = cell?.type === 'number' && (!cell.value.trim() || !Number.isFinite(Number(cell.value))) ||
     cell?.type === 'formula' && (!cell.value.startsWith('=') || cell.value.length < 2)

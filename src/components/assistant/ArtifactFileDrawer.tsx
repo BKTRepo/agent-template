@@ -1,5 +1,5 @@
 import ArtifactTitle from './ArtifactTitle'
-import { lazy, Suspense, useState, type ReactNode } from 'react'
+import { lazy, Suspense, useState, useEffect, type ReactNode } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { saveOrdinaryArtifact } from '@/api/assistantArtifacts'
@@ -7,15 +7,19 @@ import Dialog from '@/components/developer/Dialog'
 import type { ArtifactFile, CellEdit, FileChanges, OrdinaryArtifact } from '@/types/assistantArtifact'
 import ArtifactWordContent from './ArtifactWordContent'
 import ArtifactSpreadsheet from './ArtifactSpreadsheet'
+import { getArtifactSheet } from '@/api/assistantArtifacts'
 
 const CodeEditor = lazy(() => import('./ArtifactCodeEditor'))
 
-export default function ArtifactFileDrawer({ artifact, onClose, toolbar, actionBusy, actionError }: {
+export default function ArtifactFileDrawer({ artifact, onClose, toolbar, actionBusy, actionError, onSave = saveOrdinaryArtifact, loadSheet = getArtifactSheet, onEditState }: {
   artifact: OrdinaryArtifact
   onClose: () => void
   toolbar: (saved: ArtifactFile, disabled: boolean) => ReactNode
   actionBusy: boolean
   actionError: string
+  onSave?: typeof saveOrdinaryArtifact
+  loadSheet?: typeof getArtifactSheet
+  onEditState?: (dirty: boolean, saving: boolean) => void
 }) {
   const [saved, setSaved] = useState(artifact)
   const [editing, setEditing] = useState(false)
@@ -27,6 +31,7 @@ export default function ArtifactFileDrawer({ artifact, onClose, toolbar, actionB
   const [discard, setDiscard] = useState<'reset' | 'close'>()
   const blocked = actionBusy || saving
   const dirty = text !== undefined || Object.keys(paragraphs).length > 0 || Object.keys(cells).length > 0
+  useEffect(() => { onEditState?.(dirty, saving) }, [dirty, saving, onEditState])
 
   function reset() {
     setText(undefined); setParagraphs({}); setCells({}); setError(''); setEditing(false)
@@ -43,7 +48,7 @@ export default function ArtifactFileDrawer({ artifact, onClose, toolbar, actionB
     setSaving(true)
     setError('')
     try {
-      setSaved(await saveOrdinaryArtifact(saved, changes))
+      setSaved(await onSave(saved, changes))
       reset()
     } catch (reason) { setError(reason instanceof Error ? reason.message : '保存修改失败，请重试。') }
     finally { setSaving(false) }
@@ -72,7 +77,7 @@ export default function ArtifactFileDrawer({ artifact, onClose, toolbar, actionB
             else updated[id] = value
             return updated
           })} />}
-        {saved.editor === 'sheet' && <ArtifactSpreadsheet key={`${saved.artifactId}:${saved.baseHash}`} artifact={saved} editing={editing && !blocked} changes={cells}
+        {saved.editor === 'sheet' && <ArtifactSpreadsheet key={`${saved.artifactId}:${saved.baseHash}`} artifact={saved} editing={editing && !blocked} changes={cells} loadSheet={loadSheet}
           onChange={(edit, original) => setCells(previous => {
             const key = `${edit.sheet_index}:${edit.address}`
             const updated = { ...previous }
