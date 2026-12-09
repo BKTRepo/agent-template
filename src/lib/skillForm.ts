@@ -1,20 +1,21 @@
-import type { ImplementationForm, UploadedResource } from '@/types/developer'
+import type { ImplementationForm, ResourceCategoryOption, UploadedResource } from '@/types/developer'
+import { hasDuplicateKnowledge } from './knowledgeSelection'
 
 const normalizedName = (value: string) => value.trim().normalize('NFKC').trim().toLowerCase()
 export const resourceExtensions = ['.py', '.js', '.sh', '.bash', '.ps1', '.zip', '.whl', '.gz', '.tgz', '.tar', '.md', '.txt', '.json', '.csv', '.pdf', '.doc', '.docx', '.xls', '.xlsx', '.png', '.jpg', '.jpeg', '.gif', '.svg', '.webp']
 // 定稿中“资源上传”明确允许的 Skill 附件格式。
-export const skillResourceExtensions = ['.py', '.js', '.md', '.xlsx', '.docx', '.png', '.jpg', '.jpeg']
+export const skillResourceExtensions = ['.py', '.js', '.md', '.xlsx', '.docx', '.png', '.jpg', '.jpeg', '.yaml', '.yml', '.jar', '.class', '.pyc', '.json', '.csv', '.txt']
 // 在线调试仅接收当前 Office 格式，避免旧版 .doc/.xls 文档解析不稳定。
 export const documentExtensions = ['.pdf', '.docx', '.md', '.txt', '.xlsx', '.json']
-export const resourceCategories = ['参考资料', '模板', '静态资源', '脚本'] as const
 export interface ResourceFileLimits { maxFileBytes?: number; maxFiles?: number; maxTotalBytes?: number }
-export const skillResourceLimits: ResourceFileLimits = { maxFileBytes: 50 * 1024 * 1024, maxTotalBytes: 50 * 1024 * 1024 }
+export const mountedResourceLimit = 50
+export const skillResourceLimits: ResourceFileLimits = { maxFiles: mountedResourceLimit, maxFileBytes: 50 * 1024 * 1024, maxTotalBytes: 50 * 1024 * 1024 }
 // 调试文档的格式独立于资源上传，但沿用 50MB 单文件、总量限制；最多 10 份。
 export const debugDocumentLimits: ResourceFileLimits = { ...skillResourceLimits, maxFiles: 10 }
-// 20261016 调整说明明确取消知识库文件大小控制。
-export const knowledgeFileLimits: ResourceFileLimits = {}
+// 知识库所有文件合计最多 200 MB，不限制文件数量。
+export const knowledgeFileLimits: ResourceFileLimits = { maxFileBytes: 200 * 1024 * 1024, maxTotalBytes: 200 * 1024 * 1024 }
 export const knowledgeExtensions = ['.pdf', '.docx', '.md', '.txt', '.xlsx']
-export function validateSkillForm(form: ImplementationForm, existing: { id: string; name: string; pendingChanges?: { name: string } }[], id?: string, draft = false) {
+export function validateSkillForm(form: ImplementationForm, existing: { id: string; name: string; pendingChanges?: { name: string } }[], id?: string, draft = false, categories?: ResourceCategoryOption[]) {
   const errors: Record<string, string> = {}
   void draft
   if (!form.classId) errors.classId = '请选择所属技能大类'
@@ -22,13 +23,15 @@ export function validateSkillForm(form: ImplementationForm, existing: { id: stri
   else if (existing.some(item => item.id !== id && (normalizedName(item.name) === normalizedName(form.name) || (item.pendingChanges && normalizedName(item.pendingChanges.name) === normalizedName(form.name))))) errors.name = '该技能名称已存在，请更换'
   if (form.name.trim().length > 128) errors.name = '技能名称最长 128 个字符'
   if (!form.description?.trim()) errors.description = '请填写描述'
-  if ((form.description?.length ?? 0) > 1024) errors.description = '描述最长 1024 个字符'
   // 草稿可保存未填写完的指令和使用说明；进入调试前执行完整校验。
   if (!form.instructions.trim()) errors.instructions = '请填写执行指令'
   if (form.instructions.length > 100000) errors.instructions = '执行指令最长 100000 个字符'
-  if ((form.resourceIds.length > 0 || (form.uploadedResources?.length ?? 0) > 0) && !form.resourceUsage?.trim()) errors.resourceUsage = '已选择挂载知识库或上传资源，请填写资源使用说明'
-  if (form.uploadedResources?.some(file => !resourceCategories.includes(file.category!))) errors.uploadedResources = '请为每份上传资源选择用途分类'
+  if (!form.resourceUsage?.trim()) errors.resourceUsage = '请填写资源使用说明'
+  if (hasDuplicateKnowledge(form.resourceIds) || hasDuplicateKnowledge((form.knowledgeBases ?? []).map(row => row.id))) errors.resourceIds = '同一个技能不能重复挂载同一个知识库'
+  if (form.uploadedResources?.some(file => !file.category?.trim() || (categories && !categories.some(option => option.name === file.category)))) errors.uploadedResources = '请为每份上传资源选择已启用的用途分类'
   if (form.uploadedResources?.some(file => file.size > skillResourceLimits.maxFileBytes!) || (form.uploadedResources ?? []).reduce((sum, file) => sum + file.size, 0) > skillResourceLimits.maxTotalBytes!) errors.uploadedResources = '单个资源文件及资源总大小均不能超过 50 MB'
+  if ((form.uploadedResources?.length ?? 0) > mountedResourceLimit) errors.uploadedResources = `每个技能最多挂载 ${mountedResourceLimit} 个资源文件`
+  if (!id && !(form.applicationIds?.[0] || '').trim()) errors.applicationIds = '请选择所属应用'
   if ((form.applicationIds?.length ?? 0) > 1) errors.applicationIds = '请选择一个所属应用'
   if ((form.resourceUsage?.length ?? 0) > 10000) errors.resourceUsage = '资源使用说明最长 10000 个字符'
   if ((form.compatibility?.length ?? 0) > 500) errors.compatibility = '运行环境要求最长 500 个字符'

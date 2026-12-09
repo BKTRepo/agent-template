@@ -1,17 +1,20 @@
 // 服务端版本/权限替代旧前端造数流程；此处仅在测试中模拟HTTP边界。
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import React from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import PlatformAccount from '../src/components/common/PlatformAccount.tsx'
 import { useAuthStore } from '../src/stores/authStore.ts'
+import { currentUser } from '../src/api/auth.ts'
 import { useDeveloperStore } from '../src/stores/developerStore.ts'
 import { listDeveloperSkills,createDeveloperSkill,updateDeveloperSkill,deleteDeveloperSkill,publishDeveloperSkill,
   getPlatformContext,persistSkillResources } from '../src/api/developerCenter.ts'
 import { restoreSkillUploads } from '../src/api/skillArchive.ts'
 import { validateInput } from '../src/api/developer.ts'
 const session={token:'test-only-token',username:'test',alias:'测试用户'}
-const form={classId:'SKILL-CASE-001',name:'测试技能',technicalName:'skill-test',applicationIds:['*'],version:'999.0.0',
+const form={classId:'1',name:'测试技能',technicalName:'skill-test',applicationIds:['*'],version:'999.0.0',
   description:'测试描述',instructions:'生成用例',resourceIds:[],uploadedResources:[],resourceUsage:'',revision:2}
-const row={id:'server-id',name:'测试技能',class_id:'SKILL-CASE-001',application_ids:['*'],version:'1.0.2',current_revision:3,
+const row={id:101,name:'测试技能',class_id:1,application_ids:['*'],version:'1.0.2',current_revision:3,
   skill_version_id:12,status:'草稿',creator_id:'1',creator_name:'测试用户',updated_at:'2026-10-24T10:00:00',
   description:'测试描述',instructions:'生成用例',resource_ids:[],uploaded_resources:[],knowledge_bases:[]}
 const success=data=>Response.json({status:'success',data})
@@ -33,25 +36,25 @@ test('创建使用服务器返回的ID和版本，客户端版本不上传',asyn
   assert.deepEqual(body.application_ids,['*']);return success(row)
  },async()=>{
   const item=await createDeveloperSkill(form)
-  assert.equal(item.id,'server-id');assert.equal(item.version,'1.0.2');assert.equal(item.revision,3);assert.equal(item.skillVersionId,12)
+  assert.equal(item.id,'101');assert.equal(item.version,'1.0.2');assert.equal(item.revision,3);assert.equal(item.skillVersionId,12)
  })
 })
 test('保存修改携带打开时的revision，后端冲突提示原样显示',async()=>{
  await mocked(async(url,options)=>{
-  assert.equal(url,'/skills/developer/save-skill');assert.equal(options.method,'POST');assert.equal(JSON.parse(options.body).skill_id,'server-id')
+  assert.equal(url,'/skills/developer/save-skill');assert.equal(options.method,'POST');assert.equal(JSON.parse(options.body).skill_id,101)
   assert.equal(JSON.parse(options.body).expected_revision,2)
   return Response.json({status:'failure',message:'技能已被修改，请刷新后重试'},{status:409})
- },async()=>{await assert.rejects(updateDeveloperSkill('server-id',form),/技能已被修改/)})
+ },async()=>{await assert.rejects(updateDeveloperSkill('101',form),/技能已被修改/)})
 })
 test('删除调用后端接口，不在浏览器伪造删除成功',async()=>{
  await mocked(async(url,options)=>{
-  assert.equal(url,'/skills/developer/delete-skill-draft');assert.equal(options.method,'POST');assert.equal(JSON.parse(options.body).skill_id,'server-id')
+  assert.equal(url,'/skills/developer/delete-skill-draft');assert.equal(options.method,'POST');assert.equal(JSON.parse(options.body).skill_id,101)
   return Response.json({status:'failure',message:'只有草稿可以删除'},{status:400})
- },async()=>{await assert.rejects(deleteDeveloperSkill('server-id'),/只有草稿/)})
+ },async()=>{await assert.rejects(deleteDeveloperSkill('101'),/只有草稿/)})
 })
 test('上线完全由后端校验，前端passed标签不能代替当前版本通过记录',async()=>{
  await mocked(async()=>Response.json({status:'failure',message:'当前版本尚未取得沙箱调试通过结果，不能上线'},{status:409}),
-  async()=>{await assert.rejects(publishDeveloperSkill('server-id'),/不能上线/)})
+  async()=>{await assert.rejects(publishDeveloperSkill('101'),/不能上线/)})
 })
 test('刷新通过接口取得列表和目录，空结果保持空白',async()=>{
  await mocked(async(url)=>success(url.includes('metadata')?{skill_classes:[],applications:[]}:[]),async()=>{
@@ -60,15 +63,19 @@ test('刷新通过接口取得列表和目录，空结果保持空白',async()=>
   assert.deepEqual(await listDeveloperSkills(),[])
  })
 })
-test('平台身份由认证接口返回，无登录表单或退出入口',async()=>{
+test('平台身份由认证接口返回，当前账号会话可清除且入口不写死团队',async()=>{
  await mocked(async(url)=>{assert.equal(url,'/skills/developer/get-current-user');return success({id:'1',name:'系统管理员'})},async()=>{
   assert.deepEqual(await getPlatformContext(),{id:'1',name:'系统管理员'})
+  assert.deepEqual(useAuthStore.getState().session,session)
+  // SSR读取Zustand初始快照；当前登录身份通过实际store验证，不模拟浏览器hydration。
+  const account=renderToStaticMarkup(React.createElement(PlatformAccount))
+  assert.match(account,/退出登录/)
+  assert.doesNotMatch(account,/当前团队：|测试一组/)
+  useAuthStore.getState().clearSession()
+  assert.equal(useAuthStore.getState().session,null)
+  assert.equal(JSON.parse(sessionStorage.getItem('znfwdd-session')).state.session,null)
+  assert.match(renderToStaticMarkup(React.createElement(PlatformAccount)),/未登录/)
  })
- const account=readFileSync('src/components/common/PlatformAccount.tsx','utf8')
- assert.doesNotMatch(account,/登录平台|退出登录|type="password"|<Dialog/)
-  assert.match(account,/当前团队：/)
-  assert.match(account,/<strong>测试一组<\/strong>/)
-  assert.match(account,/aria-label="用户头像">何/)
 })
 test('401与非JSON响应提供明确错误，不当作空列表',async()=>{
  await mocked(async()=>Response.json({},{status:401}),async()=>{
@@ -77,6 +84,13 @@ test('401与非JSON响应提供明确错误，不当作空列表',async()=>{
  })
  await mocked(async()=>new Response('<html>error</html>'),async()=>{
   await assert.rejects(listDeveloperSkills(),/返回格式异常/)
+ })
+})
+
+test('登录验证服务不可用时保留刚登录的会话，允许重试',async()=>{
+ await mocked(async()=>Response.json({status:'failure',code:'500500',message:'登录验证服务暂不可用，请稍后重试。'},{status:503}),async()=>{
+  await assert.rejects(currentUser(),/登录验证服务暂不可用/)
+  assert.deepEqual(useAuthStore.getState().session,session)
  })
 })
 test('挂载原文件可从服务器恢复，无需依赖浏览器缓存',async()=>{

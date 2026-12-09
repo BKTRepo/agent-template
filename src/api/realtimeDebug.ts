@@ -1,7 +1,7 @@
+import { authFetch } from './authFetch'
 import { useAuthStore } from '@/stores/authStore'
-import { useKnowledgeStore } from '@/stores/knowledgeStore'
 import { readBlob, saveBlobs } from '@/lib/resourceStorage'
-import { debugDocumentLimits, documentExtensions, validateResourceFiles } from '@/lib/skillForm'
+import { debugDocumentLimits, documentExtensions, mountedResourceLimit, skillResourceExtensions, validateResourceFiles } from '@/lib/skillForm'
 import { sha256Hex } from '@/lib/sha256'
 import { DeveloperCenterError, getDeveloperDebugLink, recordDeveloperDebugResult } from './developerCenter'
 import { skillResourceDownloadUrl } from './skillResourceDownload'
@@ -11,7 +11,6 @@ import type { DebugArtifact, DebugInput, Implementation, RealtimeDocument, Realt
 const base = '/realtime-test-case-gen'
 export const realtimeDebugEnabled = import.meta.env?.VITE_REALTIME_DEBUG_ENABLED === 'true'
 export const debugDocumentLimit = 10
-export const mountedResourceLimit = 20
 export const debugPollInterval = 5000
 type DocumentUpload = { id: string; file: File }
 type DebugRun = NonNullable<Implementation['debug']>
@@ -91,7 +90,7 @@ export async function mountedDebugFiles(item: Implementation): Promise<File[]> {
     let blob = await readBlob(`resource:${resource.id}`)
     const resourceUrl = skillResourceDownloadUrl(resource)
     if (!blob && resourceUrl) {
-      const response = await fetch(resourceUrl, { headers: authHeaders(), cache: 'no-store' })
+      const response = await authFetch(resourceUrl, { headers: authHeaders(), cache: 'no-store' })
       if (!response.ok) throw new Error(await errorMessage(response, `挂载资源“${resource.name}”下载失败。`))
       if (/json|text\/html/.test(response.headers.get('content-type') || '')) throw new Error(`挂载资源“${resource.name}”没有返回原文件。`)
       blob = await response.blob()
@@ -99,15 +98,7 @@ export async function mountedDebugFiles(item: Implementation): Promise<File[]> {
     if (!blob) throw new Error(`挂载资源“${resource.name}”原文件缺失，请在技能中重新上传后再调试。`)
     files.push(new File([blob], resource.name, { type: blob.type, lastModified: resource.lastModified }))
   }
-  for (const id of item.resourceIds) {
-    const knowledge = useKnowledgeStore.getState().knowledgeBases.find(row => row.id === id)
-    if (!knowledge) throw new Error('部分挂载资源缺少原文件，请先修改技能，移除历史示例文件或重新上传真实资源。')
-    for (const resource of knowledge.files) {
-      const blob = resource.sampleContent !== undefined ? new Blob([resource.sampleContent], { type: 'text/plain' }) : await readBlob(`resource:${resource.id}`)
-      if (!blob) throw new Error(`知识库文件“${resource.name}”缺失，请重新上传后再调试。`)
-      files.push(new File([blob], resource.name, { type: blob.type, lastModified: resource.lastModified }))
-    }
-  }
+  // 知识库由后端按本次技能版本授权，通过 MCP 检索，不作为原文件附件发送。
   if (item.buildOrigin === 'backend' && item.build?.files.filter(row => row.path !== 'SKILL.md' && row.path !== 'manifest.json').length !== files.length) {
     throw new Error('部分后端包内资源只有文件信息，未取得原文件；请先重新上传对应资源再调试，避免遗漏挂载内容。')
   }
@@ -116,19 +107,20 @@ export async function mountedDebugFiles(item: Implementation): Promise<File[]> {
 }
 
 function resultDocumentUrl(runId: string, document: RealtimeDocument) {
-  const expectedPath = `${base}/runs/${encodeURIComponent(runId)}/document`
+  const expectedPath = `${base}/runs/document`
   const separator = document.download_url.indexOf('?')
   const path = separator < 0 ? document.download_url : document.download_url.slice(0, separator)
   const query = separator < 0 ? '' : document.download_url.slice(separator + 1)
   if (path !== expectedPath) throw new Error(`结果文档“${document.filename}”的下载地址不属于当前任务。`)
+  if (new URLSearchParams(query).get('run_id') !== runId) throw new Error('结果文档下载地址的任务编号不匹配。')
   const filename = new URLSearchParams(query).get('filename')
   if (!filename || filename !== document.filename) throw new Error(`结果文档“${document.filename}”的下载地址缺少匹配的 filename。`)
   return document.download_url
 }
 
 export async function downloadRealtimeDocument(runId: string, skillName: string, signal?: AbortSignal, document?: RealtimeDocument) {
-  const path = document ? resultDocumentUrl(runId, document) : `${base}/runs/${encodeURIComponent(runId)}/document`
-  const response = await fetch(path, { headers: authHeaders(), signal, cache: 'no-store' })
+  const path = document ? resultDocumentUrl(runId, document) : `${base}/runs/document?${new URLSearchParams({ run_id: runId })}`
+  const response = await authFetch(path, { headers: authHeaders(), signal, cache: 'no-store' })
   if (!response.ok) throw new Error(await errorMessage(response, '调试结果文档下载失败，请重试下载。'))
   const type = response.headers.get('content-type') ?? ''
   const name = document ? documentName(null, document.filename)
@@ -190,13 +182,13 @@ async function taskResponse(response: Response, skillId: string): Promise<Realti
 }
 
 export async function getRealtimeRun(skillId: string, runId: string, signal?: AbortSignal) {
-  const response = await fetch(`${base}/runs/${encodeURIComponent(runId)}`, { headers: authHeaders(), signal, cache: 'no-store' })
+  const response = await authFetch(`${base}/runs/get?${new URLSearchParams({ run_id: runId })}`, { headers: authHeaders(), signal, cache: 'no-store' })
   const task = await taskResponse(response, skillId)
   if (task.run_id !== runId) throw new Error('调试接口返回了其他任务编号，已停止处理。')
   return task
 }
 export async function getLatestRealtimeRun(skillId: string, signal?: AbortSignal) {
-  const response = await fetch(`${base}/skills/${encodeURIComponent(skillId)}/latest-run`, { headers: authHeaders(), signal, cache: 'no-store' })
+  const response = await authFetch(`${base}/skills/latest-run?${new URLSearchParams({ skill_id: skillId })}`, { headers: authHeaders(), signal, cache: 'no-store' })
   if (response.status === 404) return null
   return taskResponse(response, skillId)
 }
@@ -262,14 +254,14 @@ async function monitor(item: Implementation, first: RealtimeTask, initial: Debug
 }
 
 export async function restoreRealtimeDebug(item: Implementation, signal?: AbortSignal, options: DebugMonitorOptions = {}): Promise<DebugRun | undefined> {
-  // 目录测试不参与发布校验；latest-run不携带构建版本，不能拿历史任务套当前发布版。
-  if (item.catalog) return item.debug
   const skillId = item.backendSkillId || item.id
-  const pending = receipt(item)
+  const pending = item.catalog ? undefined : receipt(item)
   let task = await getLatestRealtimeRun(skillId, signal)
   if (pending && (!task || pending.runId !== task.run_id)) task = await getRealtimeRun(skillId, pending.runId, signal)
   if (!task) return undefined
   let debug: DebugRun = { id: task.run_id, runId: task.run_id, buildId: '', input: '', status: 'idle', output: '', origin: 'backend', isCurrentVersion: false }
+  // Published tests restore the authorized latest task without registering it as a developer-version pass.
+  if (item.catalog) return monitor(item, task, debug, signal, options)
   try { debug = await verifyLink(item, debug) }
   catch (error) {
     if (!(error instanceof DeveloperCenterError) || error.statusCode !== 404) throw error
@@ -291,6 +283,37 @@ export async function resumeRealtimeDebug(item: Implementation, debug: DebugRun,
   return monitor(item, task, debug, signal, options)
 }
 
+async function appendMountedResources(form: FormData, item: Implementation) {
+  const resources = await Promise.all((await mountedDebugFiles(item)).map(async file => ({ file,
+    hash: await sha256Hex(await file.arrayBuffer()) })))
+  if (resources.length > mountedResourceLimit) throw new Error(`调试接口最多支持 ${mountedResourceLimit} 个挂载资源文件。`)
+  const entries = (item.build?.files ?? []).filter(row => row.path !== 'SKILL.md' && row.path !== 'manifest.json')
+  if (entries.length !== resources.length) throw new Error('挂载资源与当前构建清单不一致，请重新构建技能。')
+  const paths = new Set<string>()
+  const filenames = new Set<string>()
+  for (const { file } of resources) {
+    if (!file.size || /[\\/<>:"|?*\x00-\x1f]/.test(file.name) ||
+      !skillResourceExtensions.some(extension => file.name.toLowerCase().endsWith(extension))) {
+      throw new Error(`技能资源文件不合法：${file.name}`)
+    }
+    const filename = file.name.normalize('NFKC').toLowerCase()
+    if (filenames.has(filename)) throw new Error(`挂载资源存在同名文件“${file.name}”，当前沙箱不支持目录传参，请联系维护人调整。`)
+    filenames.add(filename)
+  }
+  for (const entry of entries) {
+    const parts = entry.path.split('/')
+    if (parts.length < 2 || !['scripts', 'assets', 'references'].includes(parts[0]) || parts.some(part => !part || part === '.' || part === '..' || /[\\<>:"|?*\x00-\x1f]/.test(part))) throw new Error(`资源路径不合法：${entry.path}`)
+    const key = entry.path.normalize('NFKC').toLowerCase()
+    if ([...paths].some(old => key === old || key.startsWith(old + '/') || old.startsWith(key + '/'))) throw new Error(`资源路径重复或冲突：${entry.path}`)
+    paths.add(key)
+    const index = resources.findIndex(row => row.hash === entry.sha256 && row.file.size === entry.size)
+    if (index < 0) throw new Error(`资源“${entry.path}”内容与当前构建不一致，请重新构建技能。`)
+    const [{ file }] = resources.splice(index, 1)
+    // 沿用同事既定接口：filename 为原文件名，不新增目录传参要求。
+    form.append('mounted_resources', file, file.name)
+  }
+}
+
 async function createDebugTask(item: Implementation, input: DebugInput, markdown: string, documents: DocumentUpload[]) {
   if (item.catalog) {
     const current = await getCatalogSkill(item.id)
@@ -303,6 +326,8 @@ async function createDebugTask(item: Implementation, input: DebugInput, markdown
   const form = new FormData()
   form.append('skill_definition', markdown)
   form.append('skill_id', item.backendSkillId || item.id)
+  form.append('build_id', item.buildId || '')
+  form.append('skill_version_id', String(item.skillVersionId || ''))
   form.append('conversation_input', input.conversation.trim())
   const selected: File[] = []
   for (const document of input.documents) {
@@ -323,7 +348,7 @@ async function createDebugTask(item: Implementation, input: DebugInput, markdown
     submission.append('source', JSON.stringify({ skill_id: Number(item.backendSkillId || item.id), build_id: item.buildId,
       request_id: requestId, conversation_input: input.conversation.trim() }))
     selected.forEach(file => submission.append('documents', file, file.name))
-    const response = await fetch('/skills/catalog/create-test-run', { method: 'POST', headers: authHeaders(), body: submission })
+    const response = await authFetch('/skills/catalog/create-test-run', { method: 'POST', headers: authHeaders(), body: submission })
     const task = await taskResponse(response, item.backendSkillId || item.id)
     pendingCatalogIds.delete(requestKey)
     const debug: DebugRun = { id: task.run_id, runId: task.run_id, buildId: item.buildId, skillVersionId: item.skillVersionId,
@@ -331,32 +356,9 @@ async function createDebugTask(item: Implementation, input: DebugInput, markdown
       status: 'queued', output: '', origin: 'backend', versionRegistered: false }
     return { task, debug }
   }
-  const resources = await Promise.all((await mountedDebugFiles(item)).map(async file => ({ file,
-    hash: await sha256Hex(await file.arrayBuffer()) })))
-  if (resources.length > mountedResourceLimit) throw new Error(`调试接口最多支持 ${mountedResourceLimit} 个挂载资源文件。`)
-  const entries = (item.build?.files ?? []).filter(row => row.path !== 'SKILL.md' && row.path !== 'manifest.json')
-  if (entries.length !== resources.length) throw new Error('挂载资源与当前构建清单不一致，请重新构建技能。')
-  const paths = new Set<string>()
-  const filenames = new Set<string>()
-  for (const { file } of resources) {
-    if (!file.size || /[\\/<>:"|?*\x00-\x1f]/.test(file.name) || (!item.catalog && !/\.(py|js|md|xlsx|docx|png|jpg|jpeg)$/i.test(file.name))) throw new Error(`技能资源文件不合法：${file.name}`)
-    const filename = file.name.normalize('NFKC').toLowerCase()
-    if (filenames.has(filename)) throw new Error(`挂载资源存在同名文件“${file.name}”，当前沙箱不支持目录传参，请联系维护人调整。`)
-    filenames.add(filename)
-  }
-  for (const entry of entries) {
-    const parts = entry.path.split('/')
-    if (parts.length < 2 || !['scripts', 'assets', 'references'].includes(parts[0]) || parts.some(part => !part || part === '.' || part === '..' || /[\\<>:"|?*\x00-\x1f]/.test(part))) throw new Error(`资源路径不合法：${entry.path}`)
-    const key = entry.path.normalize('NFKC').toLowerCase()
-    if ([...paths].some(old => key === old || key.startsWith(old + '/') || old.startsWith(key + '/'))) throw new Error(`资源路径重复或冲突：${entry.path}`)
-    paths.add(key)
-    const index = resources.findIndex(row => row.hash === entry.sha256 && row.file.size === entry.size)
-    if (index < 0) throw new Error(`资源“${entry.path}”内容与当前构建不一致，请重新构建技能。`)
-    const [{ file }] = resources.splice(index, 1)
-    // 沿用同事既定接口：filename 为原文件名，不新增目录传参要求。
-    form.append('mounted_resources', file, file.name)
-  }
-  const response = await fetch(`${base}/runs`, { method: 'POST', headers: authHeaders(), body: form })
+  // Imported attachments are loaded by the server from the authorized build with their original paths.
+  if (item.definitionOrigin !== 'import') await appendMountedResources(form, item)
+  const response = await authFetch(`${base}/runs`, { method: 'POST', headers: authHeaders(), body: form })
   const task = await taskResponse(response, item.backendSkillId || item.id)
   const debug: DebugRun = { id: task.run_id, runId: task.run_id, buildId: item.buildId,
     skillVersionId: item.skillVersionId, input, conversationInput: input.conversation.trim(), requestDocumentCount: input.documents.length,

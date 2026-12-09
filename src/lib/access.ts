@@ -12,7 +12,7 @@ export const demoActors: Actor[] = [
 export const actorApplications = (_actor: Actor) => applications
 export function applicationText(item: { applicationIds?: string[]; system?: string }) {
   const ids = item.applicationIds ?? (item.system ? [item.system] : [])
-  return ids.includes(ALL_APPLICATIONS) ? '全应用适用' : ids.join('、') || '未关联应用'
+  return ids.includes(ALL_APPLICATIONS) ? '全应用适用' : ids.map(id => applications.find(row => row.id === id)?.name || id).join('、') || '未关联应用'
 }
 export function assertApplications(ids: string[] | undefined, _actor?: Actor) {
   if (!ids?.length) return
@@ -26,3 +26,6 @@ export function assertImplementationOwner(item: Pick<Implementation, 'creatorId'
 export const canEditKnowledge = (item: Pick<KnowledgeBase, 'creatorId' | 'canEdit'>, actor: Actor) => !!actor.id && (item.canEdit ?? (!!item.creatorId && item.creatorId === actor.id))
 export const canViewKnowledge = (item: Pick<KnowledgeBase, 'creatorId' | 'scope' | 'canEdit' | 'source'>, actor: Actor) => !!actor.id && (item.source === 'backend' || item.scope === 'public' || canEditKnowledge(item, actor))
 export const canMountKnowledge = (item: Pick<KnowledgeBase, 'creatorId' | 'scope' | 'processingStatus'>, actor: Actor) => canViewKnowledge(item, actor) && item.processingStatus === '知识处理完成'
+export const hasKnowledgeFailure = (item: Pick<KnowledgeBase, 'processingStatus' | 'files'>) => item.processingStatus === '知识处理失败'
+  || item.files.some(file => ['failed', 'delete_failed'].includes(file.conversionStatus || '') || ['failed', 'delete_failed'].includes(file.processingStatus || ''))
+export const canRetryKnowledge = (item: KnowledgeBase, actor: Actor) => !!actor.id && (item.canRetry ?? canEditKnowledge(item, actor)) && hasKnowledgeFailure(item)

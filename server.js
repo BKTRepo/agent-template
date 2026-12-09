@@ -29,7 +29,7 @@ const backendRequest = backend.protocol === 'https:' ? https.request : http.requ
 const realtimeBackend = new URL(process.env.REALTIME_DEBUG_TARGET || BACKEND)
 
 // 需要反向代理到后端的路径前缀
-const PROXY_PREFIXES = ['/api', '/base', '/skills', '/knowledge-bases', '/health', '/chat', '/docs', '/redoc', '/openapi.json', '/swagger-assets', '/realtime-test-case-gen']
+const PROXY_PREFIXES = ['/api', '/base', '/user', '/skills', '/overview', '/knowledge-bases', '/assistant', '/health', '/chat', '/docs', '/redoc', '/openapi.json', '/openapi_url', '/static', '/swagger-assets', '/realtime-test-case-gen']
 
 // 不应逐跳转发的请求头
 const HOP_BY_HOP = new Set([
@@ -65,8 +65,8 @@ function buildProxyHeaders(req, target, realtime) {
     if (!HOP_BY_HOP.has(key.toLowerCase())) headers[key] = value
   }
   headers.host = target.host
-  if (realtime && process.env.REALTIME_DEBUG_TOKEN) headers.token = process.env.REALTIME_DEBUG_TOKEN
-  if (!realtime && (process.env.SKILL_API_TOKEN || process.env.REALTIME_DEBUG_TOKEN)) {
+  if (!headers.token && realtime && process.env.REALTIME_DEBUG_TOKEN) headers.token = process.env.REALTIME_DEBUG_TOKEN
+  if (!headers.token && !realtime && !req.url.startsWith('/overview/') && (process.env.SKILL_API_TOKEN || process.env.REALTIME_DEBUG_TOKEN)) {
     headers.token = process.env.SKILL_API_TOKEN || process.env.REALTIME_DEBUG_TOKEN
   }
   return headers

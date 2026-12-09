@@ -3,7 +3,24 @@ import assert from 'node:assert/strict'
 import { debugDocumentLimits, documentExtensions, skillResourceExtensions, validateSkillForm, validateResourceFiles, knowledgeFileLimits, knowledgeExtensions } from '../src/lib/skillForm.ts'
 import { nextVersion } from '../src/lib/version.ts'
 import { withSystemVersion } from '../src/lib/skillModel.ts'
-const form = (changes = {}) => ({ classId: 'SKILL-CASE-001', name: '新技能', description: '生成业务用例', version: '', instructions: '生成业务用例', resourceIds: [], uploadedResources: [], ...changes })
+const form = (changes = {}) => ({ classId: 'SKILL-CASE-001', name: '新技能', description: '生成业务用例', version: '', instructions: '生成业务用例', resourceUsage: '执行时处理业务资源', applicationIds: ['APP'], resourceIds: [], uploadedResources: [], ...changes })
+
+test('完整描述可超过旧字符限制，资源使用说明在无附件时也必须填写', () => {
+ const values = form({ description: '完整技能描述'.repeat(20000) })
+ assert.deepEqual(validateSkillForm(values, []), {})
+ for (const resourceUsage of [undefined, '', '  ']) {
+  assert.ok(validateSkillForm({ ...values, resourceUsage }, [], undefined, true).resourceUsage)
+  assert.ok(validateSkillForm({ ...values, resourceUsage }, [], undefined, false).resourceUsage)
+ }
+})
+
+test('资源用途按当前字典校验，允许新增分类并拒绝缺失或停用的选择', () => {
+ const categories = [{ id: 9, code: 'test_data', name: '业务测试数据' }]
+ const values = form({ applicationIds: ['APP'], resourceUsage: '构造数据', uploadedResources: [{ name: 'data.xlsx', size: 1, category: '业务测试数据' }] })
+ assert.equal(validateSkillForm(values, [], undefined, false, categories).uploadedResources, undefined)
+ assert.ok(validateSkillForm(values, [], undefined, false, []).uploadedResources)
+ assert.ok(validateSkillForm({ ...values, uploadedResources: [{ name: 'data.xlsx', size: 1, category: ' ' }] }, [], undefined, false, categories).uploadedResources)
+})
 test('名称唯一性覆盖空格、大小写和全半角，编辑自身不冲突', () => {
  const existing = [{ id: 'one', name: ' Skill ABC ' }]
  assert.ok(validateSkillForm(form({ name: 'ＳＫＩＬＬ ａｂｃ' }), existing).name)
@@ -19,7 +36,7 @@ test('定稿必填项在保存与调试时均校验，版本由系统生成，�
  }
 })
 test('每份资源分类与资源使用说明必填，所属应用不可多选', () => {
- assert.ok(validateSkillForm(form({ resourceIds:['kb'] }), []).resourceUsage)
+ assert.ok(validateSkillForm(form({ resourceIds:['kb'], resourceUsage:'' }), []).resourceUsage)
  assert.ok(validateSkillForm(form({ uploadedResources:[{ name:'a.py',size:1 }], resourceUsage:'校验' }), []).uploadedResources)
  for(const category of ['参考资料','模板','静态资源','脚本']) assert.deepEqual(validateSkillForm(form({ uploadedResources:[{ name:'a.py',size:1,category }],resourceUsage:'校验' }), []),{})
  assert.ok(validateSkillForm(form({ applicationIds:['ATPM','FNP'] }), []).applicationIds)
@@ -42,8 +59,12 @@ test('技能资源和沙箱需求文档分别按定稿格式校验', () => {
  const mb = 1024 * 1024
  assert.equal(validateResourceFiles([new File([new Uint8Array(50 * mb + 1)], 'large.pdf')], [], documentExtensions, debugDocumentLimits).accepted.length, 0)
 })
-test('知识库取消大小和个数控制，格式与空文件校验保留', () => {
- assert.equal(validateResourceFiles([{name:'large.pdf',size:800*1024*1024}],[],knowledgeExtensions,knowledgeFileLimits).accepted.length,1)
+test('知识库文件总量上限200MB、不限制个数，格式与空文件校验保留', () => {
+ const maxBytes=200*1024*1024
+ assert.equal(validateResourceFiles([{name:'boundary.pdf',size:maxBytes}],[],knowledgeExtensions,knowledgeFileLimits).accepted.length,1)
+ assert.equal(validateResourceFiles([{name:'large.pdf',size:maxBytes+1}],[],knowledgeExtensions,knowledgeFileLimits).accepted.length,0)
+ assert.equal(validateResourceFiles([{name:'new.txt',size:1}],[{name:'existing.pdf',size:maxBytes}],knowledgeExtensions,knowledgeFileLimits).accepted.length,0)
+ assert.equal(validateResourceFiles([{name:'first.pdf',size:100*1024*1024},{name:'second.pdf',size:100*1024*1024+1}],[],knowledgeExtensions,knowledgeFileLimits).accepted.length,1)
  assert.equal(validateResourceFiles(Array.from({length:101},(_,i)=>({name:`${i}.txt`,size:1})),[],knowledgeExtensions,knowledgeFileLimits).accepted.length,101)
  assert.equal(validateResourceFiles([{name:'empty.txt',size:0}],[],knowledgeExtensions,knowledgeFileLimits).accepted.length,0)
 })
