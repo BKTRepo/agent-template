@@ -8,8 +8,10 @@ from core.responses import SuccessResponse
 from services import DependAuth
 from configure import PROJECT_CONFIG
 from applications.chat.schemas.creator_schema import CreatorOpen, CreatorImport, QuestionAnswer
+from applications.chat.schemas.creator_schema import CreatorSaveText, CreatorSaveWord, CreatorSaveSheet
+from applications.chat.services import creator_files
 from applications.chat.services import creator_service as service
-from applications.chat.services.creator_storage import builtin_info, read_file
+from applications.chat.services.creator_storage import builtin_info
 from applications.chat.services.user_questions import owned_question, pending_questions, submit_answer
 from applications.chat.services.attachments import save_uploads
 from applications.wrq.http import WrqRoute
@@ -30,9 +32,30 @@ async def open_workflow(body: CreatorOpen, user=DependAuth):
     return SuccessResponse(data=await service.open_creator(body, user))
 
 
-@creator_router.get('/package/detail', summary='Skill Creator-查看生成包文件清单')
+@creator_router.get('/package/detail', summary='Skill Creator-查看生成包清单及已确认的导入信息')
 async def package_detail(package_id: str = Query(pattern=ID), user=DependAuth):
     return SuccessResponse(data=await service.package_detail(await service.owned_package(package_id, user)))
+
+
+@creator_router.get('/package/file/detail', summary='Skill Creator-使用现有产出物格式预览包内文件')
+async def file_detail(package_id: str = Query(pattern=ID), file_key: str = Query(min_length=1, max_length=255), user=DependAuth):
+    row = await service.owned_package(package_id, user)
+    return SuccessResponse(data=await asyncio.to_thread(creator_files.preview_file, row, file_key))
+
+
+@creator_router.get('/package/file/sheet', summary='Skill Creator-分页预览包内工作表')
+async def file_sheet(package_id: str = Query(pattern=ID), file_key: str = Query(min_length=1, max_length=255),
+                     package_hash: str = Query(pattern=r'^[0-9a-f]{64}$'), base_hash: str = Query(pattern=r'^[0-9a-f]{64}$'),
+                     sheet_index: int = Query(ge=0), offset: int = Query(0, ge=0), column_offset: int = Query(0, ge=0),
+                     limit: int = Query(25, ge=1, le=100), column_limit: int = Query(20, ge=1, le=100), user=DependAuth):
+    row = await service.owned_package(package_id, user)
+    return SuccessResponse(data=await asyncio.to_thread(creator_files.preview_sheet, row, file_key, package_hash,
+        base_hash, sheet_index, offset, column_offset, limit, column_limit))
+
+
+@creator_router.post('/package/file/save-content', summary='Skill Creator-保存包内文件并持久化更新后的ZIP')
+async def save_file(body: CreatorSaveText | CreatorSaveWord | CreatorSaveSheet, user=DependAuth):
+    return SuccessResponse(data=await creator_files.save_file(body, user))
 
 
 @creator_router.get('/package/file', summary='Skill Creator-预览或下载包内文件')
@@ -41,7 +64,7 @@ async def package_file(package_id: str = Query(pattern=ID), file_key: str = Quer
     row = await service.owned_package(package_id, user)
     from common.skill_validation import read_archive
     try:
-        files = await asyncio.to_thread(read_archive, read_file(row.storage_key, row.sha256))
+        files = await asyncio.to_thread(lambda: read_archive(creator_files.package_bytes(row)))
     except (ValueError, zipfile.BadZipFile):
         raise HTTPException(422, "技能包结构损坏，请下载原始ZIP查看") from None
     if file_key not in files:
@@ -67,7 +90,7 @@ async def package_file(package_id: str = Query(pattern=ID), file_key: str = Quer
 async def package_download(package_id: str = Query(pattern=ID), user=DependAuth):
     from urllib.parse import quote
     row = await service.owned_package(package_id, user)
-    data = await asyncio.to_thread(read_file, row.storage_key, row.sha256)
+    data = await asyncio.to_thread(creator_files.package_bytes, row)
     return Response(data, media_type='application/zip', headers={
         'Content-Disposition': "attachment; filename*=UTF-8''" + quote('Skill包_' + row.parsed_metadata['name'] + '.zip'),
         'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff'})

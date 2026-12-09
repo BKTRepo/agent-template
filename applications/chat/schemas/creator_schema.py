@@ -1,5 +1,28 @@
 from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
+from applications.conversation.services.artifact_documents import MAX_PARAGRAPHS, ParagraphEdit
+from applications.conversation.services.artifact_formats import MAX_TEXT_LENGTH
+from applications.conversation.services.artifact_spreadsheet import CellEdit
+
+
+class CreatorFileRevision(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    package_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    file_key: str = Field(min_length=1, max_length=255)
+    package_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+    base_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class CreatorSaveText(CreatorFileRevision):
+    text: str = Field(max_length=MAX_TEXT_LENGTH)
+
+
+class CreatorSaveWord(CreatorFileRevision):
+    paragraphs: list[ParagraphEdit] = Field(min_length=1, max_length=MAX_PARAGRAPHS)
+
+
+class CreatorSaveSheet(CreatorFileRevision):
+    cells: list[CellEdit] = Field(min_length=1, max_length=5000)
 
 class CreatorOpen(BaseModel):
     model_config = ConfigDict(extra="forbid")

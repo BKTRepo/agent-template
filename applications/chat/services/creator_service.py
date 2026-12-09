@@ -10,11 +10,12 @@ from fastapi import HTTPException, UploadFile
 from tortoise.transactions import in_transaction
 from applications.chat.models.chat_model import ChatConversation
 from applications.chat.models.creator_model import SkillCreatorPackage
-from applications.wrq.agent.models.agent_model import Skill, TestStage
+from applications.wrq.agent.models.agent_model import Skill, SkillVersion, SkillForm, DeveloperSkillClass, TestStage
 from applications.wrq.agent.services.developer_skill_crud import DeveloperSkillCrud, DeveloperError
 from applications.wrq.agent.services.skill_definition import parse_definition
 from .creator_storage import BUILTIN_ROOT, builtin_info, put_file, read_file, json_bytes
 from .creator_context import extract_context, resolve_context, package_suggestions
+from .creator_files import current_package, package_bytes
 
 
 async def initialize_history(conversation):
@@ -179,9 +180,41 @@ async def package_detail(row):
         suggested = await resolve_context(row.suggested_context or {})
     else:
         suggested = await legacy_package_context(row)
-    return {'id': row.id, 'name': row.parsed_metadata['name'], 'description': row.parsed_metadata['description'],
-            'files': [{**item, 'type': Path(item['path']).suffix.lstrip('.').upper() or 'FILE', 'usage': file_usage(item['path'])} for item in row.manifest], 'status': row.status, 'validation': row.validation_result,
-            'suggested_context': suggested, 'imported_skill_id': row.imported_skill_id}
+    current = current_package(row)
+    metadata, validation = current['metadata'], current['validation'] or {}
+    status = 'imported' if row.imported_skill_id else 'ready' if validation.get('format_valid') else 'invalid'
+    return {'id': row.id, 'name': metadata['name'], 'description': metadata['description'],
+            'revision': current.get('revision', 0), 'package_hash': current['sha256'],
+            'files': [{**item, 'type': Path(item['path']).suffix.lstrip('.').upper() or 'FILE', 'usage': file_usage(item['path'])} for item in current['manifest']], 'status': status, 'validation': validation,
+            'suggested_context': suggested, 'imported_skill_id': row.imported_skill_id,
+            'imported_version_id': row.imported_version_id, 'imported_context': await imported_package_context(row)}
+
+
+async def imported_package_context(row):
+    """Actual import receipt, independent of AI hints and later skill edits."""
+    if not row.imported_skill_id:
+        return None
+    snapshot = row.parsed_metadata.get('imported_context')
+    if isinstance(snapshot, dict):
+        return snapshot
+    # Read-only compatibility for existing imported packages. Never substitute
+    # the current editable revision or model suggestions for a missing receipt.
+    version = await SkillVersion.get_or_none(id=row.imported_version_id, skill_id=row.imported_skill_id)
+    form = await SkillForm.get_or_none(skill_version_id=version.id) if version else None
+    if not form:
+        return {}
+    klass = await DeveloperSkillClass.get_or_none(id=form.skill_class_id)
+    from applications.wrq.agent.services.skill_class_service import published_content
+    contract = published_content(klass) if klass else {}
+    imported_revision = (row.validation_result or {}).get('class_revision')
+    # If the class has since been republished, its new stage is not evidence of
+    # the old import's stage. Keep an unknown historical field explicit.
+    same_revision = klass and imported_revision == klass.published_revision
+    stage_id = contract.get('test_stage_id') if same_revision else None
+    stage = await TestStage.get_or_none(id=stage_id) if stage_id else None
+    return {'name': form.name, 'application_paso': form.application_paso,
+            'class_id': form.skill_class_id, 'class_name': contract.get('name') or (klass.name if klass else None),
+            'test_stage_id': stage_id, 'test_stage_name': stage.name if stage else None}
 
 
 async def legacy_package_context(row):
@@ -190,7 +223,7 @@ async def legacy_package_context(row):
         # Read-only compatibility for previously generated packages; no data migration.
         try:
             def read_hints():
-                with zipfile.ZipFile(io.BytesIO(read_file(row.storage_key, row.sha256))) as archive:
+                with zipfile.ZipFile(io.BytesIO(package_bytes(row))) as archive:
                     definitions = [item for item in archive.infolist() if item.filename.split('/')[-1] == 'SKILL.md']
                     if len(definitions) != 1 or definitions[0].file_size > 20 * 1024 * 1024:
                         return {}
@@ -226,7 +259,7 @@ async def import_package(body, user):
         if body.test_stage_id != contract.get('test_stage_id', klass.test_stage_id):
             raise HTTPException(422, '测试阶段与所选技能大类不一致')
         try:
-            _, _, package_files = await asyncio.to_thread(inspect_package, read_file(row.storage_key, row.sha256))
+            _, _, package_files = await asyncio.to_thread(inspect_package, package_bytes(row))
         except ValueError as exc:
             raise HTTPException(422, '技能包格式未通过校验：' + str(exc)) from None
         row.validation_result = {**check_contract(package_files, contract), 'class_id': body.class_id,
@@ -241,7 +274,7 @@ async def import_package(body, user):
             except DeveloperError:
                 batch = None
         if batch is None:
-            archive = read_file(row.storage_key, row.sha256)
+            archive = package_bytes(row)
             batch = await service.prepare([UploadFile(filename='generated-skill.zip', file=io.BytesIO(archive))],
                 ImportManifest(upload_mode='zip', files=[ImportFile(index=0, path='generated-skill.zip')]), user)
             if len(batch['items']) != 1 or not batch['items'][0]['valid']:
@@ -256,5 +289,15 @@ async def import_package(body, user):
             raise HTTPException(422, '；'.join(item['errors']) or '导入失败')
         skill = await Skill.get(id=item['skill_id']).using_db(db)
         row.imported_skill_id, row.imported_version_id, row.status = skill.id, skill.current_version_id, 'imported'
-        await row.save(using_db=db, update_fields=['imported_skill_id', 'imported_version_id', 'status', 'validation_result'])
+        form = await SkillForm.get(skill_version_id=skill.current_version_id).using_db(db)
+        stage = await TestStage.get_or_none(id=body.test_stage_id).using_db(db)
+        if isinstance(row.parsed_metadata.get('saved_package'), dict):
+            row.parsed_metadata = {**row.parsed_metadata, 'saved_package': {
+                **row.parsed_metadata['saved_package'], 'validation': row.validation_result}}
+        row.parsed_metadata = {**row.parsed_metadata, 'imported_context': {
+            'name': form.name, 'application_paso': form.application_paso,
+            'class_id': form.skill_class_id, 'class_name': contract.get('name') or klass.name,
+            'test_stage_id': body.test_stage_id, 'test_stage_name': stage.name if stage else None,
+        }}
+        await row.save(using_db=db, update_fields=['imported_skill_id', 'imported_version_id', 'status', 'validation_result', 'parsed_metadata'])
     return {'skill_id': row.imported_skill_id, 'skill_version_id': row.imported_version_id}

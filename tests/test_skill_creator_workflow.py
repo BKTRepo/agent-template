@@ -37,6 +37,169 @@ def archive(raw=RAW, include_resource=True):
 
 
 class CreatorWorkflowTests(unittest.IsolatedAsyncioTestCase):
+    async def edit_creator_file(self, row, key, text):
+        from applications.chat.services import creator_files
+        from applications.chat.schemas.creator_schema import CreatorSaveText
+        await row.refresh_from_db()
+        detail = creator_files.preview_file(row, key)
+        return await creator_files.save_file(CreatorSaveText(package_id=row.id, file_key=key,
+            package_hash=detail['package_hash'], base_hash=detail['base_hash'], text=text), self.user)
+
+    async def test_saved_package_export_and_import_share_latest_bytes_and_keep_original(self):
+        from applications.chat.services import creator_files
+        from common.skill_validation import read_archive
+        row = await creator.register_package(self.task, archive(), self.user.id, {'mode': 'create'})
+        original_zip = read_file(row.storage_key, row.sha256)
+        first = await self.edit_creator_file(row, 'references/sample.txt', 'saved resource')
+        second = await self.edit_creator_file(row, 'SKILL.md', RAW.decode() + '\nSaved instructions.\n')
+        self.assertEqual(first['package']['revision'], 1)
+        self.assertEqual(second['package']['revision'], 2)
+        await row.refresh_from_db()
+        files = read_archive(creator_files.package_bytes(row))
+        self.assertEqual(files['references/sample.txt'], b'saved resource')
+        self.assertIn(b'Saved instructions.', files['SKILL.md'])
+        self.assertEqual(read_file(row.storage_key, row.sha256), original_zip)
+        self.assertEqual(await SkillCreatorPackage.filter(source_task_id=self.task.id).count(), 1)
+        # Import's preparation cache must point to the current saved ZIP.
+        row.import_batch_id = 'f' * 32
+        row.import_item_id = 'e' * 32
+        await row.save(update_fields=['import_batch_id', 'import_item_id'])
+        await self.edit_creator_file(row, 'references/sample.txt', 'latest resource')
+        await row.refresh_from_db()
+        self.assertIsNone(row.import_batch_id)
+        result = await creator.import_package(CreatorImport(package_id=row.id, name='Edited skill',
+            class_id=1, application_paso='app', test_stage_id=1), self.user)
+        skill = await Skill.get(id=result['skill_id'])
+        form = await SkillForm.get(skill_version_id=skill.current_version_id)
+        self.assertIn('Saved instructions.', form.instructions)
+        from fastapi import FastAPI
+        from services import DependAuth
+        from applications.chat.views.creator_view import creator_router
+        app = FastAPI(); app.include_router(creator_router, prefix='/skills/creator')
+        app.dependency_overrides[DependAuth.dependency] = lambda: self.user
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+            response = await client.get('/skills/creator/package/download', params={'package_id': row.id})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(read_archive(response.content)['references/sample.txt'], b'latest resource')
+
+    async def test_invalid_skill_metadata_is_saved_and_exportable_without_import(self):
+        from applications.chat.services import creator_files
+        from common.skill_validation import read_archive
+        row = await creator.register_package(self.task, archive(), self.user.id, {'mode': 'create'})
+        row.validation_result = {**row.validation_result, 'runtime_error': 'original sandbox failure'}
+        await row.save(update_fields=['validation_result'])
+        invalid = RAW.decode().replace('compatibility: Python 3', 'compatibility: [Python, Docker]')
+        result = await self.edit_creator_file(row, 'SKILL.md', invalid)
+        self.assertFalse(result['package']['validation']['format_valid'])
+        self.assertEqual(result['package']['validation']['runtime_error'], 'original sandbox failure')
+        await row.refresh_from_db()
+        self.assertEqual(read_archive(creator_files.package_bytes(row))['SKILL.md'].decode(), invalid)
+        with self.assertRaises(HTTPException) as exc:
+            await creator.import_package(CreatorImport(package_id=row.id, name='Invalid skill',
+                class_id=1, application_paso='app', test_stage_id=1), self.user)
+        self.assertEqual(exc.exception.status_code, 422)
+        await self.edit_creator_file(row, 'SKILL.md', RAW.decode())
+        await row.refresh_from_db()
+        self.assertTrue((await creator.package_detail(row))['validation']['format_valid'])
+
+    async def test_file_edit_conflict_and_storage_failure_leave_saved_package_intact(self):
+        from applications.chat.services import creator_files
+        from applications.chat.schemas.creator_schema import CreatorSaveText
+        row = await creator.register_package(self.task, archive(), self.user.id, {'mode': 'create'})
+        before = creator_files.preview_file(row, 'SKILL.md')
+        stale = CreatorSaveText(package_id=row.id, file_key='SKILL.md', package_hash=before['package_hash'],
+            base_hash=before['base_hash'], text=RAW.decode() + '\nStale change')
+        await self.edit_creator_file(row, 'references/sample.txt', 'new resource')
+        with self.assertRaises(HTTPException) as exc:
+            await creator_files.save_file(stale, self.user)
+        self.assertEqual(exc.exception.status_code, 409)
+        await row.refresh_from_db()
+        saved_hash = creator_files.current_package(row)['sha256']
+        with patch.object(creator_files, 'put_file', side_effect=OSError('disk full')):
+            with self.assertRaises(OSError):
+                await self.edit_creator_file(row, 'SKILL.md', RAW.decode() + '\nFailed write')
+        await row.refresh_from_db()
+        self.assertEqual(creator_files.current_package(row)['sha256'], saved_hash)
+        self.assertEqual(creator_files.preview_file(row, 'SKILL.md')['text'], RAW.decode())
+
+    async def test_editing_imported_package_does_not_modify_skill_or_import_receipt(self):
+        from applications.chat.services import creator_files
+        row, body, skill = await self.make_skill()
+        await row.refresh_from_db()
+        original = await creator.package_detail(row)
+        version, revision, status = skill.current_version_id, skill.current_revision, skill.display_status
+        result = await self.edit_creator_file(row, 'SKILL.md', RAW.decode() + '\nExport-only edit')
+        self.assertEqual(result['package']['imported_context'], original['imported_context'])
+        self.assertEqual(result['package']['status'], 'imported')
+        await skill.refresh_from_db()
+        self.assertEqual((skill.current_version_id, skill.current_revision, skill.display_status), (version, revision, status))
+        self.assertNotIn('Export-only edit', (await SkillForm.get(skill_version_id=version)).instructions)
+        self.assertEqual((await creator.import_package(body, self.user))['skill_version_id'], version)
+        await row.refresh_from_db()
+        self.assertIn('Export-only edit', creator_files.preview_file(row, 'SKILL.md')['text'])
+
+    async def test_creator_file_http_permissions_unsupported_format_and_save_contract(self):
+        from fastapi import FastAPI
+        from services import DependAuth
+        from applications.chat.views.creator_view import creator_router
+        data = io.BytesIO(archive())
+        with zipfile.ZipFile(data, 'a') as target:
+            target.writestr('creator-sample/scripts/run.py', b'print("before")\n')
+            target.writestr('creator-sample/assets/unknown.bin', b'\x00\x01')
+        row = await creator.register_package(self.task, data.getvalue(), self.user.id, {'mode': 'create'})
+        app = FastAPI(); app.include_router(creator_router, prefix='/skills/creator')
+        app.dependency_overrides[DependAuth.dependency] = lambda: self.user
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+            query = {'package_id': row.id, 'file_key': 'scripts/run.py'}
+            response = await client.get('/skills/creator/package/file/detail', params=query)
+            self.assertEqual(response.status_code, 200)
+            detail = response.json()['data']; self.assertEqual(detail['editor'], 'text')
+            body = {**query, 'package_hash': detail['package_hash'], 'base_hash': detail['base_hash'], 'text': 'print("after")\n'}
+            response = await client.post('/skills/creator/package/file/save-content', json=body)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json()['data']['file']['text'], body['text'])
+            self.assertEqual((await client.post('/skills/creator/package/file/save-content', json=body)).status_code, 409)
+            response = await client.get('/skills/creator/package/file/detail', params={**query, 'file_key': 'assets/unknown.bin'})
+            self.assertEqual(response.json()['data']['editor'], 'download')
+            self.assertEqual((await client.get('/skills/creator/package/file/detail', params={**query, 'file_key': '../SKILL.md'})).status_code, 422)
+            self.assertEqual((await client.post('/skills/creator/package/file/save-content', json={**body, 'file_key': '../SKILL.md'})).status_code, 422)
+            self.assertEqual((await client.post('/skills/creator/package/file/save-content', json={**body, 'unexpected': True})).status_code, 422)
+            app.dependency_overrides[DependAuth.dependency] = lambda: self.other
+            self.assertEqual((await client.get('/skills/creator/package/file/detail', params=query)).status_code, 404)
+            self.assertEqual((await client.post('/skills/creator/package/file/save-content', json=body)).status_code, 404)
+
+    async def test_creator_word_and_spreadsheet_use_shared_editors(self):
+        from docx import Document
+        from openpyxl import Workbook, load_workbook
+        from applications.chat.services import creator_files
+        from applications.chat.schemas.creator_schema import CreatorSaveWord, CreatorSaveSheet
+        document = Document(); document.add_paragraph('original paragraph')
+        doc = io.BytesIO(); document.save(doc)
+        book = Workbook(); book.active['A1'] = 'original cell'
+        xlsx = io.BytesIO(); book.save(xlsx); book.close()
+        data = io.BytesIO(archive())
+        with zipfile.ZipFile(data, 'a') as target:
+            target.writestr('creator-sample/assets/template.docx', doc.getvalue())
+            target.writestr('creator-sample/assets/template.xlsx', xlsx.getvalue())
+        row = await creator.register_package(self.task, data.getvalue(), self.user.id, {'mode': 'create'})
+        detail = creator_files.preview_file(row, 'assets/template.docx')
+        self.assertEqual(detail['editor'], 'word')
+        await creator_files.save_file(CreatorSaveWord(package_id=row.id, file_key='assets/template.docx',
+            package_hash=detail['package_hash'], base_hash=detail['base_hash'],
+            paragraphs=[{'id': detail['blocks'][0]['id'], 'text': 'saved paragraph'}]), self.user)
+        await row.refresh_from_db()
+        detail = creator_files.preview_file(row, 'assets/template.xlsx')
+        self.assertEqual(detail['editor'], 'sheet')
+        page = creator_files.preview_sheet(row, 'assets/template.xlsx', detail['package_hash'], detail['base_hash'], 0, 0, 0, 25, 20)
+        self.assertEqual(page['rows'][0][0]['value'], 'original cell')
+        await creator_files.save_file(CreatorSaveSheet(package_id=row.id, file_key='assets/template.xlsx',
+            package_hash=detail['package_hash'], base_hash=detail['base_hash'],
+            cells=[{'sheet_index': 0, 'address': 'A1', 'type': 'text', 'value': 'saved cell'}]), self.user)
+        await row.refresh_from_db()
+        content, files = creator_files.file_content(row, 'assets/template.xlsx')
+        book = load_workbook(io.BytesIO(content)); self.assertEqual(book.active['A1'].value, 'saved cell'); book.close()
+        self.assertEqual(Document(io.BytesIO(files['assets/template.docx'])).paragraphs[0].text, 'saved paragraph')
+
     async def write_creator_prompt(self, text, message_id=None):
         from applications.chat.services.history_files import write_history_events
         await write_history_events(self.user.id, self.conversation.id, [{
@@ -808,6 +971,82 @@ class CreatorWorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await SkillResourceBinding.filter(skill_version_id=skill.current_version_id).count(), 1)
         with self.assertRaises(HTTPException):
             await creator.owned_package(row.id, self.other)
+
+    async def test_import_info_records_actual_selection_not_ai_suggestions(self):
+        await TestStage.create(id=2, name='测试执行', code='execution')
+        await DeveloperSkillClass.create(id=2, name='用户确认的大类', test_stage_id=2,
+            publication_status='PUBLISHED', published_revision=1)
+        row = await creator.register_package(self.task, archive(), self.user.id,
+            {'mode': 'create', 'suggested_context': {'class_id': 1, 'application_paso': 'ai-app'}})
+        body = CreatorImport(package_id=row.id, name='用户确认的技能', class_id=2, application_paso='app', test_stage_id=2)
+        result = await creator.import_package(body, self.user)
+        await row.refresh_from_db()
+        expected = {'name': '用户确认的技能', 'application_paso': 'app', 'class_id': 2,
+                    'class_name': '用户确认的大类', 'test_stage_id': 2, 'test_stage_name': '测试执行'}
+        detail = await creator.package_detail(row)
+        self.assertEqual(detail['imported_context'], expected)
+        self.assertEqual(detail['imported_version_id'], result['skill_version_id'])
+        self.assertEqual(row.parsed_metadata['imported_context'], expected)
+        self.assertEqual(detail['suggested_context']['class_id'], 1)
+        self.assertEqual(detail['suggested_context']['application_paso'], 'ai-app')
+        # Repeat requests cannot change the receipt or its original association.
+        await creator.import_package(body.model_copy(update={'name': '重试改名', 'class_id': 1, 'test_stage_id': 1}), self.user)
+        await row.refresh_from_db()
+        self.assertEqual((await creator.package_detail(row))['imported_context'], expected)
+
+    async def test_import_receipt_survives_later_skill_and_class_changes(self):
+        from applications.wrq.agent.models.agent_model import SkillVersion
+        row, _, skill = await self.make_skill()
+        await row.refresh_from_db()
+        actual = (await creator.package_detail(row))['imported_context']
+        next_version = await SkillVersion.create(skill_id=skill.id, revision=2, create_user_login_name=self.user.username)
+        await SkillForm.create(skill_version_id=next_version.id, name='后续编辑稿', skill_class_id=1,
+            application_paso='another-app', description='编辑稿', instructions='编辑稿')
+        await Skill.filter(id=skill.id).update(current_version_id=next_version.id, current_revision=2)
+        await TestStage.create(id=2, name='新阶段', code='execution')
+        await DeveloperSkillClass.filter(id=1).update(published_revision=2, test_stage_id=2, name='后来修改的大类')
+        await TestStage.filter(id=1).update(is_enabled=False)
+        self.assertEqual((await creator.package_detail(row))['imported_context'], actual)
+        self.assertEqual(actual['name'], '我的技能')
+        self.assertEqual(actual['application_paso'], 'app')
+        self.assertEqual(actual['test_stage_name'], '测试设计')
+
+    async def test_legacy_import_info_uses_original_version_without_writing_snapshot(self):
+        row, _, skill = await self.make_skill()
+        await row.refresh_from_db()
+        row.parsed_metadata = {key: value for key, value in row.parsed_metadata.items() if key != 'imported_context'}
+        row.suggested_context = {'name': 'AI建议名', 'application_paso': 'ai-app'}
+        await row.save(update_fields=['parsed_metadata', 'suggested_context'])
+        detail = await creator.package_detail(row)
+        self.assertEqual(detail['imported_context']['name'], '我的技能')
+        self.assertEqual(detail['imported_context']['application_paso'], 'app')
+        self.assertEqual(detail['imported_context']['class_id'], 1)
+        self.assertEqual(detail['imported_context']['test_stage_id'], 1)
+        await row.refresh_from_db()
+        self.assertNotIn('imported_context', row.parsed_metadata)
+        # Do not pretend that a later class publication is the original stage.
+        await DeveloperSkillClass.filter(id=1).update(published_revision=2)
+        self.assertIsNone((await creator.package_detail(row))['imported_context']['test_stage_id'])
+        row.validation_result = {key: value for key, value in row.validation_result.items() if key != 'class_revision'}
+        await row.save(update_fields=['validation_result'])
+        self.assertIsNone((await creator.package_detail(row))['imported_context']['test_stage_id'])
+        await SkillForm.filter(skill_version_id=skill.current_version_id).delete()
+        self.assertEqual((await creator.package_detail(row))['imported_context'], {})
+
+    async def test_import_detail_http_returns_actual_receipt_only_to_owner(self):
+        from fastapi import FastAPI
+        from services import DependAuth
+        from applications.chat.views.creator_view import creator_router
+        row, _, _ = await self.make_skill()
+        app = FastAPI()
+        app.include_router(creator_router, prefix='/skills/creator')
+        app.dependency_overrides[DependAuth.dependency] = lambda: self.user
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+            response = await client.get('/skills/creator/package/detail', params={'package_id': row.id})
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()['data']['imported_context']['application_paso'], 'app')
+            app.dependency_overrides[DependAuth.dependency] = lambda: self.other
+            self.assertEqual((await client.get('/skills/creator/package/detail', params={'package_id': row.id})).status_code, 404)
 
     async def test_import_rejects_mismatched_stage_and_unpublished_class(self):
         row = await creator.register_package(self.task, archive(), self.user.id, {'mode': 'create'})

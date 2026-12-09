@@ -56,11 +56,36 @@ POST /skills/developer/import/update-confirm，JSON update_token、target_skill_
 
 ## 数据库与部署
 
+### 已导入信息只读
+
+`GET /skills/creator/package/detail?package_id=...` 保留原响应，新增 `imported_version_id` 和 `imported_context`。后者为实际导入时确认的名称、所属应用 PASO、大类 ID/名称和阶段 ID/名称，不使用 AI 建议代替。新导入在既有 `skill_creator_packages.parsed_metadata.imported_context` 内保存快照，复用原事务，不新增数据库字段。
+
+旧记录缺少快照时只读关联 `imported_version_id` 对应的历史表单，不取当前编辑稿。若大类已重新发布而无法确定原测试阶段，返回未记录，不用新阶段或 AI 建议冒充原值。已导入信息不受当前选项是否停用或目录查询失败影响；缺失名称时至少保留已记录的编号。
+
+前端“查看导入信息”沿用原四字段布局，字段全部禁用并置灰；提交按钮为禁用的“已导入”。未导入包仍允许确认和调整建议归属。再次提交已导入包的请求沿用既有幂等处理，不能修改原归属；接口所有权校验不变。
+
 本期仅新增 chat_user_questions、skill_creator_packages 两张表；chat_conversations 新增 2 个字段，chat_tasks 新增 7 个字段。全量更新复用现有技能和导入表，不新增 DDL。新环境先显式执行 Creator 基础迁移；服务启动不自动迁移或初始化用户。已部署过旧版预留表的环境，由部署人员确认备份、停止依赖旧表的旧后端进程后，手动执行 [旧表清理 SQL](../wrq/migrations/remove_retired_creator_tables.sql)，再启动新后端。基础迁移不自动删除已有表。
 
 行内手动部署可直接执行 [完整两表及九字段迁移 SQL](../wrq/migrations/skill_creator_release_20261204.sql)。该脚本按当前数据库结构补充缺少的字段，已存在的新增字段会跳过；不包含旧预留表的建表语句。
 
 复用现有 Docker 聊天沙箱与模型网关，固定 SDK 版本及 CLI，需支持工具调用。产品脚本依赖离线环境应预置。未更改同事沙箱模块或 /realtime-test-case-gen 外部接口。
+
+## 包内文件预览、保存与完整包导出
+
+Creator 回复分两张卡片：上方回复卡底部左侧为“查看产出物（数量）”，同一行右侧为复制、重新生成；下方包卡保留完整文件清单及已有内容，底部为“一键导出”和“一键导入/查看导入信息”，完成时间及任务 ID 放在这两个按钮之后。
+
+包内文件复用普通产出物的预览/编辑组件及 DOCX、XLSX、文本格式适配器（包括 `.py`）。Creator 场景隐藏抽屉右上角的“导出”“纳入资产管理”，保留关闭、预览、编辑、取消修改、保存修改；普通产出物不变。现有 PDF 查看器继续复用。其他格式提示“暂不支持预览此格式的文件，可通过‘一键导出’下载技能包后查看。”，文件仍保留在 ZIP 中。
+
+- `GET /skills/creator/package/file/detail?package_id=...&file_key=...`：返回现有文件编辑器结构及 `package_hash`、`base_hash`。
+- `GET /skills/creator/package/file/sheet?package_id=...&file_key=...&package_hash=...&base_hash=...&sheet_index=0&offset=0&column_offset=0&limit=25&column_limit=20`：复用工作表分页预览。
+- `POST /skills/creator/package/file/save-content`：JSON 请求包含 `package_id`、`file_key`、`package_hash`、`base_hash`，以及 `text`、`paragraphs`、`cells` 中的一种。返回 `{file, package}`，前端据此刷新哈希、文件清单和校验结果。
+- 原包内读取和完整 ZIP 下载接口保持路径不变，统一读取当前已保存包；尚未导入的包确认导入时也使用当前已保存包。
+
+不新增表或字段，不创建 `chat_artifacts` 包内文件记录。原 `skill_creator_packages.storage_key/sha256/manifest` 保留最初生成包；现有 `parsed_metadata.saved_package` JSON 记录当前编辑包的 `storage_key`、`sha256`、`revision`、`manifest`、解析元数据、校验结果、`saved_by`、`saved_at`。原有解析信息和 `imported_context` 独立保留。未编辑的旧包无需回填，自动使用原包。
+
+每次保存使用数据库行锁及包、文件双重哈希校验；新 ZIP 先写入 `OUTPUT_DATAGRAM_DIR/skill_creator/packages/<包ID>/revisions/<保存ID>/skill.zip`，再在事务中更新 JSON 当前引用。旧包不覆盖；冲突返回 409，不静默覆盖其他人的保存。写文件或事务失败时，当前引用及原已保存包保持可用；可能产生的未引用文件不自动清理，避免误删现场。安全路径、大小限制继续生效，不执行包内脚本。
+
+技能元数据格式不合规时仍保留已保存文件并允许导出，返回最新错误信息，确认导入时执行严格校验；尚未确认的旧导入缓存在保存后失效。编辑已导入的产出物不修改已导入技能、技能版本或实际导入回执，再次确认仍返回原导入结果。当前 JSON 仅维护当前编辑包信息，不提供编辑历史列表或版本回退功能。
 
 ## 验证
 
