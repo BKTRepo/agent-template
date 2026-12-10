@@ -1,0 +1,97 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import React from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { useAuthStore } from '../src/stores/authStore.ts'
+import { getChatTask, listChatMessages, listChatTasks, streamChatTask } from '../src/api/assistant.ts'
+import { applyTaskReply } from '../src/lib/assistantReply.ts'
+import { ConversationIdentifier, FailureReason, TaskIdentifier } from '../src/components/assistant/ReplyDiagnostics.tsx'
+
+const render = (Component, props) => renderToStaticMarkup(React.createElement(Component, props))
+const reason = '测试用例 Excel 无法读取，请核对固定表头。（贷款案例.xlsx）'
+const task = { taskId: 166, messageId: 4, status: 'failed', content: 'AI：文件已经生成。', error: reason,
+  durationMs: 12000, finishedAt: '2026-12-08T15:30:00+08:00', artifacts: [] }
+
+test('AI已有完成正文时，仍独立显示数据库失败原因，并保留原正文和时间', () => {
+  const message = applyTaskReply({ id: '4', role: 'assistant', text: '此前输出', createdAt: 'start' }, task)
+  assert.equal(message.text, task.content)
+  assert.equal(message.error, reason)
+  assert.equal(message.taskId, 166)
+  assert.equal(message.finishedAt, task.finishedAt)
+  const output = render(FailureReason, { message })
+  assert.match(output, /失败原因/)
+  assert.ok(output.includes(reason))
+  assert.doesNotMatch(output, /AI：文件已经生成/)
+})
+
+test('没有模型正文时保留已流出的内容，成功后不残留旧失败原因', () => {
+  const original = { id: '4', role: 'assistant', text: '正在生成文件', error: '旧错误' }
+  const failed = applyTaskReply(original, { ...task, content: '' })
+  assert.equal(failed.text, original.text)
+  assert.equal(failed.error, reason)
+  const success = applyTaskReply(failed, { ...task, status: 'success', error: null })
+  assert.equal(success.error, null)
+  assert.equal(render(FailureReason, { message: success }), '')
+})
+
+test('后台未记录错误时明确说明缺失，不用AI正文冒充失败原因', () => {
+  const html = render(FailureReason, { message: { status: 'failed', error: null } })
+  assert.match(html, /后台未记录具体失败原因/)
+  assert.equal(render(FailureReason, { message: { status: 'generating', error: reason } }), '')
+  assert.equal(render(FailureReason, { message: { status: 'stopped', error: reason } }), '')
+})
+
+test('长错误默认折叠并保留完整内容，数据库错误文本按普通文本安全显示', () => {
+  const error = reason.repeat(10) + '<script>恶意内容</script>结束标记'
+  const html = render(FailureReason, { message: { status: 'failed', error } })
+  assert.match(html, /^<details/)
+  assert.doesNotMatch(html, /<details[^>]* open/)
+  assert.match(html, /结束标记/)
+  assert.match(html, /&lt;script&gt;/)
+  assert.doesNotMatch(html, /<script>/)
+})
+
+test('任务ID与会话ID为纯文本，无复制按钮，缺失ID不显示占位编号', () => {
+  const taskHtml = render(TaskIdentifier, { taskId: 166 })
+  assert.match(taskHtml, /任务 ID：166/)
+  assert.doesNotMatch(taskHtml, /button|onclick|copy|复制/i)
+  assert.equal(render(TaskIdentifier, {}), '')
+  assert.equal(render(TaskIdentifier, { taskId: -1 }), '')
+  const conversation = render(ConversationIdentifier, { conversationId: 'c8a13b70e4d2498ca56e3b902d7f614a' })
+  assert.match(conversation, /会话 ID/)
+  assert.match(conversation, /c8a13b70e4d2498ca56e3b902d7f614a/)
+  assert.doesNotMatch(conversation, /button|复制/)
+  assert.equal(render(ConversationIdentifier, {}), '')
+})
+
+test('历史、轮询、后台恢复和SSE均保留后端error，不被已完成的AI内容覆盖', async () => {
+  const original = globalThis.fetch
+  useAuthStore.getState().setSession({ token: 'diagnostic-token', username: 'tester', alias: 'Tester' })
+  const wire = { task_id: 166, message_id: 4, status: 'failed', content: task.content, error: reason,
+    model: 'test', duration_ms: 12000, artifacts: [], finished_at: task.finishedAt }
+  globalThis.fetch = async (input, options) => {
+    assert.equal(options.headers.token, 'diagnostic-token')
+    const url = new URL(input, 'http://local')
+    if (url.pathname === '/chat/task') return Response.json({ status: 'success', data: wire })
+    if (url.pathname === '/chat/tasks') return Response.json({ status: 'success', data: [{ ...wire, conversation_id: 'c1' }] })
+    if (url.pathname === '/chat/events') return new Response('data: ' + JSON.stringify(wire) + '\n\n', { headers: { 'Content-Type': 'text/event-stream' } })
+    assert.equal(url.pathname, '/chat/message/list')
+    return Response.json({ status: 'success', data: [{ id: 4, role: 'assistant', content: task.content,
+      created_time: '2026-12-08T15:29:00+08:00', finished_at: task.finishedAt, error: reason, task_id: 166, task_status: 'failed' }] })
+  }
+  try {
+    const history = (await listChatMessages('c1'))[0]
+    assert.equal(history.error, reason)
+    assert.equal(history.taskId, 166)
+    assert.match(render(FailureReason, { message: history }), /贷款案例/)
+    const updates = [await getChatTask(166), (await listChatTasks())[0]]
+    await streamChatTask(166, value => updates.push(value), new AbortController().signal)
+    for (const update of updates) {
+      assert.equal(update.error, reason)
+      assert.ok(render(FailureReason, { message: applyTaskReply(history, update) }).includes(reason))
+    }
+  } finally {
+    globalThis.fetch = original
+    useAuthStore.getState().setSession(null)
+  }
+})

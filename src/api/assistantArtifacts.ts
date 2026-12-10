@@ -7,7 +7,7 @@ import type {
 
 const prefix = '/assistant/artifacts'
 
-interface ArtifactResponse {
+export interface ArtifactResponse {
   artifact_id: string
   name: string
   file_type: string
@@ -43,7 +43,7 @@ async function request<T>(path: string, data?: object, signal?: AbortSignal): Pr
   return result.data
 }
 
-function fromArtifact(row: ArtifactResponse): AssistantArtifact {
+export function fromArtifact(row: ArtifactResponse): AssistantArtifact {
   const file = { artifactId: row.artifact_id, baseHash: row.base_hash, name: row.name, fileType: row.file_type, createdAt: row.created_at ?? undefined }
   if (row.is_test_case && Array.isArray(row.cases) && Array.isArray(row.groups)) {
     return { ...file, editor: 'cases', groupingError: row.grouping_error, cases: row.cases, sheets: row.sheets, groups: row.groups.map(group => ({ title: group.title, caseIds: group.case_ids })) }

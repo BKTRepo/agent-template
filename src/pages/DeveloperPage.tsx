@@ -1,13 +1,16 @@
+import { CreatorBanner } from '@/components/assistant/CreatorDialogs'
+import { openSkillCreator, launchCreator, creatorChangedEvent } from '@/api/skillCreator'
 import ApplicationSelect from '@/components/developer/ApplicationSelect'
 import { useAssistantPageObject } from '@/stores/assistantContextStore'
 import { useEffect, useRef, useState } from 'react'
-import { ArrowRight, Check, LoaderCircle, Plus, RefreshCw, Sparkles } from 'lucide-react'
+import { ArrowRight, Check, LoaderCircle, Plus, RefreshCw, Sparkles, Upload } from 'lucide-react'
 import Dialog from '@/components/developer/Dialog'
 import ListPagination from '@/components/common/ListPagination'
 import DebugDialog from '@/components/developer/DebugDialog'
 import SkillFields from '@/components/developer/SkillFields'
 import SkillPolishDialog from '@/components/developer/SkillPolishDialog'
 import SkillImportDialog from '@/components/developer/SkillImportDialog'
+import SkillUpdateImportDialog from '@/components/developer/SkillUpdateImportDialog'
 import SkillClassPanel from '@/components/developer/classes/SkillClassPanel'
 import { getSkillClass } from '@/api/skillClasses'
 import { useSkillClassStore } from '@/stores/skillClassStore'
@@ -40,6 +43,8 @@ export default function DeveloperPage() {
   const actor = useAccessStore(state => state.actor)
   const team = ''
   const [preview, setPreview] = useState<Partial<Implementation>>({})
+  const [updateTarget, setUpdateTarget] = useState<Implementation>()
+  const [creatorBusy, setCreatorBusy] = useState(false)
   const [importOpen, setImportOpen] = useState(false)
   const [panel, setPanel] = useState<'form' | 'debug' | null>(null)
   const [uploads, setUploads] = useState<SkillUploads>({ references: [], scripts: [] })
@@ -71,6 +76,18 @@ export default function DeveloperPage() {
   const activeUploads = [...uploads.references, ...uploads.scripts]
   const validationErrors = Object.entries(errors).filter(([, value]) => !!value)
 
+  useEffect(() => {
+    const refreshCreator = () => { void refresh(1).catch(reason => setMessage((reason as Error).message)) }
+    window.addEventListener(creatorChangedEvent, refreshCreator)
+    return () => window.removeEventListener(creatorChangedEvent, refreshCreator)
+  }, [refresh])
+  async function createWithAI() {
+    setCreatorBusy(true); setMessage('')
+    try {
+      const launch = await openSkillCreator('create', undefined, { name: form.name || undefined, class_id: form.classId || undefined, application_paso: form.applicationIds?.[0] })
+      closePanel(); launchCreator(launch)
+    } catch (reason) { setMessage((reason as Error).message) } finally { setCreatorBusy(false) }
+  }
   function focusField(key: string) {
     window.requestAnimationFrame(() => {
       const field = Array.from(formRoot.current?.querySelectorAll<HTMLElement>('[data-skill-field]') ?? []).find(row => row.dataset.skillField === key)
@@ -358,6 +375,7 @@ export default function DeveloperPage() {
     </section>
 
     </div>
+    {updateTarget && <SkillUpdateImportDialog value={updateTarget} onClose={() => setUpdateTarget(undefined)} onUpdated={async name => { setUpdateTarget(undefined); await refresh(1); setNotice(`已覆盖更新“${name}”，状态转为草稿。`) }} />}
     {importOpen && <SkillImportDialog onClose={() => setImportOpen(false)} onImported={async () => { await refresh(1) }} onOpen={async id => {
       const item = await getDeveloperSkill(String(id))
       replace(item)
@@ -375,15 +393,22 @@ export default function DeveloperPage() {
           <button className="button primary" disabled={!!busy} onClick={savePublished}>{busy === 'save' ? primaryBusy : '保存修改'}</button>
           <button className="button danger" disabled={!!busy} onClick={() => { setMessage(''); setOfflineReasonCode(''); setOfflineReasonText(''); setOfflinePrompt(true) }}>下线</button>
         </> : <>
-          {selected && ['草稿', '已下线'].includes(selected.status) && <button className="button danger" disabled={!!busy} onClick={() => { setMessage(''); setDraftDeletePrompt(true) }}>{selected.status === '草稿' ? '删除草稿' : '删除'}</button>}
-          <button className={selected ? 'button primary' : 'button'} disabled={!!busy} onClick={saveDraft}>{selected ? '保存修改' : '保存草稿'}</button>{selected?.status !== '已下线' && <button className="button primary" disabled={!!busy} onClick={requestBuild}>{busy === 'build' ? primaryBusy : selected ? '在线调试' : '调试'}</button>}
+          {selected && selected.status !== '已下线' && <button className="button" disabled={!!busy} onClick={requestBuild}>{busy === 'build' ? primaryBusy : '在线调试'}</button>}
+          <button className={selected ? 'button primary' : 'button'} disabled={!!busy} onClick={saveDraft}>{selected ? '保存修改' : '保存草稿'}</button>
+          {selected && ['草稿', '已下线'].includes(selected.status) && <button className="button danger" disabled={!!busy} onClick={() => { setMessage(''); setDraftDeletePrompt(true) }}>删除</button>}
+          {!selected && <button className="button primary" disabled={!!busy} onClick={requestBuild}>{busy === 'build' ? primaryBusy : '调试'}</button>}
         </>}
+        {selectedId && record && <button type="button" className="button" disabled={!!busy} onClick={() => {
+          if (formDirty.current) { setMessage('请先保存或取消当前表单修改，再导入更新。'); return }
+          closePanel(); setUpdateTarget(record)
+        }}><Upload size={16} aria-hidden="true" />一键导入更新</button>}
       </>
     </>}>
       {readonly && <p className="form-hint">创建者：{selected?.creatorName || '历史创建者'}。仅创建者本人可编辑此实现类。</p>}
       {online && !readonly && <p className="helper-text">保存修改后回到草稿状态，重新调试通过并上线时生成新版本。{selected?.pendingChangedAt && `编辑稿保存于 ${dateText(selected.pendingChangedAt)}。`}</p>}
       {selected?.status === '已下线' && <p className="helper-text">该技能已下线。可继续编辑，重新调试通过后重新上线。</p>}
-      <div ref={formRoot}><SkillFields form={form} update={update} skillClasses={formSkillClasses} applications={applications} resourceCategories={resourceCategories} errors={errors} disabled={!!busy || readonly} editing={!!selected} activeIds={activeUploads.map(row => row.id)} onAdd={addFiles} onRemove={removeFile} /></div>
+      {!selectedId && <CreatorBanner busy={creatorBusy} onCreate={() => void createWithAI()} />}
+      <div ref={formRoot}><SkillFields skillId={selected?.id} form={form} update={update} skillClasses={formSkillClasses} applications={applications} resourceCategories={resourceCategories} errors={errors} disabled={!!busy || readonly} editing={!!selected} activeIds={activeUploads.map(row => row.id)} onAdd={addFiles} onRemove={removeFile} /></div>
     </Dialog>}
 
     {panel === 'form' && !selectedId && polishOriginal && <SkillPolishDialog original={polishOriginal}

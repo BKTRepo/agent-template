@@ -1,3 +1,4 @@
+import SkillHistoryButton from '@/components/developer/SkillUpdateHistory'
 import ApplicationSelect from '@/components/developer/ApplicationSelect'
 import { useAssistantPageObject } from '@/stores/assistantContextStore'
 import { useCallback, useEffect, useRef, useState } from 'react'
@@ -104,7 +105,7 @@ export default function SkillsPage() {
     />)}</div>
     {detail && <Dialog wide title={`实现类详情 · ${detail.name}`} onClose={() => setDetail(null)} footer={<><button className="button" onClick={() => setDetail(null)}>关闭</button><button className="button primary" disabled={!!busy || !detail.buildId} onClick={() => download(detail)}>下载技能 ZIP</button></>}><dl className="constraint-details">{[
       ['所属技能大类', metadata.skill_classes.find(row => row.id === detail.classId)?.name || detail.classId], ['所属应用', applicationName(detail)], ['维护人', detail.maintainerName || '未记录'], ['发布版本', detail.version || '—'], ['调用次数', String(detail.callCount ?? '—')], ['下载次数', String(detail.downloadCount ?? '—')], ['状态', detail.status], ['描述', detail.description], ['执行指令', detail.instructions], ['挂载知识库', detail.knowledgeBases?.map(row => `${row.name}${row.version ? ` · ${row.version}` : ''}`).join('、') || '无'], ['资源使用说明', detail.resourceUsage || '未设置'], ['运行环境要求', detail.compatibility || '未设置'],
-    ].map(([label, value]) => <div key={label}><dt>{label}</dt><dd style={{ whiteSpace: 'pre-wrap' }}>{value}</dd></div>)}</dl><h3>Skill 定义</h3><pre className="markdown-preview">{detail.skillMarkdown || '发布定义缺失，请联系维护人'}</pre>{error && <p role="alert" className="error-banner">{error}</p>}</Dialog>}
+    ].map(([label, value]) => <div key={label}><dt>{label}</dt><dd style={{ whiteSpace: 'pre-wrap' }}>{value}{label === '发布版本' && <SkillHistoryButton skillId={detail.id} />}</dd></div>)}</dl><h3>Skill 定义</h3><pre className="markdown-preview">{detail.skillMarkdown || '发布定义缺失，请联系维护人'}</pre>{error && <p role="alert" className="error-banner">{error}</p>}</Dialog>}
     {classDetail && <CatalogClassDetailDialog row={classDetail} onClose={() => setClassDetail(null)}/> }
     {debugItem && <DebugDialog key={`${debugItem.id}-${debugItem.buildId}`} item={debugItem} onClose={() => { setDebugItem(null); setReload(value => value + 1) }} onResult={debug => setDebugItem(previous => previous ? { ...previous, debug } : previous)} />}
   </>

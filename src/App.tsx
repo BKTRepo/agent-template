@@ -57,7 +57,7 @@ function useIdleLogout(token: string | undefined) {
         window.clearTimeout(timeout)
         if (useAuthStore.getState().session?.token === token) useAuthStore.getState().clearSession()
         localStorage.removeItem(key)
-        window.location.replace(IAM_LOGIN_URL)
+        window.location.replace(import.meta.env.DEV ? '/' : IAM_LOGIN_URL)
       }
     }
     const activity = (event: Event) => {
