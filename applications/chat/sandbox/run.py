@@ -206,8 +206,11 @@ async def main():
               '\n\n相关知识库资料：\n' + request.get('knowledge', '') +
               '\n\n本次任务上传的附件（路径为容器内只读文件；按需读取）：\n' +
               json.dumps(request.get('attachments', []), ensure_ascii=False) +
+              '\n\n本会话此前成功生成的产物（只读；请根据文件名和任务编号选择；需修改时先读取并将修改后的文件写入 /output）：\n' +
+              json.dumps(request.get('previous_artifacts', []), ensure_ascii=False) +
+              '\n历史消息中提及的 /output 和 /work 路径属于旧任务，不能直接访问；请使用上述当前路径。' +
               '\n\n会话历史及当前问题（JSON）：\n' + json.dumps(request['messages'], ensure_ascii=False) +
-              '\n仅当用户明确要求生成、导出或交付文件时：将最终文件放在 /output 或其子目录，'
+              '\n仅当用户明确要求生成、修改、导出或交付文件时：将最终文件放在 /output 或其子目录，'
               '中间文件放在 /work，并在最终回复中说明交付文件的位置；同时写入 /output/_artifacts.json，格式为 '
               '{"artifacts":[{"file_name":"相对于 /output 的文件路径","type":"test_case或other"}]}；'
               '测试用例必须生成 XLSX 并标记 test_case，工作表从 A 列起使用以下固定表头顺序：'

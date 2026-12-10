@@ -4,6 +4,7 @@ from collections import Counter
 import io
 import json
 import os
+import re
 import shutil
 import socket
 import tempfile
@@ -20,7 +21,7 @@ from tortoise.expressions import Q
 from tortoise.exceptions import DBConnectionError, OperationalError
 
 from applications.chat.models.chat_model import ChatArtifact, ChatConversation, ChatMessage, ChatSkillCall, ChatTask
-from applications.chat.services.artifacts import artifact_root
+from applications.chat.services.artifacts import artifact_path, artifact_root
 from applications.chat.services.attachments import stage_attachments, task_upload_dir, retain_task_uploads
 from applications.chat.services.history_files import history_store, schedule_history, sync_history, write_history_events
 from applications.conversation.exceptions import ConversationBusinessError
@@ -42,7 +43,7 @@ _prefix = 'CHAT_EVENT='
 STOP_REQUESTED = '用户请求停止'
 
 
-def sandbox_command(name, sandbox, input_dir, output_dir, environment):
+def sandbox_command(name, sandbox, input_dir, output_dir, environment, history_mounts=()):
     # Keep exit/OOM evidence until finally/recovery explicitly removes the container.
     command = ['docker', 'run', '-i', '--name', name, '--read-only',
                '--security-opt', 'no-new-privileges:true', '--cap-drop', 'ALL',
@@ -61,6 +62,10 @@ def sandbox_command(name, sandbox, input_dir, output_dir, environment):
                '--env', 'PATH=/work/python-user/bin:/work/npm-global/bin:/opt/node/bin:/usr/local/bin:/usr/bin:/bin']
     for key in environment:
         command += ['--env', key]
+    for source, destination in history_mounts:
+        if ',' in str(source) or ',' in destination:
+            raise ValueError('历史产物挂载路径不能包含逗号')
+        command += ['--mount', f'type=bind,src={source},dst={destination},readonly']
     return command + [os.environ.get('ZHAOYUNLONG_SANDBOX_IMAGE', 'test-case-sandbox:local'),
                       'python', '/skill/run.py']
 
@@ -93,6 +98,52 @@ def start_task(task_id):
             LOGGER.error('悬浮窗执行器异常退出: task_id={}, type={}', task_id, type(completed.exception()).__name__)
 
     worker.add_done_callback(finished)
+
+
+async def stage_previous_artifacts(task, input_dir):
+    """Prepare read-only mounts for recent artifacts in the same conversation generation."""
+    rows = await ChatArtifact.filter(
+        task__conversation_id=task.conversation_id, task__generation=task.generation,
+        task__status='success', task_id__lt=task.id,
+    ).order_by('-task_id', 'id').limit(50)
+    if not rows:
+        return [], []
+    staged, mounts = [], []
+    for artifact in rows:
+        try:
+            source = artifact_path(artifact.storage_key)
+            if not source.is_file() or source.stat().st_size > 50 * 1024 * 1024:
+                continue
+            name = Path(artifact.file_name.replace('\\', '/')).name
+            if not name or name in ('.', '..'):
+                continue
+            stat = source.stat()
+            if not (stat.st_mode & 0o004 or stat.st_uid == 65534 and stat.st_mode & 0o400
+                    or stat.st_gid == 65534 and stat.st_mode & 0o040):
+                LOGGER.warning('历史产物沙箱不可读: task_id={}, artifact_id={}', task.id, artifact.id)
+                continue
+            host_root = os.environ.get('DOCKER_SHARED_HOST_DIR')
+            if host_root:
+                shared = Path('/data/chat-results') / source.relative_to(artifact_root())
+                if not shared.is_file() or not shared.samefile(source):
+                    raise ValueError('历史产物与共享挂载目录不一致')
+                host_source = Path(host_root) / shared.relative_to('/data')
+            else:
+                host_source = source
+            suffix = Path(name).suffix
+            if not re.fullmatch(r'\.[a-zA-Z0-9]{1,16}', suffix):
+                suffix = ''
+            directory = input_dir / 'previous-artifacts' / str(artifact.id)
+            directory.mkdir(parents=True, exist_ok=True)
+            placeholder = directory / ('file' + suffix)
+            placeholder.touch()
+            destination = f'/input/previous-artifacts/{artifact.id}/{placeholder.name}'
+            mounts.append((host_source, destination))
+            staged.append({'artifact_id': artifact.id, 'task_id': artifact.task_id,
+                           'file_name': name, 'path': destination})
+        except (OSError, ValueError):
+            LOGGER.warning('历史产物无法加载: task_id={}, artifact_id={}', task.id, artifact.id)
+    return staged, mounts
 
 
 async def build_request(task, conversation):
@@ -594,6 +645,7 @@ async def execute_task(task_id):
         await ChatTask.filter(id=task.id, status='running').update(workspace_key=temporary.relative_to(Path(PROJECT_CONFIG.OUTPUT_DATAGRAM_DIR).resolve()).as_posix(), runtime_context=task.runtime_context)
         await asyncio.to_thread(stage_skill_packages, packages, input_dir)
         request['attachments'] = await stage_attachments(task, input_dir)
+        request['previous_artifacts'], history_mounts = await stage_previous_artifacts(task, input_dir)
         from applications.chat.services.page_context import request_snapshots
         snapshot_events = await asyncio.to_thread(history_store().read, conversation.user_id, conversation.id)
         expected = request_snapshots(snapshot_events, task.generation).get(task.id, {}).get('attachments', [])
@@ -607,7 +659,7 @@ async def execute_task(task_id):
         if os.environ.get('DOCKER_SHARED_HOST_DIR'):
             sandbox = Path(shutil.copytree(sandbox, temporary / 'skill'))
         name = f'floating-chat-{task.id}'
-        command = sandbox_command(name, sandbox, input_dir, output_dir, environment)
+        command = sandbox_command(name, sandbox, input_dir, output_dir, environment, history_mounts) if history_mounts else sandbox_command(name, sandbox, input_dir, output_dir, environment)
         if not await ChatTask.filter(id=task.id, status='running').exists():
             raise RuntimeError('任务已取消')
         process = await asyncio.create_subprocess_exec(*command, stdout=asyncio.subprocess.PIPE,
