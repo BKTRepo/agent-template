@@ -3,26 +3,24 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import json
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import re
 import tempfile
 import shutil
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import quote
 import uuid
 import zipfile
 
-from markdown_it import MarkdownIt
 import yaml
 
 from applications.wrq.agent.schemas.skill_package_schema import (
     SkillPackageSource, SkillValidationReport, ValidationIssue,
 )
 
+from common.skill_validation import NAME_RE, RESERVED_NAMES, safe_relative_path
+
 ROLE_DIRS = {"script": "scripts", "reference": "references", "asset": "assets"}
-NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
-RESERVED_NAMES = {"CON", "PRN", "AUX", "NUL", *[f"COM{i}" for i in range(1, 10)],
-                  *[f"LPT{i}" for i in range(1, 10)]}
 
 
 class SkillPackageError(Exception):
@@ -38,19 +36,6 @@ class ResolvedSkillResource:
     filename: str
     document_id: str | None = None
     expected_hash: str | None = None
-
-
-def safe_relative_path(value: str) -> str:
-    """采用 Windows/Linux 都可存储的相对路径；不折叠 .. 或隐藏绝对路径。"""
-    parts = value.split("/")
-    if not value or len(value) > 255 or "\\" in value:
-        raise ValueError("必须是使用 / 分隔的相对文件路径")
-    for part in parts:
-        if (part in {"", ".", ".."} or part[-1:] in {".", " "}
-                or re.search(r'[<>:"|?*\x00-\x1f\x7f]', part)
-                or part.split(".")[0].upper() in RESERVED_NAMES):
-            raise ValueError("文件路径包含越界、空片段或不支持的文件名")
-    return str(PurePosixPath(value))
 
 
 def file_hash(path: Path) -> str:
@@ -283,33 +268,11 @@ class SkillPackageBuilder:
         return self.read(user_id=user_id, skill_id=skill_id, build_id=build_id)
 
     def _validate_directory(self, directory: Path, name: str):
-        raw = (directory / "SKILL.md").read_text(encoding="utf-8")
-        parts = re.match(r"\A---\n(.*?)^---[ \t]*\n(.*)\Z", raw, flags=re.M | re.S)
-        if not parts:
-            raise self._issue("SKILL.md", "Skill YAML 头部无效")
-        header, body = parts[1], parts[2]
-        info = yaml.safe_load(header)
-        if info.get("name") != name or not info.get("description") or not body.strip():
-            raise self._issue("SKILL.md", "Skill 元信息或正文不完整")
-        for token in MarkdownIt().parse(body):
-            for child in token.children or []:
-                if child.type not in {"link_open", "image"}:
-                    continue
-                reference = child.attrGet("href" if child.type == "link_open" else "src") or ""
-                url = urlsplit(reference)
-                if url.scheme in {"http", "https", "mailto"}:
-                    continue
-                if url.scheme or url.netloc:
-                    raise self._issue("instructions", "资源链接包含不支持的协议或绝对路径")
-                if not url.path:
-                    continue
-                try:
-                    relative = safe_relative_path(unquote(url.path))
-                except ValueError as exc:
-                    raise self._issue("instructions", "资源引用越界或路径无效") from exc
-                target = (directory / relative).resolve()
-                if not target.is_relative_to(directory.resolve()) or not target.is_file():
-                    raise self._issue("instructions", f"本地资源引用不存在：{relative}")
+        from common.skill_validation import read_directory, validate_files
+        try:
+            validate_files(read_directory(directory), expected_name=name)
+        except (OSError, ValueError) as exc:
+            raise self._issue("SKILL.md", str(exc)) from exc
 
     def read(self, *, user_id: int, skill_id: int | str, build_id: str, verify: bool = False) -> dict:
         if not re.fullmatch(r"[0-9a-f]{32}", build_id):

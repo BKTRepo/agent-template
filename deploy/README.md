@@ -31,6 +31,8 @@ docker compose ps -a
 
 已有数据库升级技能资源上传功能时，先执行 [上传人范围的唯一索引迁移](../docs/migrations/20261117-skill-upload-owner-dedup.sql)，再启动新版后端。迁移保留现有资源编号和技能绑定，可重复执行。
 
+升级 CS 账号白名单功能时，先在 UAT 应用库执行 [建表 SQL](../docs/migrations/20261204-cs-account-allowlist.sql)，按脚本示例加入获准的 CS 工号，再启动新版后端。名单为空时会拒绝所有 `CS` 开头账号的注册、登录和已登录会话请求。账号匹配忽略大小写和首尾空格，名单中的工号按大写保存。
+
 交付包包含新建数据库所需的表结构与基础字典。现有 UAT 业务数据、知识库文件和向量索引若需要迁移，请另行备份和恢复。
 
 Word（DOCX）转 PDF 服务随 Compose 启动，默认地址为 `http://document-preview:3000`，仅后端可从 Compose 内部网络访问。产出物中的 DOCX 段落编辑、XLSX 预览和单元格编辑、文本与代码编辑，以及 PDF.js 预览脚本和资源已随应用镜像提供，浏览器无需访问外部 CDN。

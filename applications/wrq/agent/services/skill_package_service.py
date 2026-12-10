@@ -197,7 +197,13 @@ class SkillPackageService(LegacySkillPackageService):
                         content.skill_class_id, content.application_paso, content.resource_usage or '', content.compatibility or ''):
                     raise DeveloperError("表单与保存版本不一致，请先保存修改", 409)
                 if saved.build_id:
-                    return await self.get(skill.id, saved.build_id, user, verify=True)
+                    existing = await self.get(skill.id, saved.build_id, user, verify=True)
+                    if saved.package_file_count is None:
+                        from .skill_update_history import package_file_count
+                        saved.package_file_count = await asyncio.to_thread(
+                            package_file_count, Path(existing['workspace_dir']) / 'package.zip', self.builder.root)
+                        await saved.save(using_db=db, update_fields=['package_file_count'])
+                    return existing
                 links = await SkillResourceBinding.filter(skill_version_id=saved.id).exclude(file_id=None).using_db(db).order_by('sort_order','id')
                 knowledge_links = await SkillResourceBinding.filter(skill_version_id=saved.id,source_type='knowledge_base').using_db(db)
                 if set(map(str, form.knowledge_base_ids)) != {str(row.source_id) for row in knowledge_links}:
@@ -227,6 +233,8 @@ class SkillPackageService(LegacySkillPackageService):
                                                 include_resource_notes=content.definition_origin != "import")
                 saved.build_id = built['build_id']
                 saved.package_storage_key = str(Path(built['workspace_dir'])/'package.zip')
+                from .skill_update_history import package_file_count
+                saved.package_file_count = await asyncio.to_thread(package_file_count, saved.package_storage_key, self.builder.root)
                 manifest = Path(built['workspace_dir'])/'manifest.json'
                 saved.manifest_hash = await asyncio.to_thread(lambda: hashlib.sha256(manifest.read_bytes()).hexdigest())
                 raw = await asyncio.to_thread((Path(built['skill_directory'])/'SKILL.md').read_bytes)
@@ -234,7 +242,7 @@ class SkillPackageService(LegacySkillPackageService):
                 content.skill_markdown_path = definition_path
                 await content.save(using_db=db, update_fields=['skill_markdown_path'])
                 saved.update_user_login_name = user_login_name(user)
-                await saved.save(using_db=db, update_fields=['build_id', 'package_storage_key', 'manifest_hash', 'update_user_login_name', 'updated_time'])
+                await saved.save(using_db=db, update_fields=['build_id', 'package_storage_key', 'package_file_count', 'manifest_hash', 'update_user_login_name', 'updated_time'])
                 update_fields = ['update_user_login_name', 'updated_time']
                 if skill.display_status in ('DRAFT','DEBUGGING'):
                     skill.display_status = 'DEBUGGING'

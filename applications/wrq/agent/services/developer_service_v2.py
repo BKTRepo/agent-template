@@ -203,11 +203,13 @@ class DeveloperSkillCrud:
         if expected!=skill.current_revision:
             raise DeveloperError('技能已被修改或缺少版本信息，请刷新后重试',409)
 
-    async def _write(self,skill,data,user,files,knowledge,db,markdown=None,artifacts=None,extra_update_fields=(),definition_origin="platform"):
+    async def _write(self,skill,data,user,files,knowledge,db,markdown=None,artifacts=None,extra_update_fields=(),definition_origin="platform",change_source="platform"):
+        if change_source not in ('platform', 'local_import', 'skill_creator'):
+            raise DeveloperError('技能版本来源无效', 422)
         previous_version_id = skill.current_version_id
         published = await SkillVersion.filter(id=skill.published_version_id).using_db(db).first() if skill.published_version_id else None
         version=await SkillVersion.create(using_db=db,skill_id=skill.id,version=published.version if published else None,
-            revision=skill.current_revision,create_user_login_name=user_login_name(user),
+            revision=skill.current_revision,change_source=change_source,create_user_login_name=user_login_name(user),
             update_user_login_name=user_login_name(user))
         technical=data.technical_name or 'skill-'+hashlib.sha256(str(skill.id).encode()).hexdigest()[:24]
         if definition_origin == 'import' and markdown:
@@ -267,7 +269,7 @@ class DeveloperSkillCrud:
         # checking names, including requests choosing different skill classes.
         await DeveloperSkillClass.all().using_db(db).select_for_update().order_by('id')
 
-    async def create_in_transaction(self,user,data,db,*,artifacts,definition_origin='platform'):
+    async def create_in_transaction(self,user,data,db,*,artifacts,definition_origin='platform',change_source='platform'):
         await self.lock_name_catalog(db)
         if not (data.effective_application_paso or '').strip():
             raise DeveloperError('请选择所属应用', field='application_paso')
@@ -277,7 +279,7 @@ class DeveloperSkillCrud:
         skill=await Skill.create(using_db=db,name=data.name.strip(),create_user_login_name=user_login_name(user),
             update_user_login_name=user_login_name(user),skill_classes_id=data.class_id,application_paso=data.effective_application_paso)
         return await self._write(skill,data,user,files,kbs,db,artifacts=artifacts,
-            markdown=data.skill_markdown if definition_origin == 'import' else None,definition_origin=definition_origin)
+            markdown=data.skill_markdown if definition_origin == 'import' else None,definition_origin=definition_origin,change_source=change_source)
 
     async def save(self,skill_id,user,data,*,definition=False):
         artifacts=[]
@@ -290,7 +292,7 @@ class DeveloperSkillCrud:
                 raise DeveloperError('名称或版本发生冲突，请刷新后重试',409) from exc
             raise
 
-    async def save_in_transaction(self,skill_id,user,data,db,*,artifacts,definition=False):
+    async def save_in_transaction(self,skill_id,user,data,db,*,artifacts,definition=False,import_definition=False,change_source='platform'):
         await self.lock_name_catalog(db)
         from .knowledge_notification_service import lock_mount_knowledge
         await lock_mount_knowledge(skill_id, knowledge_ids(data.resource_ids), db)
@@ -300,13 +302,13 @@ class DeveloperSkillCrud:
         if not await self.name_available(data.name,skill.id,db):
             raise DeveloperError('该技能名称已存在，请更换',409,'name')
         _, previous_form = await version_and_form(skill.current_version_id,db)
-        imported = previous_form.definition_origin == 'import'
+        imported = import_definition or previous_form.definition_origin == 'import'
         markdown = (data.skill_markdown or read_markdown(previous_form.skill_markdown_path)) if imported else (data.skill_markdown if definition else None)
         skill.current_revision+=1
         skill.display_status='DRAFT'
         skill.last_debug_run_id=None
         return await self._write(skill,data,user,files,kbs,db,
-            markdown=markdown,artifacts=artifacts,definition_origin='import' if imported else 'platform',
+            markdown=markdown,artifacts=artifacts,definition_origin='import' if imported else 'platform',change_source=change_source,
             extra_update_fields=('current_revision', 'display_status', 'last_debug_run_id'))
 
     async def delete_draft(self,skill_id,user):

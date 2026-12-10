@@ -40,15 +40,26 @@ async def clear_conversation(conversation_id, user_id, *, delete=False):
     async with in_transaction() as conn:
         conversation = await require_conversation(conversation_id, user_id, connection=conn)
         generation = conversation.generation
+        from applications.chat.services.task_diagnostics import record_event
+        affected = await ChatTask.filter(conversation_id=conversation.id, generation=generation,
+            status__in=['pending', 'running', 'waiting_input', 'recovering']).using_db(conn).values_list('id', flat=True)
+        for task_id in affected:
+            record_event(task_id, 'conversation_clear_requested', user_id=user_id,
+                         conversation_id=conversation.id, generation=generation, delete=delete)
         await ChatCleanup.get_or_create(conversation_id=conversation.id, generation=generation, using_db=conn)
         await ChatTask.filter(conversation_id=conversation.id, generation=generation,
                               status="pending").using_db(conn).update(status="cancelled")
         # 运行中的容器需退出后才能清理目录；执行器负责把 cancelling 更新为 cancelled。
         await ChatTask.filter(conversation_id=conversation.id, generation=generation,
-                              status="running").using_db(conn).update(status="cancelling")
+                              status__in=["running", "waiting_input"]).using_db(conn).update(status="cancelling")
         await ChatMessage.filter(conversation_id=conversation.id, generation=generation,
                                  unread=True).using_db(conn).update(unread=False)
         conversation.generation += 1
+        from applications.chat.models.creator_model import ChatUserQuestion
+        task_ids = await ChatTask.filter(conversation_id=conversation.id, generation=generation).using_db(conn).values_list("id", flat=True)
+        await ChatUserQuestion.filter(task_id__in=task_ids, status__in=["pending", "submitted"]).using_db(conn).update(status="cancelled")
+        conversation.system_skills = []
+        conversation.workflow_context = None
         conversation.skills = []
         conversation.knowledge_bases = []
         conversation.model = None
@@ -65,6 +76,7 @@ async def conversation_data(conversation):
                                       role="assistant", unread=True).count()
     return {"id": conversation.id, "title": conversation.title, "favorite": conversation.favorite,
             "generation": conversation.generation, "skills": conversation.skills,
+            "system_skills": conversation.system_skills or [], "workflow_context": conversation.workflow_context,
             "knowledge_bases": conversation.knowledge_bases, "model": conversation.model,
             "unread_count": unread, "created_time": conversation.created_time,
             "updated_time": conversation.updated_time}

@@ -5,6 +5,7 @@ import jwt
 from fastapi import Depends, Header, HTTPException
 
 from applications.user.models.user_model import User
+from applications.user.services.cs_account_allowlist import require_allowed_account
 from configure import PROJECT_CONFIG
 from services import CTX_USER_ID
 
@@ -30,6 +31,7 @@ class AuthControl:
             if token_version != user.token_version:
                 raise HTTPException(status_code=401, detail="请求服务鉴权已过期, 请重新登录获取有效 Token 后进行访问")
 
+            await require_allowed_account(user.username)
             CTX_USER_ID.set(int(user_id))
             return user
         except HTTPException:

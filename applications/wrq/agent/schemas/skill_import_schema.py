@@ -50,3 +50,11 @@ class ImportName(BaseModel):
 
 class ImportNameCheck(ImportRestart):
     items: list[ImportName] = Field(min_length=1, max_length=50)
+
+
+class UpdateImportConfirm(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    update_token: str = Field(pattern=r"^[0-9a-f]{32}$")
+    target_skill_id: int = Field(gt=0, le=2147483647)
+    expected_revision: int = Field(ge=1)
+    client_request_id: str = Field(pattern=r"^[A-Za-z0-9-]{16,64}$")

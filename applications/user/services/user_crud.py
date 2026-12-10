@@ -9,6 +9,7 @@ from applications.base.schemas.token_schema import CredentialsSchema
 from applications.base.services.scaffold import ScaffoldCrud
 from applications.user.models.user_model import User
 from applications.user.schemas.user_schema import UserCreate, UserUpdate, UserBatchDelete
+from applications.user.services.cs_account_allowlist import require_allowed_account
 from configure import LOGGER
 from core.exceptions import (
     NotFoundException,
@@ -72,6 +73,7 @@ class UserCrud(ScaffoldCrud[User, UserCreate, UserUpdate]):
             raise NoPermissionException(message="用户待岗或已离职")
         if not user.is_active:
             raise NoPermissionException(message="账号未激活，请联系管理员")
+        await require_allowed_account(user.username)
         return user
 
     async def update_last_login(self, id: int) -> None:
@@ -81,6 +83,7 @@ class UserCrud(ScaffoldCrud[User, UserCreate, UserUpdate]):
 
     async def create_user(self, user_in: UserCreate) -> User:
         username = user_in.username
+        await require_allowed_account(username)
         instances = await self.model.filter(username=username, state__not=1).first()
         if instances:
             raise DataAlreadyExistsException(message=f"用户(username={username})信息已存在")

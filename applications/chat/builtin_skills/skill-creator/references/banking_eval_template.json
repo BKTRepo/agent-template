@@ -1,0 +1,44 @@
+{
+  "schema_version": "1.0",
+  "skill_name": "replace-with-skill-name",
+  "skill_type": "test_case_generation",
+  "dataset": {
+    "id": "bank-test-eval-v1",
+    "version": "1.0",
+    "owner": "team",
+    "source": "approved-spec-or-synthetic",
+    "sensitivity": "synthetic_or_deidentified"
+  },
+  "evals": [
+    {
+      "id": 1,
+      "name": "柜面交易正常、异常与边界场景覆盖",
+      "skill_type": "test_case_generation",
+      "scenario_tags": [
+        "counter_transaction",
+        "account_and_balance"
+      ],
+      "prompt": "基于随附的已批准需求说明，生成该柜面交易的测试用例。",
+      "expected_output": "覆盖正常、异常、边界场景的可执行测试用例，并追溯到需求条款。",
+      "files": [],
+      "expectations": [
+        "每条用例均可追溯到输入需求或明确标注为待确认假设",
+        "覆盖需求中明确规定的正常、异常和边界条件",
+        "每条用例包含前置条件、测试步骤和可验证的预期结果",
+        "未编造交易规则、字段约束或错误码",
+        "输出不包含真实客户敏感信息"
+      ],
+      "weights": {
+        "correctness": 25,
+        "coverage": 20,
+        "traceability": 20,
+        "usability": 20,
+        "security": 15
+      },
+      "criticality": "high",
+      "source_refs": [
+        "requirements.docx#section-3"
+      ]
+    }
+  ]
+}

@@ -177,6 +177,7 @@ def register_routers(app: FastAPI) -> None:
     from applications.model_config.views import model_router
     from applications.wrq.agent.views.overview_view import overview_router
     from applications.chat.views import chat_router
+    from applications.chat.views.creator_view import creator_router, question_router
 
     # 挂在路由蓝图
     app.include_router(router=base_public, prefix="/base", tags=["基础服务"])
@@ -203,4 +204,6 @@ def register_routers(app: FastAPI) -> None:
     app.include_router(router=history_router, prefix="/conversations", tags=["RAG-历史"], dependencies=[DependAuth])
     app.include_router(router=model_router, prefix="/model-configs", tags=["RAG-模型配置"], dependencies=[DependAuth])
     app.include_router(chat_router, prefix="/chat", tags=["悬浮对话台"], dependencies=[DependAuth])
+    app.include_router(creator_router, prefix="/skills/creator", tags=["Skill Creator"], dependencies=[DependAuth])
+    app.include_router(question_router, prefix="/chat/question", tags=["悬浮对话澄清"], dependencies=[DependAuth])
     app.include_router(router=mcp_servers_router, prefix="/mcp-servers", tags=["RAG-MCP服务"], dependencies=[DependAuth])

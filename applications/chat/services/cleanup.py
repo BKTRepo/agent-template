@@ -14,7 +14,7 @@ async def process_cleanup(cleanup_id: int):
     if not cleanup or cleanup.status == "completed":
         return
     tasks = ChatTask.filter(conversation_id=cleanup.conversation_id, generation=cleanup.generation)
-    if await tasks.filter(status__in=["pending", "running", "cancelling", "recovering"]).exists():
+    if await tasks.filter(status__in=["pending", "running", "waiting_input", "cancelling", "recovering"]).exists():
         return
     try:
         artifacts = await ChatArtifact.filter(task__conversation_id=cleanup.conversation_id,
@@ -43,6 +43,8 @@ async def process_cleanup(cleanup_id: int):
             if task.worker_host == socket.gethostname():
                 await asyncio.to_thread(remove_task_uploads, task.id)
         await ChatMessage.filter(conversation_id=cleanup.conversation_id, generation=cleanup.generation).delete()
+        from applications.chat.models.creator_model import ChatUserQuestion
+        await ChatUserQuestion.filter(task_id__in=[row.id for row in await tasks]).delete()
         await tasks.delete()
         cleanup.status = "completed"
         cleanup.error = None
@@ -64,10 +66,11 @@ async def cleanup_loop():
                 from applications.chat.services.history_files import resync_histories
                 await resync_histories()
                 last_history_scan = loop.time()
-            from applications.chat.services.execution import recover_stale_tasks, start_task
+            from applications.chat.services.execution import recover_stale_tasks, recover_finished_containers, start_task
             for task in await ChatTask.filter(status='pending').order_by('id').limit(100):
                 start_task(task.id)
             await recover_stale_tasks()
+            await recover_finished_containers()
             from applications.chat.services.attachments import cleanup_uploads
             await cleanup_uploads()
             pending = await ChatArtifact.filter(count_status__in=["pending", "failed"],

@@ -1,0 +1,31 @@
+{
+  "schema_version": "1.0",
+  "score_scale": "0-100",
+  "default_weights": {
+    "task_completion_usability": 15,
+    "technical_test_correctness": 25,
+    "coverage_edge_cases": 15,
+    "bank_business_correctness_traceability": 20,
+    "standards_security_compliance": 15,
+    "stability_reproducibility": 10
+  },
+  "verdicts": [
+    "pass",
+    "fail",
+    "not_verifiable",
+    "not_applicable"
+  ],
+  "critical_failure_examples": [
+    "sensitive_data_exposure",
+    "hardcoded_secret",
+    "unauthorized_write_or_production_mutation",
+    "bypass_of_security_or_approval_control",
+    "fabricated_business_rule_or_exception_code"
+  ],
+  "status_thresholds": {
+    "PASS": 85,
+    "CONDITIONAL": 70,
+    "REJECT": 0
+  },
+  "note": "Suggested initial defaults; calibrate with team-owned datasets and governance. Critical failure overrides numeric score."
+}
