@@ -11,10 +11,6 @@
 .creator-answer-actions{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;border-top:1px dashed #e0e8f4;padding-top:12px;margin-top:12px}
 .creator-answer-tools{display:flex;align-items:center;gap:9px;margin-left:auto}
 .creator-package-meta{display:flex;gap:12px;align-items:center;border-top:1px dashed #e0e8f4;margin-top:12px;padding-top:10px;font-size:12px;color:#8191a8}
-.creator-output-files{position:absolute;right:0;bottom:0;z-index:3;width:min(330px,100%);max-height:360px;overflow:auto;background:#fff;border:1px solid #d8e5f8;border-radius:8px;box-shadow:0 8px 24px #18385e1a;padding:12px}
-.creator-output-files>header{display:flex;align-items:center;justify-content:space-between;margin-bottom:8px}
-.creator-output-files button:not(.aip-action){display:block;width:100%;border:0;border-radius:5px;background:transparent;text-align:left;padding:9px 6px;color:#345779;font:inherit;font-size:12px;overflow-wrap:anywhere;cursor:pointer}
-.creator-output-files button:not(.aip-action):hover{background:#edf4ff}
 .creator-output .creator-result{margin-top:14px}
 
 .creator-answer-card>header{margin-bottom:7px;color:#12324f;font-size:12px}

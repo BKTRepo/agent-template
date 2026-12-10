@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useState, type ReactNode } from 'react'
-import { ChevronRight, X } from 'lucide-react'
+import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react'
+import { createPortal } from 'react-dom'
+import { ChevronRight, FileText, X } from 'lucide-react'
 import { fromArtifact } from '@/api/assistantArtifacts'
 import { creatorChangedEvent, downloadCreatorPackage, getCreatorFile, getCreatorPackage, getCreatorSheet, readCreatorFile, saveCreatorFile, type CreatorPackage, type CreatorResult } from '@/api/skillCreator'
 import type { ArtifactRevision, AssistantArtifact } from '@/types/assistantArtifact'
@@ -10,11 +11,36 @@ import ArtifactWorkbench from './ArtifactWorkbench'
 import { CreatorResultCards } from './CreatorDialogs'
 
 type ExtraArtifact = { artifactId: string; fileName: string }
-export default function CreatorOutput({ value, answer, actions, metadata, artifacts = [] }: {
+type PackageFile = { id: string; path: string }
+
+export function CreatorFileList({ id, packages, extras, onSelect, onExtra, onClose }: {
+  id: string; packages: CreatorPackage[]; extras: ExtraArtifact[]
+  onSelect: (file: PackageFile) => void; onExtra: (file: ExtraArtifact) => void; onClose: () => void
+}) {
+  const close = useRef<HTMLButtonElement>(null)
+  useEffect(() => { close.current?.focus() }, [])
+  const count = packages.reduce((total, row) => total + row.files.length, 0) + extras.length
+  return <aside className="aip-artifact-list" id={id} aria-label="产物列表"
+    onKeyDown={event => { if (event.key === 'Escape') { event.stopPropagation(); onClose() } }}>
+    <header><h3>产物（{count}）</h3><button ref={close} type="button" className="aip-action ghost" aria-label="关闭产物列表" onClick={onClose}><X size={15} /></button></header>
+    <ul>{packages.flatMap(row => row.files.map(item => <li key={`${row.id}:${item.path}`}>
+      <button type="button" title={packages.length > 1 ? `${row.name} / ${item.path}` : item.path} onClick={() => onSelect({ id: row.id, path: item.path })}>
+        <FileText size={15} /><span>{item.path.split('/').pop()}</span>
+      </button>
+    </li>))}{extras.map(item => <li key={`artifact:${item.artifactId}`}>
+      <button type="button" title={item.fileName} onClick={() => onExtra(item)}><FileText size={15} /><span>{item.fileName.split('/').pop()}</span></button>
+    </li>)}</ul>
+  </aside>
+}
+
+export default function CreatorOutput({ value, answer, actions, metadata, artifacts = [], listOpen, onListOpenChange, listContainer }: {
   value: CreatorResult; answer: ReactNode; actions: ReactNode; metadata: ReactNode; artifacts?: ExtraArtifact[]
+  listOpen: boolean; onListOpenChange: (open: boolean) => void; listContainer: HTMLElement | null
 }) {
   const [packages, setPackages] = useState(value.packages)
-  const [listOpen, setListOpen] = useState(false)
+  const listId = useId()
+  const listTrigger = useRef<HTMLButtonElement>(null)
+  const closeList = () => { onListOpenChange(false); listTrigger.current?.focus() }
   const [selected, setSelected] = useState<{ id: string; path: string }>()
   const [extra, setExtra] = useState<ExtraArtifact>()
   const [file, setFile] = useState<AssistantArtifact>()
@@ -57,12 +83,10 @@ export default function CreatorOutput({ value, answer, actions, metadata, artifa
   return <div className="creator-output">
     <section className="creator-answer-card">
       {answer}
-      <footer className="creator-answer-actions"><button type="button" className="aip-artifact-summary" aria-expanded={listOpen} onClick={() => setListOpen(open => !open)}>查看产出物（{count}）<ChevronRight size={14} /></button><div className="creator-answer-tools">{actions}</div></footer>
-      {listOpen && <aside className="creator-output-files" aria-label="产出物列表"><header><strong>产出物（{count}）</strong><button type="button" className="aip-action" aria-label="关闭产出物列表" onClick={() => setListOpen(false)}><X size={14} /></button></header>
-        {packages.map(row => <div key={row.id}>{packages.length > 1 && <strong>{row.name}</strong>}{row.files.map(item => <button type="button" key={item.path} onClick={() => { setSelected({ id: row.id, path: item.path }); setListOpen(false) }}>{item.path}</button>)}</div>)}
-        {extras.map(item => <button type="button" key={item.artifactId} onClick={() => { setExtra(item); setListOpen(false) }}>{item.fileName}</button>)}
-      </aside>}
+      <footer className="creator-answer-actions"><button ref={listTrigger} type="button" className="aip-artifact-summary" aria-expanded={listOpen} aria-controls={listOpen ? listId : undefined} onClick={() => onListOpenChange(!listOpen)}>查看产出物（{count}）<ChevronRight size={14} /></button><div className="creator-answer-tools">{actions}</div></footer>
     </section>
+    {listOpen && listContainer && createPortal(<CreatorFileList id={listId} packages={packages} extras={extras} onClose={closeList}
+      onSelect={file => { setSelected(file); closeList() }} onExtra={item => { setExtra(item); closeList() }} />, listContainer)}
     <CreatorResultCards value={{ packages }} metadata={metadata} exportBusy={exporting || editState.saving} onExport={row => editState.dirty ? setExportTarget(row) : void download(row)} />
     {!selected && error && <p className="error-banner" role="alert">{error}</p>}
     {selected && !file && <Dialog className="assistant-owned-dialog" title={selected.path} onClose={closeFile} footer={<button className="button" onClick={closeFile}>关闭</button>}>
