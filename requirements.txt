@@ -30,7 +30,6 @@ certifi==2026.5.20
 cffi==2.0.0
 charset-normalizer==3.4.7
 chromadb==1.5.9
-claude-agent-sdk==0.2.96
 click==8.4.1
 click-didyoumean==0.3.1
 click-plugins==1.1.1.2
@@ -115,7 +114,8 @@ networkx==3.6.1
 numpy==2.4.6
 oauthlib==3.3.1
 omegaconf==2.3.1
-onnxruntime==1.21.1
+onnxruntime==1.21.1; sys_platform != 'win32'
+onnxruntime==1.20.1; sys_platform == 'win32'
 opencv-python==4.13.0.92
 opentelemetry-api==1.42.1
 opentelemetry-exporter-otlp-proto-common==1.42.1
@@ -221,3 +221,4 @@ markitdown[pdf,docx,xlsx]==0.1.4
 pymilvus==2.6.4
 
 openai==2.48.0
+openai-agents==0.20.0

@@ -235,8 +235,8 @@ class OnlineDebugRunService:
     def _get_public_error_message(cls, exc: Exception) -> str:
         """将模型服务的临时不可用错误转换为前端统一提示。"""
         detail = str(exc).strip()
-        # 仅处理 Claude Agent SDK 回传的模型服务状态，避免把普通业务文本中的数字误判为 HTTP 状态码。
-        if "Claude Agent SDK" in detail:
+        # 仅处理 Agent SDK 回传的模型服务状态，避免把普通业务文本中的数字误判为 HTTP 状态码。
+        if "OpenAI Agents SDK" in detail or "Claude Agent SDK" in detail:
             status_codes = set(re.findall(r"(?<!\d)(429|500|504)(?!\d)", detail))
             if status_codes & cls._MODEL_UNAVAILABLE_STATUS_CODES:
                 return "模型不可用，请稍后再试"

@@ -10,9 +10,8 @@ from datetime import datetime, timezone
 import httpx
 import redis.asyncio as redis
 
-from services.model_gateway import model_environment
 from configure import PROJECT_CONFIG
-from services.model_gateway import configured_model_ids, default_model
+from services.model_gateway import configured_model_ids, default_model, gateway_headers, model_environment
 
 # 数据保留一小时供刷新期间展示；是否可用于路由由 fresh_until 决定。
 _RETAIN_SECONDS = 3600
@@ -39,8 +38,7 @@ def _get_redis():
 
 def _identity(model, config):
     # 配置变化后不能继续使用旧服务或旧凭证的健康结果；不保存凭证明文。
-    value = '\0'.join((config['ANTHROPIC_BASE_URL'], config['ANTHROPIC_MODEL'],
-                       config.get('ANTHROPIC_API_KEY', ''), config.get('ANTHROPIC_AUTH_TOKEN', '')))
+    value = '\0'.join((config['OPENAI_BASE_URL'], config['OPENAI_MODEL'], config['OPENAI_API_KEY']))
     digest = hashlib.sha256(value.encode()).hexdigest()[:20]
     return f'chat:model-health:v1:{model}:{digest}'
 
@@ -96,18 +94,15 @@ async def _read(key, model):
 
 
 async def probe(model, config):
-    base = config['ANTHROPIC_BASE_URL'].rstrip('/')
-    url = base + ('/messages' if base.endswith('/v1') else '/v1/messages')
+    url = config['OPENAI_BASE_URL'] + '/chat/completions'
     started = time.monotonic()
     try:
         async with httpx.AsyncClient(timeout=10.0, trust_env=False) as client:
-            headers = {'anthropic-version': '2023-06-01'}
-            if config.get('ANTHROPIC_AUTH_TOKEN'):
-                headers['Authorization'] = 'Bearer ' + config['ANTHROPIC_AUTH_TOKEN']
-            elif config.get('ANTHROPIC_API_KEY'):
-                headers['x-api-key'] = config['ANTHROPIC_API_KEY']
-            response = await client.post(url, headers=headers, json={'model': config['ANTHROPIC_MODEL'], 'max_tokens': 32,
-                'messages': [{'role': 'user', 'content': 'Hi'}]})
+            response = await client.post(
+                url, headers=gateway_headers(config['OPENAI_API_KEY']),
+                json={'model': config['OPENAI_MODEL'], 'max_tokens': 32,
+                      'messages': [{'role': 'user', 'content': 'Hi'}]},
+            )
         status = 'healthy' if response.is_success else 'busy' if response.status_code == 429 else 'unavailable'
         sample = {'model': model, 'status': status, 'latency_ms': round((time.monotonic() - started) * 1000),
                   'http_status': response.status_code}
@@ -172,7 +167,7 @@ def _schedule(key, model, config):
 
 async def _status(model, *, refresh):
     try:
-        config = model_environment(model)
+        config = await asyncio.to_thread(model_environment, model)
     except RuntimeError:
         return _unconfigured(model)
     key = _identity(model, config)
@@ -201,11 +196,11 @@ async def select_model():
         return min(available, key=lambda item: item['latency_ms'])['model']
     unknown = [item for item in samples if item['status'] == 'checking' or item['stale']]
     if unknown:
-        preferred = default_model()
+        preferred = await asyncio.to_thread(default_model)
         return next((item['model'] for item in unknown if item['model'] == preferred), unknown[0]['model'])
     if any(item['status'] in {'busy', 'unavailable'} for item in samples):
         return None
-    return default_model()
+    return await asyncio.to_thread(default_model)
 
 
 async def close_health_cache():

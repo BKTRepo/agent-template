@@ -8,25 +8,20 @@ UAT 同时保留原知识库问答 `/chat/stream`、`/chat/resume-query`、`/cha
 
 ## 模型配置
 
-悬浮对话台与开发者中心在线调试沙箱共用同一套 `.env` 网关配置，通过 `CHAT_GATEWAY_MODE` 选择：
+悬浮对话台与开发者中心在线调试沙箱共用 New API。`.env` 的 `NEW_API_BASE_URL` 填 OpenAI 兼容基础地址，例如 `http://127.0.0.1:4001/v1`，`NEW_API_API_KEY` 填在 New API 管理页为平台生成的调用令牌。沙箱容器使用 `NEW_API_SANDBOX_BASE_URL`，留空时复用后端地址。Docker Desktop 本地联调可用 `http://host.docker.internal:4001/v1` 访问宿主机代理。Compose 部署时两个地址均使用 `http://new-api:3000/v1`，令牌由部署 `.env` 注入。
 
-- `direct`（默认）：复用 `ANTHROPIC_BASE_URL` 和 `ANTHROPIC_API_KEY`。DeepSeek 未单独设置时使用 `ANTHROPIC_MODEL`。
-- `ccr`：使用行内已部署的 CCR，填写 `CHAT_CCR_BASE_URL`、`CHAT_CCR_AUTH_MODE` 和 `CHAT_CCR_API_KEY`。地址是 CCR 的 Anthropic 兼容服务基础地址，不是模型网关的 `/v1/chat/completions` 完整地址。认证方式支持 `bearer`（默认）、`api_key`（`x-api-key`）和 `none`（CCR 不校验凭据）。`none` 模式下 SDK 仍发送非机密占位 token；是否接受需在目标环境验证。
-
-公网模型映射使用 `CHAT_MODEL_DEEPSEEK` 等配置。CCR 模式从网关 `/v1/models` 动态读取模型，使用 CCR 返回的完整 ID 校验和调用，页面展示时去掉供应商前缀；无需配置 `CHAT_CCR_MODEL_*` 或模型清单。列表进程内缓存 30 秒，CCR 不可用时返回错误而不展示过期配置。健康检测会向模型发送短请求并可能消耗少量 token；429 表示限流，不代表测到了排队人数。
-
-公网直连模式可以设置 `CHAT_MODEL_REGISTRY` 自定义清单，例如：
+模型列表默认通过 `/v1/models` 动态读取，进程内缓存 30 秒。列表反映 New API 中该令牌可用的渠道模型。也可以设置 `CHAT_MODEL_REGISTRY`，为平台保留旧模型 ID 并映射到网关对外发布的别名。
 
 ```dotenv
-CHAT_MODEL_REGISTRY='[{"id":"deepseek","name":"DeepSeek","direct_model":"deepseek-flash","ccr_model":"bank,deepseek"},{"id":"new-model","name":"新模型","ccr_model":"bank,new-model"}]'
+CHAT_MODEL_REGISTRY='[{"id":"deepseek","name":"DeepSeek","proxy_model":"deepseek-flash"}]'
 CHAT_DEFAULT_MODEL=deepseek
 ```
 
-`id` 是公网直连模式的模型标识；`direct_model` 是实际模型名。CCR 模式忽略这份清单，`GET /chat/models` 的 `name` 是完整 ID，`display_name` 是去掉供应商前缀后的模型名。出现在列表中仅表示已配置，可用性仍以健康检测为准。
+`CHAT_DEFAULT_MODEL` 填平台模型 ID，留空使用当前列表第一项。开发者中心在线调试与悬浮窗自动选模优先使用健康缓存中响应最快的模型。暂时没有有效检测结果时优先使用默认模型。健康检测会消耗少量 token，429 表示请求被限流。
 
-`CHAT_DEFAULT_MODEL` 设置默认模型 id，留空使用当前列表第一项；CCR 模式下若填写须与 CCR 返回的完整 ID 一致。开发者中心在线调试与悬浮窗自动选模优先使用健康缓存中响应最快的模型；没有有效检测结果时优先使用默认模型。
+在 `CHAT_VISION_MODEL_IDS` 中用英文逗号列出支持图片输入的平台模型 ID，悬浮窗会把本轮 PNG、JPEG 附件随请求发给相应模型。
 
-服务端和对话容器必须都能访问 `CHAT_CCR_BASE_URL`；容器中的 `127.0.0.1` 指容器自身。实际 CCR 版本、路由、鉴权以及流式和工具调用转换能力需要在行内联调验证。部署目录也提供 CCR 容器配置。
+`AGENT_MODEL_READ_TIMEOUT_SECONDS` 控制沙箱向代理读取响应时的网络等待，默认 900 秒。Compose 用 `NEW_API_STREAMING_TIMEOUT` 设置 New API 的流式超时，默认 600 秒。`AGENT_MAX_OUTPUT_TOKENS` 控制单次模型响应的输出 token 上限，默认 32000。任务整体时限由各自沙箱的配置控制。所选模型须支持工具调用，悬浮窗还需支持流式响应。
 
 模型健康状态通过项目 Redis 配置共享，正常状态默认缓存 60 秒，异常状态默认缓存 30 秒，分别由 `CHAT_MODEL_HEALTH_TTL_SECONDS` 和 `CHAT_MODEL_HEALTH_FAILURE_TTL_SECONDS` 配置。首次请求没有结果时立即返回 `checking`，缓存过期时返回带 `stale: true` 的上次结果；两种情况均由后台探测更新，前端可在 `refreshing: true` 时稍后重新查询。`checked_at` 是实际检测时间，UTC ISO 8601 格式。Redis 不可用时降级为进程内缓存，此时多进程之间不共享结果。模型网关地址、实际模型名或凭证变更会使用新的缓存键。
 

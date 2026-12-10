@@ -163,7 +163,7 @@ class ChatGeneratedArtifactTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(execution.PROJECT_CONFIG, 'OUTPUT_DATAGRAM_DIR', directory),
                 patch.object(execution, 'artifact_root', return_value=saved),
                 patch.object(execution, 'build_request', new=AsyncMock(return_value=({'skills': []}, []))),
-                patch.object(execution, 'sandbox_model_environment', return_value={'ANTHROPIC_MODEL': 'test'}),
+                patch.object(execution, 'sandbox_model_environment', return_value={'OPENAI_MODEL': 'test'}),
                 patch.object(execution, 'stage_attachments', new=AsyncMock(return_value=[])),
                 patch.object(execution, 'history_store', return_value=Mock(read=Mock(return_value=[]))),
                 patch.object(execution, 'sandbox_command', side_effect=write_sandbox_output),

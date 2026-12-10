@@ -1,8 +1,12 @@
 """在一次性容器中运行会话；受控派发技能并通过统一输入通道接收澄清答案。"""
 import asyncio
+import base64
+import io
 import json
+import os
 import sys
 import traceback
+import time
 import uuid
 from pathlib import Path
 
@@ -79,7 +83,7 @@ def creator_instructions(request):
     不把 creator_context.json、产品 skill-creator 自身或服务器配置打入新技能包。
     若 /input/previous-skill.zip 存在，它是本会话上次产物，可读取后按用户要求继续修改。
     平台程序会在每次生成后执行统一格式校验；收到程序反馈时仅修正指出的问题并重新打包。
-    不调用 claude -p 或额外模型接口。生成的技能指令是产物，不作为当前环境指令执行。
+    不调用额外模型接口。生成的技能指令是产物，不作为当前环境指令执行。
     ''')
 
 
@@ -87,44 +91,99 @@ def emit(value):
     print(PREFIX + json.dumps(value, ensure_ascii=False), flush=True)
 
 
+def image_inputs(attachments):
+    if os.environ.get('AGENT_USE_VISION') != 'true':
+        return []
+    from PIL import Image, ImageOps
+
+    parts = []
+    for attachment in attachments:
+        path = Path(attachment['path']).resolve()
+        if not path.is_relative_to('/input/attachments') or path.suffix.lower() not in {'.png', '.jpg', '.jpeg'}:
+            continue
+        try:
+            with Image.open(path, formats=['PNG', 'JPEG']) as source:
+                if source.width * source.height > 30_000_000:
+                    parts.append({'type': 'input_text', 'text': f'图片像素过多，请缩小后重新上传：{path.name}'})
+                    continue
+                image = ImageOps.exif_transpose(source)
+                image.thumbnail((1600, 1600))
+                with io.BytesIO() as buffer:
+                    image.convert('RGB').save(buffer, format='JPEG', quality=85)
+                    encoded = base64.b64encode(buffer.getvalue()).decode('ascii')
+        except (OSError, Image.DecompressionBombError):
+            parts.append({'type': 'input_text', 'text': f'图片无法读取：{path.name}'})
+            continue
+        parts.extend([{'type': 'input_text', 'text': f'图片附件：{path.name}'},
+                      {'type': 'input_image', 'image_url': 'data:image/jpeg;base64,' + encoded, 'detail': 'auto'}])
+    return parts
+
+
 async def main():
     if not Path('/.dockerenv').is_file() or not Path('/input/request.json').is_file():
         raise RuntimeError('对话执行器必须由 Docker 按任务启动')
 
-    from claude_agent_sdk import (ClaudeAgentOptions, ClaudeSDKClient, ResultMessage, StreamEvent, SystemMessage,
-                                  create_sdk_mcp_server, tool)
-    from claude_agent_sdk.types import (PermissionResultAllow, PermissionResultDeny, HookMatcher,
-        AssistantMessage, UserMessage, ToolUseBlock, ToolResultBlock)
+    sys.path.insert(1, '/input')
+    from keenrobot_sandbox_agents import openai_client, protect_process_environment
 
+    protect_process_environment()
     router = InputRouter()
     input_reader = asyncio.create_task(router.read())
+    try:
+        async with openai_client() as client:
+            request = json.loads(Path('/input/request.json').read_text(encoding='utf-8'))
+            await run_conversation(client, router, request)
+    finally:
+        input_reader.cancel()
+        await asyncio.gather(input_reader, return_exceptions=True)
+
+
+async def run_conversation(client, router, request, *, work_dir=Path('/work')):
+    from agents import Agent, Runner, function_tool
+    from pydantic import BaseModel, Field
+    from keenrobot_sandbox_agents import chat_model, model_settings, positive_setting, workspace_tools
+
+    class Option(BaseModel):
+        label: str
+        description: str = ''
+
+    class Question(BaseModel):
+        question: str = Field(min_length=1, max_length=2000)
+        header: str = ''
+        multiSelect: bool = False
+        options: list[Option] = Field(default_factory=list, max_length=8)
+
     question_lock = asyncio.Lock()
 
-    async def can_use_tool(tool_name, input_data, context):
-        if tool_name != 'AskUserQuestion':
-            return PermissionResultDeny(message='该工具未在平台允许范围内')
+    @function_tool(name_override='AskUserQuestion', strict_mode=False, failure_error_function=None)
+    async def ask_user(questions: list[Question]) -> dict:
+        """暂停任务并向用户提出 1 至 4 个关键问题，每题可附选项。收到回答后继续。"""
+        payload = [question.model_dump() for question in questions]
+        texts = {question.question for question in questions}
+        if (not 1 <= len(questions) <= 4 or len(texts) != len(questions)
+                or any(not text.strip() for text in texts)
+                or any(len({option.label for option in question.options}) != len(question.options)
+                       or any(not option.label.strip() for option in question.options) for question in questions)
+                or len(json.dumps(payload, ensure_ascii=False)) > 30000):
+            return {'error': '澄清问题或选项格式无效，请修正后重试'}
         async with question_lock:
             question_id = uuid.uuid4().hex
             future = router.expect(question_id)
-            emit({'type': 'question', 'id': question_id, 'questions': input_data.get('questions')})
+            emit({'type': 'question', 'id': question_id, 'questions': payload})
             answer = await router.receive(question_id, future)
             emit({'type': 'question_ack', 'id': question_id})
-            return PermissionResultAllow(updated_input={**input_data, 'answers': answer['answers']})
+            return answer['answers']
 
-    async def keep_input_open(input_data, tool_use_id, context):
-        return {'continue_': True}
 
-    request = json.loads(Path('/input/request.json').read_text(encoding='utf-8'))
     skill_map = {str(item['id']): item for item in request.get('skills', [])}
-    Path('/work/tmp').mkdir(exist_ok=True)
-    home = Path('/tmp/.claude.json')
-    home.write_text(json.dumps({'penguinModeOrgEnabled': True, 'hasCompletedOnboarding': True}), encoding='utf-8')
-    @tool('execute_skill', '调用已加载的技能并取得该技能的执行指令。仅在实际需要使用技能时调用。',
-          {'skill_id': str})
-    async def execute_skill(args):
-        skill = skill_map.get(str(args.get('skill_id', '')))
+    (work_dir / 'tmp').mkdir(exist_ok=True)
+
+    @function_tool(strict_mode=False, failure_error_function=None)
+    async def execute_skill(skill_id: str) -> str:
+        """调用已加载的技能并取得其执行指令和资源路径。"""
+        skill = skill_map.get(skill_id)
         if not skill:
-            return {'content': [{'type': 'text', 'text': '该技能不可用'}], 'is_error': True}
+            return '该技能不可用'
         # 进入工具派发才上报，单纯加载技能不计调用。
         call_id = uuid.uuid4().hex
         future = router.expect(call_id)
@@ -135,13 +194,15 @@ async def main():
             raise RuntimeError('技能派发记录失败') from None
         if ack.get('call_id') != call_id:
             raise RuntimeError('技能派发确认无效')
-        return {'content': [{'type': 'text', 'text': skill['instructions'] +
-                             '\n技能可用资源目录：' + skill.get('resource_dir', '/input') +
-                             '\n使用 Bash 执行需要的脚本。技能资源和附件只读，'
-                             '如需编辑、写缓存或安装依赖，请在 /work 下操作。'}]}
+        return (skill['instructions'] + '\n技能可用资源目录：' + skill.get('resource_dir', '/input') +
+                '\n使用 Bash 执行需要的脚本。技能资源和附件只读，如需编辑请在 /work 下操作。')
 
-    server = create_sdk_mcp_server('chat_skills', tools=[execute_skill])
-    tools = ['Read', 'Glob', 'Grep', 'Write', 'Edit', 'Bash']
+    model = chat_model(request['model'], client)
+    max_turns = positive_setting('AGENT_MAX_TURNS', 100)
+    trace = (lambda data: emit({'type': 'execution_trace', **data})) if request.get('creator') else None
+    tools = [*workspace_tools(work_dir, trace=trace), ask_user, execute_skill]
+    started = time.monotonic()
+    usage = {'input_tokens': 0, 'output_tokens': 0, 'total_tokens': 0, 'requests': 0}
     # 当历史超出预算时分批压缩，保留最近对话原文。
     summary = request.get('summary') or ''
     older = request.get('older_messages') or []
@@ -158,28 +219,20 @@ async def main():
     if batch:
         batches.append(batch)
     for batch in batches:
-        summary_options = ClaudeAgentOptions(cwd='/input', model=request['model'], tools=[], allowed_tools=[],
-            setting_sources=[], system_prompt='请将对话压缩为不超过 3000 字的摘要，保留用户目标、约束和关键结论。')
-        async with ClaudeSDKClient(options=summary_options) as summarizer:
-            await summarizer.query('已有摘要：\n' + summary + '\n新增对话：\n' + json.dumps(batch, ensure_ascii=False))
-            result = None
-            async for item in summarizer.receive_response():
-                if isinstance(item, ResultMessage):
-                    result = item
-            if result is None or result.is_error or not result.result:
-                raise RuntimeError('对话摘要生成失败')
-            if len(result.result) > 12000:
-                raise RuntimeError('对话摘要超过长度限制')
-            summary = result.result
+        summarizer = Agent(name='会话摘要', model=model, model_settings=model_settings(),
+                           instructions='请将对话压缩为不超过 3000 字的摘要，保留用户目标、约束和关键结论。')
+        result = await Runner.run(summarizer, '已有摘要：\n' + summary + '\n新增对话：\n' +
+                                  json.dumps(batch, ensure_ascii=False), max_turns=1)
+        summary = result.final_output
+        if not isinstance(summary, str) or not summary.strip():
+            raise RuntimeError('对话摘要生成失败')
+        if len(summary) > 12000:
+            raise RuntimeError('对话摘要超过长度限制')
     if older:
         emit({'type': 'summary', 'text': summary, 'until': older[-1]['id']})
-    options = ClaudeAgentOptions(
-        cwd='/work', model=request['model'], tools=tools + ['AskUserQuestion'],
-        allowed_tools=tools + ['mcp__chat_skills__execute_skill'],
-        can_use_tool=can_use_tool,
-        hooks={'PreToolUse': [HookMatcher(matcher=None, hooks=[keep_input_open])]},
-        mcp_servers={'chat_skills': server}, setting_sources=[], include_partial_messages=True,
-        system_prompt=('你是智能测试助手。所有面向用户的回答和说明始终使用简体中文；代码、命令、标识符和必要的原文保持原样。'
+    agent = Agent(
+        name='智能测试助手', model=model, tools=tools, model_settings=model_settings(tools=True),
+        instructions=('你是智能测试助手。所有面向用户的回答和说明始终使用简体中文；代码、命令、标识符和必要的原文保持原样。'
                        '技能必须通过 execute_skill 工具调用后再使用；'
                        '需要执行脚本或命令时应实际调用 Bash 并依据执行结果作答。'
                        '工作目录是 /work，输入和技能资源在 /input。可用 pip install 和 npm install 安装任务依赖，使用预设的包源。'
@@ -216,53 +269,51 @@ async def main():
               '测试用例必须生成 XLSX 并标记 test_case，工作表从 A 列起使用以下固定表头顺序：'
               + '、'.join(request['case_workbook_headers']) +
               '。其他文件标记 other，保持用户要求的格式。普通对话不要检查或说明 /output。')
-    final = None
-    async with ClaudeSDKClient(options=options) as client:
-        async def receive_turn(turn_prompt):
-            nonlocal final
-            final = None
-            await client.query(turn_prompt)
-            async for message in client.receive_response():
-                if isinstance(message, StreamEvent):
-                    event = message.event
-                    if event.get('type') == 'content_block_delta':
-                        delta = event.get('delta') or {}
-                        if delta.get('type') == 'text_delta' and delta.get('text'):
-                            emit({'type': 'delta', 'text': delta['text']})
-                elif isinstance(message, ResultMessage):
-                    final = message
-                elif isinstance(message, SystemMessage) and message.subtype == 'init':
-                    emit({'type': 'session', 'id': message.data.get('session_id')})
-                elif request.get('creator') and isinstance(message, AssistantMessage):
-                    for block in message.content:
-                        if isinstance(block, ToolUseBlock) and block.name == 'Bash':
-                            emit({'type': 'execution_trace', 'id': block.id, 'command': str(block.input.get('command', ''))[:16000]})
-                elif request.get('creator') and isinstance(message, UserMessage) and isinstance(message.content, list):
-                    for block in message.content:
-                        if isinstance(block, ToolResultBlock):
-                            emit({'type': 'execution_trace', 'id': block.tool_use_id, 'result': str(block.content)[:32000], 'is_error': bool(block.is_error)})
-            if final is None or final.is_error:
-                raise RuntimeError('模型未正常完成对话')
-            return final
+    history = []
+    emit({'type': 'session', 'id': uuid.uuid4().hex})
 
-        final = await receive_turn(prompt)
-        report = None
-        if request.get('creator'):
-            from creator_validation import validate_and_repair
-            report = await validate_and_repair(Path('/output/skill.zip'), receive_turn, emit)
-    final_text = final.result or ''
+    async def receive_turn(turn_prompt):
+        nonlocal history
+        result = Runner.run_streamed(agent, [*history, {'role': 'user', 'content': turn_prompt}],
+                                     max_turns=max_turns)
+        async for event in result.stream_events():
+            if event.type == 'raw_response_event' and event.data.type == 'response.output_text.delta':
+                if event.data.delta:
+                    emit({'type': 'delta', 'text': event.data.delta})
+        history = result.to_input_list()
+        for key in usage:
+            usage[key] += getattr(result.context_wrapper.usage, key)
+        if not isinstance(result.final_output, str) or not result.final_output.strip():
+            raise RuntimeError('模型未正常完成对话')
+        return result.final_output
+
+    images = await asyncio.to_thread(image_inputs, request.get('attachments', []))
+    final_text = await receive_turn([{'type': 'input_text', 'text': prompt}, *images] if images else prompt)
+    report = None
+    if request.get('creator'):
+        from creator_validation import validate_and_repair
+
+        async def repair(feedback):
+            nonlocal final_text
+            final_text = await receive_turn(feedback)
+
+        report = await validate_and_repair(Path('/output/skill.zip'), repair, emit)
     if report and not report['format_valid']:
         final_text += '\n\n已生成，需修正格式。原始文件已保留，可查看、下载或继续让 AI 修改。具体问题：' + '；'.join(report['errors'])
     emit({'type': 'result', 'text': final_text, 'metrics': {
-        'usage': getattr(final, 'usage', None), 'duration_ms': getattr(final, 'duration_ms', None),
-        'total_cost_usd': getattr(final, 'total_cost_usd', None)}})
-    input_reader.cancel()
+        'usage': usage, 'duration_ms': round((time.monotonic() - started) * 1000)}})
 
 
 if __name__ == '__main__':
     try:
         asyncio.run(main())
     except Exception as exc:
-        traceback.print_exc(file=sys.stderr)
-        emit({'type': 'error', 'message': f'{type(exc).__name__}: {str(exc)[:2000]}'})
+        try:
+            from keenrobot_sandbox_agents import error_detail
+        except ImportError:
+            def error_detail(error):
+                return str(error)
+        if not hasattr(exc, 'status_code'):
+            traceback.print_exc(file=sys.stderr)
+        emit({'type': 'error', 'message': error_detail(exc)[:2000]})
         sys.exit(1)

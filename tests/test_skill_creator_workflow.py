@@ -902,7 +902,7 @@ class CreatorWorkflowTests(unittest.IsolatedAsyncioTestCase):
             return process
         request = {'model': 'test', 'skills': [], 'creator': context, 'case_workbook_headers': []}
         with patch.object(execution, 'build_request', AsyncMock(return_value=(request, []))), \
-             patch.object(execution, 'sandbox_model_environment', return_value={'ANTHROPIC_MODEL': 'test'}), \
+             patch.object(execution, 'sandbox_model_environment', return_value={'OPENAI_MODEL': 'test'}), \
              patch.object(execution, '_remove_container', AsyncMock(return_value=cleanup_ok)), \
              patch.object(execution.asyncio, 'create_subprocess_exec', side_effect=launch):
             worker = asyncio.create_task(execution.execute_task(self.task.id))

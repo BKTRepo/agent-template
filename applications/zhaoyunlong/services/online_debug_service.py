@@ -126,6 +126,8 @@ class OnlineDebugService:
         output_dir.mkdir(mode=0o700)
         try:
             self._write_input(input_dir, payload)
+            runtime = Path(__file__).resolve().parents[3] / 'services' / 'sandbox_agents.py'
+            shutil.copyfile(runtime, input_dir / 'keenrobot_sandbox_agents.py')
             skill_dir = self.skill_dir
             if os.environ.get('DOCKER_SHARED_HOST_DIR'):
                 skill_dir = work_dir / 'skill'

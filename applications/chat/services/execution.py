@@ -622,24 +622,25 @@ async def execute_task(task_id):
         if expects_uploads and not task_upload_dir(task.id).is_dir():
             raise RuntimeError('附件已失效，请重新上传')
         request, packages = await build_request(task, conversation)
-        environment = sandbox_model_environment(task.model)
+        environment = await asyncio.to_thread(sandbox_model_environment, task.model)
         diagnostics.set_secrets(environment)
-        diagnostics.update(model=environment.get('ANTHROPIC_MODEL'),
-                           output_token_limit=environment.get('CLAUDE_CODE_MAX_OUTPUT_TOKENS'),
-                           effort=environment.get('CLAUDE_CODE_EFFORT_LEVEL'),
+        diagnostics.update(model=environment.get('OPENAI_MODEL'),
+                           output_token_limit=environment.get('AGENT_MAX_OUTPUT_TOKENS', '32000'),
                            execution_timeout_seconds=PROJECT_CONFIG.CHAT_SANDBOX_TIMEOUT_SECONDS)
         for variable, setting in (('PIP_INDEX_URL', PROJECT_CONFIG.CHAT_PIP_INDEX_URL),
                                   ('PIP_TRUSTED_HOST', PROJECT_CONFIG.CHAT_PIP_TRUSTED_HOST),
                                   ('NPM_CONFIG_REGISTRY', PROJECT_CONFIG.CHAT_NPM_REGISTRY)):
             if value := setting.strip():
                 environment[variable] = value
-        request['model'] = environment['ANTHROPIC_MODEL']
+        request['model'] = environment['OPENAI_MODEL']
         phase = 'prepare_sandbox'
         work_root = Path(PROJECT_CONFIG.OUTPUT_DATAGRAM_DIR).resolve() / 'chat_work'
         work_root.mkdir(parents=True, exist_ok=True)
         temporary = Path(tempfile.mkdtemp(prefix=f'task-{task.id}-', dir=work_root))
         input_dir, output_dir = temporary / 'input', temporary / 'output'
         input_dir.mkdir(); output_dir.mkdir()
+        runtime = Path(__file__).resolve().parents[3] / 'services' / 'sandbox_agents.py'
+        shutil.copyfile(runtime, input_dir / 'keenrobot_sandbox_agents.py')
         from .creator_service import stage_creator
         await asyncio.to_thread(stage_creator, task.runtime_context, input_dir)
         await ChatTask.filter(id=task.id, status='running').update(workspace_key=temporary.relative_to(Path(PROJECT_CONFIG.OUTPUT_DATAGRAM_DIR).resolve()).as_posix(), runtime_context=task.runtime_context)
