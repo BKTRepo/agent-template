@@ -2,6 +2,7 @@ import asyncio
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -16,6 +17,32 @@ def write_manifest(directory, **types):
     (directory / '_artifacts.json').write_text(json.dumps({
         'artifacts': [{'file_name': name, 'type': kind} for name, kind in types.items()],
     }), encoding='utf-8')
+
+
+class ChatArtifactMountPermissionTests(unittest.TestCase):
+    def test_group_can_read_a_private_shared_artifact_without_world_access(self):
+        before = SimpleNamespace(st_uid=0, st_gid=0, st_mode=0o100640, st_dev=42, st_ino=7)
+        after = SimpleNamespace(**{**vars(before), 'st_gid': execution.SANDBOX_GID})
+        self.assertFalse(execution._sandbox_can_read(before))
+
+        with TemporaryDirectory() as directory:
+            source = Path(directory) / 'report.xlsx'
+            source.write_bytes(b'report')
+            with (
+                patch.object(execution.os, 'geteuid', return_value=0),
+                patch.object(execution.os, 'fstat', side_effect=[before, after]),
+                patch.object(execution.os, 'fchown') as change_group,
+                patch.object(execution.os, 'fchmod') as change_mode,
+            ):
+                self.assertTrue(execution._grant_artifact_group_read(source, before))
+            change_group.assert_called_once()
+            self.assertEqual(change_group.call_args.args[1:], (-1, execution.SANDBOX_GID))
+            change_mode.assert_not_called()
+
+    def test_non_root_archive_ownership_is_not_changed(self):
+        info = SimpleNamespace(st_uid=1234)
+        with patch.object(execution.os, 'geteuid', return_value=0):
+            self.assertFalse(execution._grant_artifact_group_read(Path('/unused'), info))
 
 
 class ChatArtifactClassificationTests(unittest.TestCase):

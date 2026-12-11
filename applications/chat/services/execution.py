@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import socket
+import stat
 import tempfile
 import time
 import uuid
@@ -46,6 +47,9 @@ _HEARTBEAT_POLL_SECONDS = 1
 _prefix = 'CHAT_EVENT='
 _REPLY_FLUSH_INTERVAL = 0.25
 STOP_REQUESTED = '用户请求停止'
+SANDBOX_UID = 65534
+SANDBOX_GID = 65534
+SHARED_ARTIFACT_ROOT = Path('/data/chat-results')
 
 
 def sandbox_command(name, sandbox, input_dir, output_dir, environment, history_mounts=()):
@@ -55,11 +59,11 @@ def sandbox_command(name, sandbox, input_dir, output_dir, environment, history_m
                '--pids-limit', '128', '--memory', '1g', '--memory-swap', '1g', '--cpus', '1',
                '--network', os.environ.get('PLATFORM_SANDBOX_NETWORK', 'bridge'),
                '--tmpfs', '/tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777',
-               '--tmpfs', '/work:rw,exec,nosuid,nodev,size=256m,uid=65534,gid=65534,mode=0700',
+               '--tmpfs', f'/work:rw,exec,nosuid,nodev,size=256m,uid={SANDBOX_UID},gid={SANDBOX_GID},mode=0700',
                '--mount', f'type=bind,src={docker_source(sandbox)},dst=/skill,readonly',
                '--mount', f'type=bind,src={docker_source(input_dir)},dst=/input,readonly',
                '--mount', f'type=bind,src={docker_source(output_dir)},dst=/output',
-               '--workdir', '/work', '--user', '65534:65534',
+               '--workdir', '/work', '--user', f'{SANDBOX_UID}:{SANDBOX_GID}',
                '--env', 'HOME=/tmp', '--env', 'XDG_CACHE_HOME=/tmp/.cache',
                '--env', 'XDG_CONFIG_HOME=/tmp/.config', '--env', 'XDG_DATA_HOME=/tmp/.local/share',
                '--env', 'TMPDIR=/work/tmp', '--env', 'PYTHONUSERBASE=/work/python-user',
@@ -105,6 +109,34 @@ def start_task(task_id):
     worker.add_done_callback(finished)
 
 
+def _sandbox_can_read(info):
+    if info.st_uid == SANDBOX_UID:
+        return bool(info.st_mode & stat.S_IRUSR)
+    if info.st_gid == SANDBOX_GID:
+        return bool(info.st_mode & stat.S_IRGRP)
+    return bool(info.st_mode & stat.S_IROTH)
+
+
+def _grant_artifact_group_read(source, info):
+    """Allow a root-owned archived file to be read by the sandbox's group."""
+    if os.geteuid() != 0 or info.st_uid != 0:
+        return False
+    with source.open('rb') as stream:
+        fd = stream.fileno()
+        current = os.fstat(fd)
+        if (current.st_dev, current.st_ino, current.st_uid) != (info.st_dev, info.st_ino, info.st_uid):
+            return False
+        mode = stat.S_IMODE(current.st_mode)
+        writable_or_executable = stat.S_IWGRP | stat.S_IXGRP
+        if mode & writable_or_executable:
+            mode &= ~writable_or_executable
+            os.fchmod(fd, mode)
+        os.fchown(fd, -1, SANDBOX_GID)
+        if not mode & stat.S_IRGRP:
+            os.fchmod(fd, mode | stat.S_IRGRP)
+        return _sandbox_can_read(os.fstat(fd))
+
+
 async def stage_previous_artifacts(task, input_dir):
     """Prepare read-only mounts for recent artifacts in the same conversation generation."""
     rows = await ChatArtifact.filter(
@@ -117,24 +149,23 @@ async def stage_previous_artifacts(task, input_dir):
     for artifact in rows:
         try:
             source = artifact_path(artifact.storage_key)
-            if not source.is_file() or source.stat().st_size > 50 * 1024 * 1024:
+            info = source.stat()
+            if not stat.S_ISREG(info.st_mode) or info.st_size > 50 * 1024 * 1024:
                 continue
             name = Path(artifact.file_name.replace('\\', '/')).name
             if not name or name in ('.', '..'):
                 continue
-            stat = source.stat()
-            if not (stat.st_mode & 0o004 or stat.st_uid == 65534 and stat.st_mode & 0o400
-                    or stat.st_gid == 65534 and stat.st_mode & 0o040):
-                LOGGER.warning('历史产物沙箱不可读: task_id={}, artifact_id={}', task.id, artifact.id)
-                continue
             host_root = os.environ.get('DOCKER_SHARED_HOST_DIR')
             if host_root:
-                shared = Path('/data/chat-results') / source.relative_to(artifact_root())
+                shared = SHARED_ARTIFACT_ROOT / source.relative_to(artifact_root())
                 if not shared.is_file() or not shared.samefile(source):
                     raise ValueError('历史产物与共享挂载目录不一致')
-                host_source = Path(host_root) / shared.relative_to('/data')
+                host_source = docker_source(shared)
             else:
                 host_source = source
+            if not _sandbox_can_read(info) and not (host_root and _grant_artifact_group_read(source, info)):
+                LOGGER.warning('历史产物沙箱不可读: task_id={}, artifact_id={}', task.id, artifact.id)
+                continue
             suffix = Path(name).suffix
             if not re.fullmatch(r'\.[a-zA-Z0-9]{1,16}', suffix):
                 suffix = ''

@@ -34,6 +34,8 @@ CHAT_DEFAULT_MODEL=deepseek
 
 生成的产物保存到 `applications/chat/chat_results/conversations/{conversation_id}/{generation}/{task_id}/`，服务进程需要对该目录有写入权限。产物文件不提交到 Git。
 
+同一会话继续修改历史产物时，旧文件从 `/input/previous-artifacts/` 只读挂载。在共享目录部署下，后端确认两条路径指向同一份已归档文件后，会为本来不可读的 root 归档文件授予沙箱组 `65534` 的读取权限。新文件仍写入本轮的 `/output`。
+
 ## 技能执行与依赖源
 
 每次对话执行使用一次性 Docker 容器。运行用户为 `65534`，根文件系统、会话输入和已发布技能资源为只读，容器使用独立的临时工作目录 `/work`，将最终交付文件写入本次任务专用的 `/output`。容器受 CPU、内存、进程数和执行时限约束。`CHAT_SANDBOX_TIMEOUT_SECONDS` 默认为 7200 秒（2 小时）。任务结束后清理容器和临时文件。
