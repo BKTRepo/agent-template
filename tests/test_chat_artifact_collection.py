@@ -208,6 +208,8 @@ class ChatGeneratedArtifactTests(unittest.IsolatedAsyncioTestCase):
                 await execution.execute_task(task.id)
             await task.refresh_from_db()
             self.assertEqual(task.status, 'success', task.error)
+            await message.refresh_from_db()
+            self.assertTrue(message.unread)
             artifacts = {artifact.file_name: artifact for artifact in
                          await execution.ChatArtifact.filter(task_id=task.id)}
             self.assertEqual({name: artifact.artifact_type for name, artifact in artifacts.items()},

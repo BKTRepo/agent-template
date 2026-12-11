@@ -289,13 +289,13 @@ async def _event_lines(reader, flush_response, next_flush):
 
 async def _read_events(process, task, assistant_id, skill_ids, user_id, input_dir=None, task_timeout=None, diagnostics=None):
     result, response, flushed_response, last_flush = None, '', '', 0.0
+    assistant_message = ChatMessage.filter(id=assistant_id)
 
     async def flush_response():
         nonlocal flushed_response, last_flush
         if response == flushed_response:
             return
         snapshot = response
-        first_flush = not flushed_response
         written = False
         async with in_transaction() as conn:
             current = await ChatConversation.filter(id=task.conversation_id).using_db(conn).select_for_update().first()
@@ -303,8 +303,6 @@ async def _read_events(process, task, assistant_id, skill_ids, user_id, input_di
             if current and not current.state and current.generation == task.generation and active:
                 await write_history_events(user_id, task.conversation_id, [
                     {'type': 'message_content', 'generation': task.generation, 'message_id': assistant_id, 'content': snapshot}])
-                if first_flush:
-                    await ChatMessage.filter(id=assistant_id).using_db(conn).update(unread=True)
                 written = True
         if written:
             schedule_history(user_id, task.conversation_id)
@@ -364,6 +362,7 @@ async def _read_events(process, task, assistant_id, skill_ids, user_id, input_di
                     if task_timeout:
                         task_timeout.reschedule(None)
                     try:
+                        await assistant_message.update(unread=True)
                         async with asyncio.timeout(clarification.WAIT_SECONDS):
                             while True:
                                 if process.returncode is not None or not await ChatTask.filter(id=task.id, status='running').exists():
@@ -377,9 +376,12 @@ async def _read_events(process, task, assistant_id, skill_ids, user_id, input_di
                     except TimeoutError:
                         raise RuntimeError('等待澄清回答超时，请重新发起任务') from None
                     finally:
-                        await clarification.clear(task.id)
-                        if task_timeout and remaining is not None:
-                            task_timeout.reschedule(loop.time() + remaining)
+                        try:
+                            await clarification.clear(task.id)
+                        finally:
+                            if task_timeout and remaining is not None:
+                                task_timeout.reschedule(loop.time() + remaining)
+                            await assistant_message.update(unread=False)
                 elif event.get('type') == 'question':
                     from .user_questions import create_question, wait_answer
                     if not isinstance(event.get('id'), str) or len(event['id']) > 128:
@@ -395,6 +397,7 @@ async def _read_events(process, task, assistant_id, skill_ids, user_id, input_di
                     finally:
                         if task_timeout and remaining is not None:
                             task_timeout.reschedule(loop.time() + remaining)
+                        await assistant_message.update(unread=False)
                 elif event.get('type') == 'question_ack':
                     from .user_questions import acknowledge_answer
                     await acknowledge_answer(task.id, event.get('id'))

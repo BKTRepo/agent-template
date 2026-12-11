@@ -10,6 +10,7 @@ from applications.chat.models.chat_model import ChatConversation, ChatMessage, C
 from applications.chat.models.creator_model import ChatUserQuestion
 from applications.chat.schemas.creator_schema import QuestionAnswer
 from applications.chat.services import clarification, execution, user_questions
+from applications.chat.services.chat_service import conversation_data
 from applications.chat.services.history_files import history_store, write_history_events
 
 
@@ -83,14 +84,14 @@ class ChatStreamFlushTests(unittest.IsolatedAsyncioTestCase):
             self.reader.feed_data(('CHAT_EVENT=' + json.dumps(event, ensure_ascii=False) + '\n').encode())
 
     async def test_legacy_clarification_flushes_full_prefix_before_wait_and_resumes(self):
-        published, answer = asyncio.Event(), None
+        waiting, answer = asyncio.Event(), None
         question_text = '以什么形式交付？'
 
         async def publish(*_):
             self.assertEqual(self.saved(), '我来先确认交付方式。')
-            published.set()
 
         async def read_answer(_):
+            waiting.set()
             return answer
 
         with patch.object(clarification, 'publish', side_effect=publish), \
@@ -100,14 +101,16 @@ class ChatStreamFlushTests(unittest.IsolatedAsyncioTestCase):
             self.feed({'type': 'delta', 'text': '我来'}, {'type': 'delta', 'text': '先确认交付方式。'},
                 {'type': 'clarification', 'call_id': 'a' * 32,
                  'questions': [{'question': question_text, 'options': [{'label': 'XLSX'}]}]})
-            await asyncio.wait_for(published.wait(), 3)
+            await asyncio.wait_for(waiting.wait(), 3)
             self.assertFalse(worker.done())
+            self.assertEqual((await conversation_data(self.conversation))['unread_count'], 1)
             answer = {question_text: 'XLSX'}
             await asyncio.wait_for(self.answer_sent.wait(), 3)
             self.feed({'type': 'delta', 'text': '明白了。'}, {'type': 'result', 'text': '完成'})
             self.reader.feed_eof()
             self.assertEqual(await asyncio.wait_for(worker, 3), '完成')
             self.assertEqual(self.saved(), '我来先确认交付方式。明白了。')
+            self.assertEqual((await conversation_data(self.conversation))['unread_count'], 0)
             self.assertEqual(json.loads(self.process.stdin.write.call_args.args[0])['answers'], answer)
             clear.assert_awaited_once_with(self.task.id)
 
@@ -133,6 +136,7 @@ class ChatStreamFlushTests(unittest.IsolatedAsyncioTestCase):
                     {'question': '输入材料？', 'options': [{'label': '需求文档'}]}]})
             await asyncio.wait_for(published.wait(), 3)
             self.assertEqual((await ChatTask.get(id=self.task.id)).status, 'waiting_input')
+            self.assertEqual((await conversation_data(self.conversation))['unread_count'], 1)
             await user_questions.submit_answer(QuestionAnswer(question_id=question.id, answers={'输入材料？': '需求文档'}), self.user)
             await asyncio.wait_for(self.answer_sent.wait(), 3)
             self.feed({'type': 'question_ack', 'id': 'creator-question'}, {'type': 'delta', 'text': '继续生成。'},
@@ -142,6 +146,7 @@ class ChatStreamFlushTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.saved(), '用户需要先补充输入材料。继续生成。')
             self.assertEqual((await ChatTask.get(id=self.task.id)).status, 'running')
             self.assertEqual((await ChatUserQuestion.get(id=question.id)).status, 'delivered')
+            self.assertEqual((await conversation_data(self.conversation))['unread_count'], 0)
 
     async def test_quiet_stream_flushes_without_another_delta_or_cancelling_read(self):
         worker = self.start()
@@ -149,6 +154,7 @@ class ChatStreamFlushTests(unittest.IsolatedAsyncioTestCase):
         await self.until_saved('我来')
         self.feed({'type': 'delta', 'text': '先读取附件。'})
         await self.until_saved('我来先读取附件。')
+        self.assertEqual((await conversation_data(self.conversation))['unread_count'], 0)
         self.assertFalse(worker.done())
         self.assertEqual(self.cancelled_reads, 0)
         self.assertEqual(self.read_calls, 3)

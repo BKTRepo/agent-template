@@ -5,7 +5,7 @@ from datetime import timedelta
 from tortoise.timezone import now
 from fastapi import HTTPException
 from tortoise.transactions import in_transaction
-from applications.chat.models.chat_model import ChatConversation, ChatTask
+from applications.chat.models.chat_model import ChatConversation, ChatMessage, ChatTask
 from applications.chat.models.creator_model import ChatUserQuestion
 from configure import PROJECT_CONFIG
 
@@ -61,13 +61,15 @@ async def create_question(task, user_id, tool_use_id, questions):
         conversation = await ChatConversation.get(id=current.conversation_id).using_db(db)
         if current.status not in ['running', 'waiting_input'] or conversation.state or conversation.generation != current.generation:
             raise HTTPException(409, '任务已结束，不能继续提问')
-        row, _ = await ChatUserQuestion.get_or_create(task_id=task.id, tool_use_id=tool_use_id, using_db=db,
+        row, created = await ChatUserQuestion.get_or_create(task_id=task.id, tool_use_id=tool_use_id, using_db=db,
             defaults={'user_id': user_id, 'questions': questions, 'execution_epoch': current.execution_epoch,
                       'expires_at': now() + timedelta(seconds=PROJECT_CONFIG.CHAT_QUESTION_WAIT_SECONDS)})
         if row.questions != questions:
             raise HTTPException(409, '问题标识冲突')
         if row.status == 'pending':
             await ChatTask.filter(id=task.id, status='running').using_db(db).update(status='waiting_input', waiting_since=now())
+            if created and current.assistant_message_id is not None:
+                await ChatMessage.filter(id=current.assistant_message_id).using_db(db).update(unread=True)
     return row
 
 
