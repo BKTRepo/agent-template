@@ -206,6 +206,11 @@ async def main():
               '\n\n相关知识库资料：\n' + request.get('knowledge', '') +
               '\n\n本次任务上传的附件（路径为容器内只读文件；按需读取）：\n' +
               json.dumps(request.get('attachments', []), ensure_ascii=False) +
+              '\n\n本会话此前上传的原始附件（按任务编号和文件名区分；available 路径只读）：\n' +
+              json.dumps(request.get('previous_attachments', []), ensure_ascii=False) +
+              '\n同一文件有多个版本时使用用户指定的版本；未指定时优先使用本轮上传，否则使用最近的同名历史附件。'
+              '修改产物或核对要求需要依据原文时，请先读取相关原始附件。'
+              '若所需原文在本轮和历史附件中均无法读取，请明确指出缺少的文件并提示用户重新上传。' +
               '\n\n本会话此前成功生成的产物（只读；请根据文件名和任务编号选择；需修改时先读取并将修改后的文件写入 /output）：\n' +
               json.dumps(request.get('previous_artifacts', []), ensure_ascii=False) +
               '\n历史消息中提及的 /output 和 /work 路径属于旧任务，不能直接访问；请使用上述当前路径。' +

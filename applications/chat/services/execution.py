@@ -2,6 +2,7 @@
 import asyncio
 from collections import Counter
 from contextlib import aclosing
+import csv
 import io
 import json
 import os
@@ -23,7 +24,9 @@ from tortoise.exceptions import DBConnectionError, OperationalError
 
 from applications.chat.models.chat_model import ChatArtifact, ChatConversation, ChatMessage, ChatSkillCall, ChatTask
 from applications.chat.services.artifacts import artifact_path, artifact_root
-from applications.chat.services.attachments import stage_attachments, task_upload_dir, retain_task_uploads
+from applications.chat.services.attachments import (
+    retain_task_uploads, stage_attachments, stage_previous_attachments, task_upload_dir,
+)
 from applications.chat.services.history_files import history_store, schedule_history, sync_history, write_history_events
 from applications.conversation.exceptions import ConversationBusinessError
 from applications.conversation.services.artifact_workbook import STANDARD_CASE_HEADER, read_workbook
@@ -65,9 +68,9 @@ def sandbox_command(name, sandbox, input_dir, output_dir, environment, history_m
     for key in environment:
         command += ['--env', key]
     for source, destination in history_mounts:
-        if ',' in str(source) or ',' in destination:
-            raise ValueError('历史产物挂载路径不能包含逗号')
-        command += ['--mount', f'type=bind,src={source},dst={destination},readonly']
+        mount = io.StringIO()
+        csv.writer(mount).writerow(('type=bind', f'src={source}', f'dst={destination}', 'readonly'))
+        command += ['--mount', mount.getvalue().removesuffix('\r\n')]
     return command + [os.environ.get('ZHAOYUNLONG_SANDBOX_IMAGE', 'test-case-sandbox:local'),
                       'python', '/skill/run.py']
 
@@ -710,9 +713,12 @@ async def execute_task(task_id):
         request['previous_artifacts'], history_mounts = await stage_previous_artifacts(task, input_dir)
         from applications.chat.services.page_context import request_snapshots
         snapshot_events = await asyncio.to_thread(history_store().read, conversation.user_id, conversation.id)
-        expected = request_snapshots(snapshot_events, task.generation).get(task.id, {}).get('attachments', [])
+        snapshots = request_snapshots(snapshot_events, task.generation)
+        expected = snapshots.get(task.id, {}).get('attachments', [])
         if Counter(entry['file_name'] for entry in request['attachments']) != Counter(expected):
             raise RuntimeError('附件已失效，请重新上传')
+        request['previous_attachments'], attachment_mounts = await stage_previous_attachments(task, input_dir, snapshots)
+        history_mounts.extend(attachment_mounts)
         (input_dir / 'request.json').write_text(json.dumps(request, ensure_ascii=False), encoding='utf-8')
         diagnostics.append('request.json', json.dumps(request, ensure_ascii=False, default=str))
         diagnostics.update(workspace_key=temporary.relative_to(Path(PROJECT_CONFIG.OUTPUT_DATAGRAM_DIR).resolve()).as_posix())
