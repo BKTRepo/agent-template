@@ -1,4 +1,4 @@
-"""悬浮窗和在线调试共用的 New API 连接与模型目录。"""
+"""悬浮窗和在线调试共用的 CCR 连接与模型目录。"""
 import json
 import os
 import re
@@ -25,15 +25,15 @@ def _values():
 def _base_url(value):
     base = value.rstrip('/')
     if not base.startswith(('http://', 'https://')):
-        raise RuntimeError('请配置 New API HTTP(S) 网关地址')
+        raise RuntimeError('请配置 CCR HTTP(S) 网关地址')
     return base if base.endswith('/v1') else base + '/v1'
 
 
 def _connection(value):
-    base = _base_url(value('NEW_API_BASE_URL'))
-    key = value('NEW_API_API_KEY')
+    base = _base_url(value('CHAT_CCR_BASE_URL'))
+    key = value('CHAT_CCR_API_KEY')
     if not key:
-        raise RuntimeError('请配置 New API 应用访问密钥 NEW_API_API_KEY')
+        raise RuntimeError('请配置 CCR 应用访问密钥 CHAT_CCR_API_KEY')
     return base, key
 
 
@@ -61,7 +61,7 @@ def _proxy_models(base, key):
                 and row['id'].strip() == row['id']
             ))
         except (httpx.HTTPError, ValueError) as exc:
-            raise RuntimeError('获取 New API 模型列表失败，请检查网关和应用密钥') from exc
+            raise RuntimeError('获取 CCR 模型列表失败，请检查网关和应用密钥') from exc
         _cache.clear()
         _cache[identity] = (time.monotonic() + 30, ids)
         return ids
@@ -111,7 +111,7 @@ def default_model():
     value = _values()
     rows = _registry(value, *_connection(value))
     if not rows:
-        raise RuntimeError('New API 没有可用模型')
+        raise RuntimeError('CCR 没有可用模型')
     model = value('CHAT_DEFAULT_MODEL') or rows[0]['id']
     if model not in {row['id'] for row in rows}:
         raise RuntimeError('CHAT_DEFAULT_MODEL 不是支持的模型标识')
@@ -123,7 +123,7 @@ def model_environment(model):
     base, key = _connection(value)
     row = next((row for row in _registry(value, base, key) if row['id'] == model), None)
     if not row:
-        raise RuntimeError('所选模型不在 New API 模型列表中，请重新选择')
+        raise RuntimeError('所选模型不在 CCR 模型列表中，请重新选择')
     result = {'OPENAI_BASE_URL': base, 'OPENAI_API_KEY': key, 'OPENAI_MODEL': row['model_name']}
     result.update({name: value(name) for name in _OPTIONAL_ENV if value(name)})
     if model in {entry.strip() for entry in value('CHAT_VISION_MODEL_IDS').split(',')}:
@@ -133,7 +133,7 @@ def model_environment(model):
 
 def sandbox_model_environment(model):
     environment = model_environment(model)
-    sandbox_url = _values()('NEW_API_SANDBOX_BASE_URL')
+    sandbox_url = _values()('CHAT_CCR_SANDBOX_BASE_URL')
     if sandbox_url:
         environment['OPENAI_BASE_URL'] = _base_url(sandbox_url)
     return environment

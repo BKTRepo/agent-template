@@ -48,28 +48,30 @@ x-backend: &backend
       target: /data
 
 services:
-  new-api:
-    image: ${NEW_API_IMAGE:-calciumion/new-api:v1.0.0-rc.52}
+  ccr:
+    image: ${CCR_IMAGE:-keenrobot-ccr:3.1.3-20261119}
     pull_policy: never
     init: true
     restart: unless-stopped
     environment:
-      TZ: Asia/Shanghai
-      SESSION_SECRET: ${NEW_API_SESSION_SECRET:-}
-      SQL_DSN: ${NEW_API_SQL_DSN:-}
-      STREAMING_TIMEOUT: ${NEW_API_STREAMING_TIMEOUT:-600}
-      FORCE_STREAM_OPTION: "false"
+      CCR_UPSTREAM_OPENAI_BASE_URL: ${INTRANET_OPENAI_BASE_URL:-http://10.240.192.142:30003/v1}
+      CCR_UPSTREAM_MODEL: ${INTRANET_CHAT_MODEL:-deepseek-v4-flash-local-thinkl}
+      CCR_UPSTREAM_API_KEY: ${INTRANET_MODEL_API_KEY}
+      CCR_PLATFORM_API_KEY: ${CHAT_CCR_API_KEY:?Set CHAT_CCR_API_KEY}
+      CCR_WEB_AUTH_TOKEN: ${CCR_WEB_AUTH_TOKEN:?Set CCR_WEB_AUTH_TOKEN}
+      CCR_REQUEST_LOGS_ENABLED: ${CCR_REQUEST_LOGS_ENABLED:-true}
     ports:
-      - "${NEW_API_BIND_ADDRESS:-127.0.0.1}:${NEW_API_PORT:-4001}:3000"
+      - "${CCR_WEB_BIND_ADDRESS:-0.0.0.0}:${CCR_WEB_PORT:-3458}:3458"
     volumes:
-      - "${DATABASE_DATA_ROOT:-/zdhgj/keenrobo}/new-api:/data"
+      - "${DATABASE_DATA_ROOT:-/zdhgj/keenrobo}/ccr:/data"
+      - "${DATABASE_DATA_ROOT:-/zdhgj/keenrobo}/ccr/.claude-code-router/app-data:/data/.claude-code-router/app-data"
     networks: [default, sandbox]
     healthcheck:
-      test: ["CMD", "wget", "-q", "-T", "3", "-O", "/dev/null", "http://127.0.0.1:3000/api/status"]
+      test: ["CMD", "node", "-e", "Promise.all(['http://127.0.0.1:3458/', 'http://127.0.0.1:3456/health'].map(url => fetch(url))).then(results => process.exit(results.every(result => result.ok) ? 0 : 1)).catch(() => process.exit(1))"]
       interval: 5s
       timeout: 5s
-      start_period: 30s
-      retries: 20
+      start_period: 15s
+      retries: 12
 
   document-preview:
     image: gotenberg/gotenberg:9.0.0-libreoffice
@@ -196,7 +198,7 @@ services:
       redis: {condition: service_healthy}
       milvus: {condition: service_healthy}
       document-preview: {condition: service_healthy}
-      new-api: {condition: service_healthy}
+      ccr: {condition: service_healthy}
     hostname: ${COMPOSE_PROJECT_NAME:-keenrobot-platform}-backend
     environment:
       <<: *backend-environment
@@ -205,9 +207,9 @@ services:
       ZHAOYUNLONG_SANDBOX_IMAGE: ${PLATFORM_IMAGE:-keenrobot-platform:uat-bundled}
       KNOWLEDGE_SEARCH_URL: ${KNOWLEDGE_SEARCH_URL:-http://backend:8519/skills/knowledge/search}
       DOCUMENT_PREVIEW_CONVERTER_URL: ${DOCUMENT_PREVIEW_CONVERTER_URL:-http://document-preview:3000}
-      NEW_API_BASE_URL: http://new-api:3000/v1
-      NEW_API_SANDBOX_BASE_URL: http://new-api:3000/v1
-      NEW_API_API_KEY: ${NEW_API_API_KEY:-}
+      CHAT_CCR_BASE_URL: http://ccr:3456/v1
+      CHAT_CCR_SANDBOX_BASE_URL: http://ccr:3456/v1
+      CHAT_CCR_API_KEY: ${CHAT_CCR_API_KEY}
     volumes:
       - *chroma-data
       - type: bind

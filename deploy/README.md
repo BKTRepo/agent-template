@@ -1,6 +1,6 @@
 # 智能测试平台 UAT 离线部署
 
-交付包适用于 Linux amd64。完整离线部署需要前后端应用、New API、MySQL 8.0、Redis 7.4、Milvus 2.6.4、etcd、MinIO 和 Gotenberg/LibreOffice 镜像。etcd 和 MinIO 分别提供 Milvus 的元数据和对象存储。
+交付包适用于 Linux amd64。完整离线部署需要前后端应用、CCR、MySQL 8.0、Redis 7.4、Milvus 2.6.4、etcd、MinIO 和 Gotenberg/LibreOffice 镜像。etcd 和 MinIO 分别提供 Milvus 的元数据和对象存储。
 
 在安装了 Docker Engine 和 Compose v2 的主机上进入交付目录：
 
@@ -11,16 +11,10 @@ test -f .env || cp .env.example .env
 chmod 600 .env
 ```
 
-用模板部署时，填写 `INTRANET_MODEL_API_KEY`，并用 `openssl rand -hex 32` 为各服务生成独立密钥和密码，包括 `NEW_API_SESSION_SECRET`。按需设置 `VLM_API_BASE`、`VLM_API_KEY` 和 `VLM_MODEL` 以启用图片模型。正式应用目录启用时，将 `APPLICATION_CATALOG_MODE` 改为 `remote` 并填写地址。
+用模板部署时，填写 `INTRANET_MODEL_API_KEY`，并用 `openssl rand -hex 32` 为各服务生成独立密钥和密码，包括 `CHAT_CCR_API_KEY` 和 `CCR_WEB_AUTH_TOKEN`。按需设置 `VLM_API_BASE`、`VLM_API_KEY` 和 `VLM_MODEL` 以启用图片模型。正式应用目录启用时，将 `APPLICATION_CATALOG_MODE` 改为 `remote` 并填写地址。
 
 ```sh
 docker compose config --quiet
-docker compose up -d new-api
-```
-
-按下文在 New API 管理页面初始化管理员、添加渠道和模型，再将为平台生成的调用令牌填入 `.env` 的 `NEW_API_API_KEY`。
-
-```sh
 docker compose up -d
 docker compose ps -a
 ```
@@ -43,16 +37,13 @@ docker compose ps -a
 
 Word（DOCX）转 PDF 服务随 Compose 启动，默认地址为 `http://document-preview:3000`，仅后端可从 Compose 内部网络访问。产出物中的 DOCX 段落编辑、XLSX 预览和单元格编辑、文本与代码编辑，以及 PDF.js 预览脚本和资源已随应用镜像提供，浏览器无需访问外部 CDN。
 
-## New API 模型网关
+## CCR 模型网关
 
-悬浮对话和在线调试容器使用 OpenAI Agents SDK，通过 `http://new-api:3000/v1` 访问 New API。离线包需包含 `calciumion/new-api:v1.0.0-rc.52`，可用 `docker save -o keenrobot-model-proxy.tar calciumion/new-api:v1.0.0-rc.52` 单独导出。首轮启动的管理页位于部署机 `http://127.0.0.1:4001`，远程可通过 SSH 端口转发访问。
+悬浮对话和在线调试容器都使用 OpenAI Agents SDK，通过 CCR 的 `http://ccr:3456/v1/chat/completions` 调用模型，并从 `/v1/models` 获取模型列表。离线包需包含 `keenrobot-ccr:3.1.3-20261119`。如需使用其他已导入的 CCR 镜像，设置部署 `.env` 中的 `CCR_IMAGE`。
 
-1. 在首次启动页面创建管理员并登录。
-2. 在「渠道」添加供应商，填写上游地址和 API Key。用「获取模型」拉取模型列表，勾选需要的模型并保存。注意渠道的上游地址需按所选渠道类型填写，使用自动拼接 `/v1/chat/completions` 的 OpenAI 兼容渠道时填写服务根地址。
-3. 在「令牌」新建供平台调用的令牌，使其分组能访问上述渠道，并将令牌填入 `NEW_API_API_KEY`。上游 API Key 由渠道配置管理。
-4. 需要故障转移时，将备用渠道加入同一公开模型和分组，必要时配置模型映射。设置主、备渠道优先级，并在「请求策略」中设定重试次数和可重试状态码。
+管理页默认地址为 `http://部署机内网IP:3458/?ccr_web_token=<CCR_WEB_AUTH_TOKEN>`。在管理页配置供应商、模型和故障转移，并查看请求日志。应用连接用的 Bearer API 密钥通过 `CHAT_CCR_API_KEY` 配置，需与 CCR 中为平台设置的密钥匹配。
 
-单机默认用内置 SQLite，数据位于宿主机 `${DATABASE_DATA_ROOT}/new-api`。需要外部数据库时，可通过 `NEW_API_SQL_DSN` 接入独立 MySQL 库。历史会话保存的模型 ID 如果与渠道对外发布的 ID 不同，可用 `CHAT_MODEL_REGISTRY` 配置映射。配置方法见 [悬浮对话台模型配置](../applications/chat/README.md#模型配置)。
+CCR 初次启动时使用 `INTRANET_OPENAI_BASE_URL`、`INTRANET_CHAT_MODEL` 和 `INTRANET_MODEL_API_KEY` 建立默认路由。后续保存在 `${DATABASE_DATA_ROOT}/ccr` 的供应商、路由等配置会继续使用。历史会话的模型 ID 若与 CCR 发布的 ID 不同，可用 `CHAT_MODEL_REGISTRY` 配置映射。配置方法见 [悬浮对话台模型配置](../applications/chat/README.md#模型配置)。
 
 本版技能描述保存取消 1024 字符限制。已有数据库先执行 `docs/migrations/20261119-skill-description-longtext.sql`，将 `keenrobot_skill_forms.description` 扩展为 LONGTEXT。脚本可重复执行，原描述保留。资源使用说明在新建、保存和调试提交时必填。
 
@@ -64,4 +55,4 @@ Word（DOCX）转 PDF 服务随 Compose 启动，默认地址为 `http://documen
 docker compose up -d --no-deps backend web knowledge-parse knowledge-delete scheduler
 ```
 
-新启动的 Skill 沙箱也使用该应用镜像标签。首次更换模型网关时，请先按上文启动 New API 并配置渠道和平台令牌，再切换应用镜像。
+新启动的 Skill 沙箱也使用该应用镜像标签。从其他网关迁回 CCR 时，先更新部署配置、确认平台 API 密钥，再运行 `docker compose up -d ccr`。随后按上面的命令重建应用容器。

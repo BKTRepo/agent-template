@@ -29,7 +29,7 @@ def openai_client():
     base = os.environ.get('OPENAI_BASE_URL', '').strip()
     key = os.environ.get('OPENAI_API_KEY', '').strip()
     if not base or not key:
-        raise RuntimeError('缺少 New API 网关地址或访问密钥')
+        raise RuntimeError('缺少 CCR 网关地址或访问密钥')
     set_tracing_disabled(True)
     timeout = httpx.Timeout(positive_setting('AGENT_MODEL_READ_TIMEOUT_SECONDS', 900, float),
                             connect=10, write=60, pool=10)

@@ -20,7 +20,7 @@ applications/zhaoyunlong/sandbox_results/
 
 ## 模型网关
 
-在线调试使用 OpenAI Agents SDK，与悬浮对话台共用项目 `.env` 中的 New API 配置。优先选择健康缓存中响应最快的模型，暂时没有有效探测结果时优先使用 `CHAT_DEFAULT_MODEL`。调试按现有接口轮询状态，所选模型需要支持工具调用。配置详见 [悬浮对话台模型配置](../../chat/README.md#模型配置)。
+在线调试使用 OpenAI Agents SDK，与悬浮对话台共用项目 `.env` 中的 CCR 配置。优先选择健康缓存中响应最快的模型，暂时没有有效探测结果时优先使用 `CHAT_DEFAULT_MODEL`。调试按现有接口轮询状态，所选模型需要支持工具调用。配置详见 [悬浮对话台模型配置](../../chat/README.md#模型配置)。
 
 ## 接口
 

@@ -79,7 +79,7 @@ async def call_agent(prompt: str) -> tuple[str, dict[str, Any]]:
 
     model = os.environ.get('OPENAI_MODEL', '').strip()
     if not model:
-        raise DebugExecutionError('缺少 New API 模型名')
+        raise DebugExecutionError('缺少 CCR 模型名')
     start = time.monotonic()
     max_turns = positive_setting('AGENT_MAX_TURNS', 100)
     knowledge_required = bool(os.environ.get('KNOWLEDGE_RUN_TOKEN'))

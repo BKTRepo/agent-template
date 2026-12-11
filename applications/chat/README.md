@@ -8,9 +8,9 @@ UAT 同时保留原知识库问答 `/chat/stream`、`/chat/resume-query`、`/cha
 
 ## 模型配置
 
-悬浮对话台与开发者中心在线调试沙箱共用 New API。`.env` 的 `NEW_API_BASE_URL` 填 OpenAI 兼容基础地址，例如 `http://127.0.0.1:4001/v1`，`NEW_API_API_KEY` 填在 New API 管理页为平台生成的调用令牌。沙箱容器使用 `NEW_API_SANDBOX_BASE_URL`，留空时复用后端地址。Docker Desktop 本地联调可用 `http://host.docker.internal:4001/v1` 访问宿主机代理。Compose 部署时两个地址均使用 `http://new-api:3000/v1`，令牌由部署 `.env` 注入。
+悬浮对话台与开发者中心在线调试沙箱共用 CCR。`.env` 的 `CHAT_CCR_BASE_URL` 填 OpenAI 兼容基础地址，例如 `http://127.0.0.1:3460/v1`，`CHAT_CCR_API_KEY` 填 CCR 网关的 Bearer API 密钥。沙箱容器使用 `CHAT_CCR_SANDBOX_BASE_URL`，留空时复用后端地址。Docker Desktop 本地联调可用 `http://host.docker.internal:3460/v1` 访问宿主机代理。Compose 部署时两个地址均使用 `http://ccr:3456/v1`，令牌由部署 `.env` 注入。
 
-模型列表默认通过 `/v1/models` 动态读取，进程内缓存 30 秒。列表反映 New API 中该令牌可用的渠道模型。也可以设置 `CHAT_MODEL_REGISTRY`，为平台保留旧模型 ID 并映射到网关对外发布的别名。
+模型列表默认通过 `/v1/models` 动态读取，进程内缓存 30 秒。列表反映 CCR 对该密钥公开的模型。也可以设置 `CHAT_MODEL_REGISTRY`，为平台保留旧模型 ID 并映射到网关对外发布的别名。
 
 ```dotenv
 CHAT_MODEL_REGISTRY='[{"id":"deepseek","name":"DeepSeek","proxy_model":"deepseek-flash"}]'
@@ -21,7 +21,7 @@ CHAT_DEFAULT_MODEL=deepseek
 
 在 `CHAT_VISION_MODEL_IDS` 中用英文逗号列出支持图片输入的平台模型 ID，悬浮窗会把本轮 PNG、JPEG 附件随请求发给相应模型。
 
-`AGENT_MODEL_READ_TIMEOUT_SECONDS` 控制沙箱向代理读取响应时的网络等待，默认 900 秒。Compose 用 `NEW_API_STREAMING_TIMEOUT` 设置 New API 的流式超时，默认 600 秒。`AGENT_MAX_OUTPUT_TOKENS` 控制单次模型响应的输出 token 上限，默认 32000。任务整体时限由各自沙箱的配置控制。所选模型须支持工具调用，悬浮窗还需支持流式响应。
+`AGENT_MODEL_READ_TIMEOUT_SECONDS` 控制沙箱向代理读取响应时的网络等待，默认 900 秒。`AGENT_MAX_OUTPUT_TOKENS` 控制单次模型响应的输出 token 上限，默认 32000。任务整体时限由各自沙箱的配置控制。所选模型须支持工具调用，悬浮窗还需支持流式响应。
 
 模型健康状态通过项目 Redis 配置共享，正常状态默认缓存 60 秒，异常状态默认缓存 30 秒，分别由 `CHAT_MODEL_HEALTH_TTL_SECONDS` 和 `CHAT_MODEL_HEALTH_FAILURE_TTL_SECONDS` 配置。首次请求没有结果时立即返回 `checking`，缓存过期时返回带 `stale: true` 的上次结果；两种情况均由后台探测更新，前端可在 `refreshing: true` 时稍后重新查询。`checked_at` 是实际检测时间，UTC ISO 8601 格式。Redis 不可用时降级为进程内缓存，此时多进程之间不共享结果。模型网关地址、实际模型名或凭证变更会使用新的缓存键。
 
