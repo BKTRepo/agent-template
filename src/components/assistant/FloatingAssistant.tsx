@@ -194,6 +194,7 @@ export default function FloatingAssistant({ contextLabel = '当前页面', conte
   useEffect(() => {
     const update = () => {
       const dialogs = Array.from(document.querySelectorAll<HTMLDialogElement>('dialog[open]:not(.assistant-owned-dialog):not(.artifact-case-drawer):not(.ordinary-artifact-drawer)'))
+        .filter(dialog => !dialog.closest('.assistant-float'))
       setPortalTarget(dialogs.at(-1))
     }
     update(); const observer = new MutationObserver(update)
