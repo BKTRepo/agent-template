@@ -1,5 +1,5 @@
 import { ConversationIdentifier, FailureReason, TaskIdentifier } from './ReplyDiagnostics'
-import { applyTaskReply } from '@/lib/assistantReply'
+import { applyTaskReply, mergeConversationHistory, mergePolledTasks, wouldReopenSuccessfulTask } from '@/lib/assistantReply'
 import MessageTime from './MessageTime'
 import ReplyText from './ReplyText'
 import CreatorOutput from './CreatorOutput'
@@ -112,6 +112,7 @@ export default function FloatingAssistant({ contextLabel = '当前页面', conte
   const artifactListClose = useRef<HTMLButtonElement>(null)
   const [runningTasks, setRunningTasks] = useState<Record<number, ActiveTask>>({}), [taskRows, setTaskRows] = useState<TaskRow[]>([]), [error, setError] = useState(''), [notice, setNotice] = useState(''), [loading, setLoading] = useState(false)
   const [clarifications, setClarifications] = useState<Record<number, ChatTask['clarification']>>({})
+  const successfulTasks = useRef(new Set<number>())
   const answeredClarifications = useRef(new Set<string>())
   const clarificationVersions = useRef<Record<number, string>>({})
   const conversationLoadVersion = useRef(0)
@@ -210,7 +211,7 @@ export default function FloatingAssistant({ contextLabel = '当前页面', conte
       try {
         const [history, tasks] = await Promise.all([listChatConversations(), listChatTasks()])
         if (disposed) return
-        setSessions(history.items); setTaskRows(tasks)
+        setSessions(history.items); setTaskRows(previous => mergePolledTasks(previous, tasks))
         for (const row of tasks) {
           applyTask(row.conversationId, String(row.messageId), row)
           if (open && row.conversationId === activeId && history.items.find(item => item.id === activeId)?.unreadCount) {
@@ -254,7 +255,7 @@ export default function FloatingAssistant({ contextLabel = '当前页面', conte
       if (!isCurrent()) return
       const durations = new Map(taskRows.map(item => [String(item.messageId), item.durationMs]))
       const messagesWithDurations = history.map(item => ({ ...item, durationMs: durations.get(item.id) }))
-      patchSession({ ...conversation, unreadCount: 0 }); setActiveId(conversationId); setSkillIds(conversation.skills.map(String)); setModel(conversation.model); setMessages(current => ({ ...current, [conversationId]: messagesWithDurations })); setFiles([]); setText(''); setResendSource(undefined)
+      patchSession({ ...conversation, unreadCount: 0 }); setActiveId(conversationId); setSkillIds(conversation.skills.map(String)); setModel(conversation.model); setMessages(current => ({ ...current, [conversationId]: mergeConversationHistory(current[conversationId] ?? [], messagesWithDurations) })); setFiles([]); setText(''); setResendSource(undefined)
       const [skillDetails, knowledgeDetails] = await Promise.all([Promise.all(conversation.skills.map(id => getCatalogSkill(String(id)).catch(() => undefined))), Promise.all(conversation.knowledgeBases.map(id => getKnowledgeBase(String(id)).catch(() => undefined)))])
       if (!isCurrent()) return
       const resolvedSkills = skillDetails.filter((item): item is Implementation => !!item)
@@ -336,6 +337,8 @@ export default function FloatingAssistant({ contextLabel = '当前页面', conte
     })
   }
   function applyTask(conversationId: string, messageId: string, current: ChatTask) {
+    if (current.status !== 'success' && successfulTasks.current.has(current.taskId)) return
+    if (current.status === 'success') successfulTasks.current.add(current.taskId)
     const incoming = current.clarification
     const version = current.clarificationObservedAt
     const previousVersion = clarificationVersions.current[current.taskId]
@@ -345,14 +348,14 @@ export default function FloatingAssistant({ contextLabel = '当前页面', conte
       setClarifications(existing => incoming && answeredClarifications.current.has(`${current.taskId}:${incoming.id}`)
         ? existing : { ...existing, [current.taskId]: incoming })
     }
-    setTaskRows(rows => rows.some(row => row.taskId === current.taskId) ? rows.map(row => row.taskId === current.taskId ? { ...row, ...current } : row) : [...rows, { ...current, conversationId }])
-    const apply = () => updateMessage(conversationId, messageId, message => applyTaskReply(message, current))
-    if (current.status === 'success') {
-      setTaskProgress(100, current.taskId)
-      window.setTimeout(apply, 220)
-      return
-    }
-    apply()
+    setTaskRows(rows => {
+      const previous = rows.find(row => row.taskId === current.taskId)
+      if (!previous) return [...rows, { ...current, conversationId }]
+      if (wouldReopenSuccessfulTask(previous.status, current.status)) return rows
+      return rows.map(row => row.taskId === current.taskId ? { ...row, ...current } : row)
+    })
+    if (current.status === 'success') setTaskProgress(100, current.taskId)
+    updateMessage(conversationId, messageId, message => applyTaskReply(message, current))
   }
   async function followTask(running: ActiveTask) {
     try { await streamChatTask(running.taskId, result => applyTask(running.conversationId, String(running.messageId), result), running.controller.signal) }

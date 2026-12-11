@@ -4,7 +4,7 @@ import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { useAuthStore } from '../src/stores/authStore.ts'
 import { getChatTask, listChatMessages, listChatTasks, streamChatTask } from '../src/api/assistant.ts'
-import { applyTaskReply } from '../src/lib/assistantReply.ts'
+import { applyTaskReply, mergeConversationHistory, mergePolledTasks } from '../src/lib/assistantReply.ts'
 import { ConversationIdentifier, FailureReason, TaskIdentifier } from '../src/components/assistant/ReplyDiagnostics.tsx'
 
 const render = (Component, props) => renderToStaticMarkup(React.createElement(Component, props))
@@ -32,6 +32,28 @@ test('没有模型正文时保留已流出的内容，成功后不残留旧失�
   const success = applyTaskReply(failed, { ...task, status: 'success', error: null })
   assert.equal(success.error, null)
   assert.equal(render(FailureReason, { message: success }), '')
+})
+
+test('同一任务成功后迟到的运行状态保留完成卡片和产出物', () => {
+  const original = { id: '4', role: 'assistant', text: '正在生成' }
+  const completed = { ...task, status: 'success', error: null, conversationId: 'c1',
+    artifacts: [{ artifactId: '21', fileName: '报告.xlsx', artifactType: 'other' }] }
+  const stale = { ...completed, status: 'running', content: '旧进度', artifacts: [], finishedAt: null }
+  const message = applyTaskReply(original, completed)
+  assert.strictEqual(applyTaskReply(message, stale), message)
+  assert.deepEqual(mergePolledTasks([completed], [stale]), [completed])
+  const oldHistory = applyTaskReply(original, stale)
+  assert.deepEqual(mergeConversationHistory([message], [oldHistory]), [message])
+  assert.equal(message.status, 'completed')
+  assert.equal(message.artifacts[0].fileName, '报告.xlsx')
+})
+
+test('完成状态按任务编号隔离，新的任务继续显示运行中', () => {
+  const completed = { ...task, status: 'success' }
+  const another = { ...task, taskId: task.taskId + 1, messageId: task.messageId + 1,
+    status: 'running', error: null, finishedAt: null }
+  assert.deepEqual(mergePolledTasks([completed], [completed, another]), [completed, another])
+  assert.equal(applyTaskReply({ id: String(another.messageId), role: 'assistant', text: '' }, another).status, 'generating')
 })
 
 test('后台未记录错误时明确说明缺失，不用AI正文冒充失败原因', () => {
