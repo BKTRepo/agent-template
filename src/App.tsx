@@ -9,7 +9,7 @@ import SkillsPage from '@/pages/SkillsPage'
 import { useDeveloperStore } from '@/stores/developerStore'
 import { useAccessStore } from '@/stores/accessStore'
 import { currentUser } from '@/api/auth'
-import { useAuthStore } from '@/stores/authStore'
+import { sessionIdleKey, useAuthStore, type AuthSession } from '@/stores/authStore'
 import { useKnowledgeStore } from '@/stores/knowledgeStore'
 import LoginPage from '@/pages/LoginPage'
 import PlatformAccount from '@/components/common/PlatformAccount'
@@ -34,19 +34,23 @@ const navigation = [
 const IDLE_LIMIT_MS = 60 * 60 * 1000
 const IAM_LOGIN_URL = 'http://iam.bosc/iamgate/login.jsp'
 
-function useIdleLogout(token: string | undefined) {
+function useIdleLogout(session: AuthSession | null) {
+  const token = session?.token
+  const signedInAt = session?.signedInAt
+  const key = session ? sessionIdleKey(session) : undefined
+
   useEffect(() => {
-    if (!token) return
-    const session = useAuthStore.getState().session
-    const key = `platform-idle:${session?.userId || session?.username || 'user'}`
+    if (!token || !key) return
+    const isCurrentSession = () => {
+      const current = useAuthStore.getState().session
+      return current?.token === token && current.signedInAt === signedInAt
+    }
     let finished = false
     let lastWrite = 0
     let loggedOutElsewhere = false
-    const readLast = () => Number(localStorage.getItem(key)) || Date.now()
-    const initial = localStorage.getItem(key)
-    if (!initial) localStorage.setItem(key, String(Date.now()))
-    const logout = async () => {
-      if (finished) return
+    if (!localStorage.getItem(key)) localStorage.setItem(key, String(signedInAt ?? Date.now()))
+    const logout = async (lastActivity: string | null) => {
+      if (finished || !isCurrentSession()) return
       finished = true
       const controller = new AbortController()
       const timeout = window.setTimeout(() => controller.abort(), 5000)
@@ -55,19 +59,23 @@ function useIdleLogout(token: string | undefined) {
       } catch { /* 本地会话仍需退出；服务端令牌按原有效期失效。 */ }
       finally {
         window.clearTimeout(timeout)
-        if (useAuthStore.getState().session?.token === token) useAuthStore.getState().clearSession()
-        localStorage.removeItem(key)
-        window.location.replace(import.meta.env.DEV ? '/' : IAM_LOGIN_URL)
+        if (isCurrentSession()) {
+          useAuthStore.getState().clearSession()
+          if (localStorage.getItem(key) === lastActivity) localStorage.removeItem(key)
+          window.location.replace(import.meta.env.DEV ? '/' : IAM_LOGIN_URL)
+        }
       }
     }
     const activity = (event: Event) => {
-      if (!event.isTrusted || finished) return
+      if (!event.isTrusted || finished || !isCurrentSession()) return
       const now = Date.now()
-      if (loggedOutElsewhere || now - readLast() >= IDLE_LIMIT_MS) {
+      const lastActivity = localStorage.getItem(key)
+      const lastActiveAt = Number(lastActivity) || signedInAt || now
+      if (loggedOutElsewhere || now - lastActiveAt >= IDLE_LIMIT_MS) {
         if (event.type === 'pointerdown') {
           event.preventDefault()
           event.stopImmediatePropagation()
-          void logout()
+          void logout(loggedOutElsewhere ? null : lastActivity)
         }
         return
       }
@@ -81,13 +89,14 @@ function useIdleLogout(token: string | undefined) {
       window.removeEventListener('storage', onStorage)
       events.forEach(name => window.removeEventListener(name, activity, true))
     }
-  }, [token])
+  }, [token, signedInAt, key])
 }
 
 export default function App() {
-  const token = useAuthStore(state => state.session?.token)
-  useIdleLogout(token)
+  const session = useAuthStore(state => state.session)
+  const token = session?.token
   const [verifiedToken, setVerifiedToken] = useState('')
+  useIdleLogout(verifiedToken === token ? session : null)
   const [error, setError] = useState('')
   const [retry, setRetry] = useState(0)
   useEffect(() => {

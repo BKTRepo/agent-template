@@ -39,7 +39,7 @@ export default function TechnicalTestLoginPage({ showAppWhileWaiting = false }: 
         }
         const data = result.data
         if (!data?.access_token || !data?.username) throw new Error('登录服务返回的数据不完整。')
-        useAuthStore.getState().setSession({ token: data.access_token, username: data.username, alias: data.alias || data.username })
+        useAuthStore.getState().startSession({ token: data.access_token, username: data.username, alias: data.alias || data.username })
         window.history.replaceState({}, '', '/')
         setComplete(true)
       } catch (error) {
