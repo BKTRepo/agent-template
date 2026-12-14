@@ -38,6 +38,7 @@ from applications.wrq.markdown_storage import read_markdown
 from configure import LOGGER, PROJECT_CONFIG
 from services.model_gateway import sandbox_model_environment
 from services.docker_paths import docker_source
+from services.sandbox_agents import DEFAULT_MODEL_OUTPUT_TOKENS
 from applications.chat.services.task_diagnostics import TaskDiagnostics, capture_container, drain_stderr, record_event
 
 _workers = set()
@@ -75,7 +76,7 @@ def sandbox_command(name, sandbox, input_dir, output_dir, environment, history_m
         mount = io.StringIO()
         csv.writer(mount).writerow(('type=bind', f'src={source}', f'dst={destination}', 'readonly'))
         command += ['--mount', mount.getvalue().removesuffix('\r\n')]
-    return command + [os.environ.get('ZHAOYUNLONG_SANDBOX_IMAGE', 'test-case-sandbox:local'),
+    return command + [PROJECT_CONFIG.ZHAOYUNLONG_SANDBOX_IMAGE,
                       'python', '/skill/run.py']
 
 
@@ -403,6 +404,12 @@ async def _read_events(process, task, assistant_id, skill_ids, user_id, input_di
                     await acknowledge_answer(task.id, event.get('id'))
                 elif event.get('type') == 'session' and isinstance(event.get('id'), str):
                     await ChatTask.filter(id=task.id).update(sdk_session_id=event['id'][:128])
+                elif event.get('type') == 'model_fallback' and diagnostics:
+                    model = event.get('model')
+                    reason = diagnostics.redact(str(event.get('reason') or ''))
+                    ccr_reason = reason if diagnostics.summary.get('model_route') == 'ccr' else diagnostics.summary.get('ccr_fallback_reason')
+                    diagnostics.update(model_route='direct', actual_model=model, ccr_fallback_reason=ccr_reason)
+                    diagnostics.event('model_fallback', model=model, reason=reason)
                 elif event.get('type') == 'execution_trace' and task.runtime_context is not None:
                     trace = task.runtime_context.setdefault('execution_trace', [])
                     if len(trace) < 100 and isinstance(event.get('id'), str):
@@ -721,24 +728,26 @@ async def execute_task(task_id):
         if expects_uploads and not task_upload_dir(task.id).is_dir():
             raise RuntimeError('附件已失效，请重新上传')
         request, packages = await build_request(task, conversation)
-        environment = sandbox_model_environment(task.model)
+        environment = await asyncio.to_thread(sandbox_model_environment, task.model)
         diagnostics.set_secrets(environment)
-        diagnostics.update(model=environment.get('ANTHROPIC_MODEL'),
-                           output_token_limit=environment.get('CLAUDE_CODE_MAX_OUTPUT_TOKENS'),
-                           effort=environment.get('CLAUDE_CODE_EFFORT_LEVEL'),
+        diagnostics.update(model=environment.get('OPENAI_MODEL'), model_route='ccr', actual_model=None,
+                           ccr_fallback_reason=None,
+                           output_token_limit=environment.get('AGENT_MAX_OUTPUT_TOKENS', str(DEFAULT_MODEL_OUTPUT_TOKENS)),
                            execution_timeout_seconds=PROJECT_CONFIG.CHAT_SANDBOX_TIMEOUT_SECONDS)
         for variable, setting in (('PIP_INDEX_URL', PROJECT_CONFIG.CHAT_PIP_INDEX_URL),
                                   ('PIP_TRUSTED_HOST', PROJECT_CONFIG.CHAT_PIP_TRUSTED_HOST),
                                   ('NPM_CONFIG_REGISTRY', PROJECT_CONFIG.CHAT_NPM_REGISTRY)):
             if value := setting.strip():
                 environment[variable] = value
-        request['model'] = environment['ANTHROPIC_MODEL']
+        request['model'] = environment['OPENAI_MODEL']
         phase = 'prepare_sandbox'
         work_root = Path(PROJECT_CONFIG.OUTPUT_DATAGRAM_DIR).resolve() / 'chat_work'
         work_root.mkdir(parents=True, exist_ok=True)
         temporary = Path(tempfile.mkdtemp(prefix=f'task-{task.id}-', dir=work_root))
         input_dir, output_dir = temporary / 'input', temporary / 'output'
         input_dir.mkdir(); output_dir.mkdir()
+        runtime = Path(__file__).resolve().parents[3] / 'services' / 'sandbox_agents.py'
+        shutil.copyfile(runtime, input_dir / 'keenrobot_sandbox_agents.py')
         from .creator_service import stage_creator
         await asyncio.to_thread(stage_creator, task.runtime_context, input_dir)
         await ChatTask.filter(id=task.id, status='running').update(workspace_key=temporary.relative_to(Path(PROJECT_CONFIG.OUTPUT_DATAGRAM_DIR).resolve()).as_posix(), runtime_context=task.runtime_context)
@@ -782,9 +791,11 @@ async def execute_task(task_id):
                 diagnostics.event('docker_client_finished', returncode=returncode, result_received=answer is not None)
                 diagnostics.update(docker_exit_code=returncode, result_received=answer is not None)
         except TimeoutError:
-            raise RuntimeError('对话容器执行超时，请缩小任务范围后重试') from None
+            if not task_timeout.expired():
+                raise
+            raise RuntimeError(f'对话容器超过任务执行时限 {PROJECT_CONFIG.CHAT_SANDBOX_TIMEOUT_SECONDS} 秒') from None
         if returncode or answer is None:
-            raise RuntimeError(f'模型容器未正常完成：Docker退出码={returncode}，收到最终结果={answer is not None}；诊断任务ID={task_id}')
+            raise RuntimeError(f'对话沙箱已退出：Docker退出码={returncode}，收到最终结果={answer is not None}')
         phase = 'artifact_validation'
         excluded_paths = {'skill.zip'} if task.runtime_context else set()
         files = await asyncio.to_thread(_collect_artifact_files, output_dir, excluded_paths)
@@ -847,12 +858,25 @@ async def execute_task(task_id):
             diagnostics.update(status='interrupted')
         raise
     except Exception as exc:
+        detail = str(exc) or type(exc).__name__
+        context = [f'任务ID={task_id}', f'阶段={phase}']
         if diagnostics:
             diagnostics.exception(exc, phase)
             diagnostics.update(status='postprocess_failed' if succeeded else 'failed')
+            if phase == 'model_execution':
+                route = diagnostics.summary.get('model_route')
+                model = diagnostics.summary.get('actual_model') or diagnostics.summary.get('model')
+                if route and model:
+                    context.extend([f'链路={"CCR" if route == "ccr" else "直连"}', f'模型={model}'])
+                if reason := diagnostics.summary.get('ccr_fallback_reason'):
+                    detail += '；CCR 切换直连原因：' + str(reason)[:600]
         LOGGER.warning('悬浮窗任务执行失败: task_id={}, type={}', task_id, type(exc).__name__)
         try:
-            await ChatTask.filter(id=task_id, status__in=['running', 'waiting_input']).update(status='failed', error=str(exc)[:300], finished_at=datetime.now())
+            error = '；'.join([*context, detail])
+            if diagnostics:
+                error = diagnostics.redact(error)
+            await ChatTask.filter(id=task_id, status__in=['running', 'waiting_input']).update(
+                status='failed', error=error[:3000], finished_at=datetime.now())
         except Exception as db_exc:
             if diagnostics:
                 diagnostics.exception(db_exc, 'save_failure_status')

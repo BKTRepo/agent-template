@@ -10,8 +10,9 @@ from pathlib import Path
 from typing import Any
 
 from applications.zhaoyunlong.models.online_debug_run_model import OnlineDebugRun as OnlineDebugRunModel
+from services.sandbox_agents import safe_error_text
 
-from .online_debug_service import OnlineDebugError, OnlineDebugService
+from .online_debug_service import DEFAULT_RESULT_RETENTION_SECONDS, OnlineDebugError, OnlineDebugService
 
 
 class OnlineDebugRunNotFoundError(OnlineDebugError):
@@ -22,7 +23,6 @@ class OnlineDebugRunService:
     """使用进程内后台任务执行沙箱，并将运行状态写入数据库。"""
 
     _tasks: set[asyncio.Task[None]] = set()
-    _MODEL_UNAVAILABLE_STATUS_CODES = frozenset({"429", "500", "504"})
 
     @classmethod
     async def create_and_start(
@@ -69,18 +69,30 @@ class OnlineDebugRunService:
             started_at=started_at,
             error_message=None,
         )
+        phase = 'prepare_debug'
+        model_id = None
+        retention_seconds = DEFAULT_RESULT_RETENTION_SECONDS
         try:
+            sandbox = OnlineDebugService()
+            retention_seconds = sandbox.retention_seconds
+            phase = 'select_model'
             from applications.chat.services.model_health import health, select_model
-            await health()
+            samples = await health()
             model_id = await select_model()
             if model_id is None:
-                raise OnlineDebugError('当前没有可用的健康模型，请稍后重试')
-            sandbox = OnlineDebugService()
+                states = [f'{item["model"]}={item["status"]}' +
+                          (f' (HTTP {item["http_status"]})' if item.get('http_status') else '')
+                          for item in samples[:8]]
+                detail = '、'.join(states) or '没有发现模型'
+                raise OnlineDebugError(f'当前没有可用的健康模型；健康检查记录={detail}')
+            phase = 'run_sandbox'
             result = await asyncio.to_thread(sandbox.run, payload, owner_id, run_id, model_id=model_id)
+            phase = 'verify_knowledge'
             from applications.wrq.knowledge import verify_evidence
             await verify_evidence(run_id, payload.get('_knowledge_receipts', []), required=bool(payload.get('_knowledge_token')))
+            phase = 'save_result'
             finished_at = datetime.now()
-            expires_at = finished_at + timedelta(seconds=sandbox.retention_seconds)
+            expires_at = finished_at + timedelta(seconds=retention_seconds)
             await OnlineDebugRunModel.filter(id=record_id).update(
                 status="completed",
                 # 任务表只记录本次 run_id 目录；目录内的完整文件清单由 metadata.json 管理。
@@ -92,12 +104,17 @@ class OnlineDebugRunService:
         except Exception as exc:
             finished_at = datetime.now()
             # 失败任务没有结果文件，也要在保留期后删除其错误记录。
-            expires_at = finished_at + timedelta(seconds=OnlineDebugService().retention_seconds)
+            expires_at = finished_at + timedelta(seconds=retention_seconds)
+            context = f'运行ID={run_id}；阶段={phase}'
+            if model_id:
+                context += f'；选用模型={model_id}'
+            detail = str(exc) if isinstance(exc, OnlineDebugError) else f'{type(exc).__name__}：{exc}'
+            error = safe_error_text(f'{context}；{detail}', limit=3000, secrets=(payload.get('_knowledge_token'),))
             await OnlineDebugRunModel.filter(id=record_id).update(
                 status="failed",
                 finished_at=finished_at,
                 expires_at=expires_at,
-                error_message=cls._get_public_error_message(exc),
+                error_message=error,
             )
 
         finally:
@@ -207,7 +224,8 @@ class OnlineDebugRunService:
             "status": record.status,
             "started_at": cls._format_datetime(record.started_at),
             "finished_at": cls._format_datetime(record.finished_at),
-            "error_message": record.error_message if record.status == "failed" else None,
+            "error_message": (cls._get_public_error_message(record.error_message)
+                              if record.status == "failed" and record.error_message else None),
         }
         if record.status == "completed":
             expires_at = cls._format_datetime(record.expires_at)
@@ -231,13 +249,11 @@ class OnlineDebugRunService:
         """将数据库时间转换为 ISO 8601 字符串，空值保持为空。"""
         return value.isoformat() if value is not None else None
 
-    @classmethod
-    def _get_public_error_message(cls, exc: Exception) -> str:
+    @staticmethod
+    def _get_public_error_message(detail: str) -> str:
         """将模型服务的临时不可用错误转换为前端统一提示。"""
-        detail = str(exc).strip()
-        # 仅处理 Claude Agent SDK 回传的模型服务状态，避免把普通业务文本中的数字误判为 HTTP 状态码。
-        if "Claude Agent SDK" in detail:
-            status_codes = set(re.findall(r"(?<!\d)(429|500|504)(?!\d)", detail))
-            if status_codes & cls._MODEL_UNAVAILABLE_STATUS_CODES:
-                return "模型不可用，请稍后再试"
+        final_error = detail.partition('；CCR 切换直连原因：')[0]
+        status = re.search(r'\bHTTP (\d{3})\b', final_error)
+        if 'OpenAI Agents SDK' in final_error and status and status[1] in {'429', '500', '504'}:
+            return '模型不可用，请稍后再试'
         return detail[:2000] or "在线调试执行失败"

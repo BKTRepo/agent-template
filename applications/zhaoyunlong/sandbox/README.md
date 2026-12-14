@@ -20,7 +20,7 @@ applications/zhaoyunlong/sandbox_results/
 
 ## 模型网关
 
-在线调试沙箱与悬浮对话台共用项目 `.env` 中的模型网关配置。`CHAT_GATEWAY_MODE=direct`（默认）使用 `ANTHROPIC_BASE_URL`、`ANTHROPIC_API_KEY`；`CHAT_GATEWAY_MODE=ccr` 使用行内 CCR 的 `CHAT_CCR_BASE_URL`、`CHAT_CCR_AUTH_MODE`、`CHAT_CCR_API_KEY`。在线调试优先选择健康缓存中响应最快的模型，暂时没有有效探测结果时优先使用 `CHAT_DEFAULT_MODEL`。模型配置详见 [悬浮对话台模型配置](../../chat/README.md#模型配置) 与项目 `.env.example`。实际 CCR 的网络、路由、鉴权和模型功能需要在行内验证。
+在线调试沙箱使用 OpenAI Agents SDK，并与悬浮对话共用 CCR 和备用直连配置。在线调试不会向用户弹出交互式澄清。模型地址、密钥和模型映射见[悬浮对话台模型配置](../../chat/README.md#模型配置)。升级后需要重新构建沙箱镜像，以安装新版 SDK。
 
 ## 接口
 
@@ -87,7 +87,7 @@ GET /realtime-test-case-gen/runs/{run_id}/document?filename=登录功能.xlsx
 2. 构建一次沙箱镜像：
 
    ```bash
-   docker build -f applications/zhaoyunlong/sandbox/Dockerfile -t test-case-sandbox:local .
+   docker build -t test-case-sandbox:openai-agents-local applications/zhaoyunlong/sandbox
    ```
 
 3. 安装依赖：

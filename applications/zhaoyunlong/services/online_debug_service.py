@@ -17,13 +17,14 @@ from urllib.parse import quote
 
 from configure import PROJECT_CONFIG
 from services.model_gateway import default_model, sandbox_model_environment
+from services.sandbox_agents import safe_error_text
 
 from .docker_sandbox import DockerSandboxRunner, SandboxConfig, SandboxResult
 from .online_debug_file_parser import MAX_ORIGINAL_RESOURCE_BYTES, ORIGINAL_RESOURCE_SUFFIXES
 
 
 _RESULT_PREFIX = "SKILL_SANDBOX_RESULT="
-_RESULT_RETENTION_SECONDS = 24 * 60 * 60
+DEFAULT_RESULT_RETENTION_SECONDS = 24 * 60 * 60
 _RUN_ID_PATTERN = re.compile(r"^[a-f0-9]{32}$")
 _MAX_RESULT_DOCUMENTS = 20
 _MAX_RESULT_FILE_BYTES = 20 * 1024 * 1024
@@ -95,7 +96,7 @@ class OnlineDebugService:
         data_dir = os.environ.get("ZHAOYUNLONG_DEBUG_DATA_DIR")
         self.data_dir = Path(data_dir) if data_dir else Path(__file__).resolve().parents[1] / "sandbox_results"
         self.runs_dir = self.data_dir / "runs"
-        self.image = os.environ.get("ZHAOYUNLONG_SANDBOX_IMAGE", "test-case-sandbox:local")
+        self.image = PROJECT_CONFIG.ZHAOYUNLONG_SANDBOX_IMAGE
         self.skill_dir = Path(__file__).resolve().parents[1] / "sandbox" / "online-debug-skill"
         # 默认无限等待模型完成；仅在运维主动配置时才启用沙箱执行超时。
         self.execution_timeout_seconds = self._read_execution_timeout_seconds()
@@ -124,8 +125,11 @@ class OnlineDebugService:
         run_dir.mkdir(mode=0o700)
         input_dir.mkdir(mode=0o700, parents=True)
         output_dir.mkdir(mode=0o700)
+        phase = 'prepare_sandbox'
         try:
             self._write_input(input_dir, payload)
+            runtime = Path(__file__).resolve().parents[3] / 'services' / 'sandbox_agents.py'
+            shutil.copyfile(runtime, input_dir / 'keenrobot_sandbox_agents.py')
             skill_dir = self.skill_dir
             if os.environ.get('DOCKER_SHARED_HOST_DIR'):
                 skill_dir = work_dir / 'skill'
@@ -135,6 +139,7 @@ class OnlineDebugService:
                 shutil.copyfile(bridge, input_dir / 'knowledge_mcp.py')
                 model_environment['KNOWLEDGE_RUN_TOKEN'] = payload['_knowledge_token']
                 model_environment['KNOWLEDGE_SEARCH_URL'] = os.environ.get('KNOWLEDGE_SEARCH_URL', 'http://host.docker.internal:8519/skills/knowledge/search')
+            phase = 'sandbox_execution'
             result = self.runner.run(SandboxConfig(
                 skill_dir=skill_dir,
                 input_dir=input_dir,
@@ -146,9 +151,17 @@ class OnlineDebugService:
                 timeout_seconds=self.execution_timeout_seconds,
             ))
             _, skill_result = self._extract_skill_result(result.stdout)
-            payload['_knowledge_search_ids'] = (skill_result or {}).get('summary', {}).get('knowledge_search_ids', [])
-            payload['_knowledge_receipts'] = (skill_result or {}).get('summary', {}).get('knowledge_receipts', [])
-            documents = self._validate_sandbox_result(result, skill_result, output_dir)
+            if result.status != 'succeeded' or (skill_result and skill_result.get('status') == 'failed'):
+                raise OnlineDebugError(self._result_error(result, skill_result))
+            if skill_result is None:
+                info = self._result_error(result, skill_result)
+                raise OnlineDebugError(f'容器未按在线调试协议返回执行结果；{info}')
+            phase = 'validate_artifacts'
+            documents = self._collect_documents(output_dir)
+            summary = skill_result.get('summary', {})
+            payload['_knowledge_search_ids'] = summary.get('knowledge_search_ids', [])
+            payload['_knowledge_receipts'] = summary.get('knowledge_receipts', [])
+            phase = 'persist_artifacts'
             documents = self._persist_result_files(documents, run_dir)
             expires_at = time.time() + self.retention_seconds
             self._write_metadata(run_dir, run_id, owner_id, result, documents, expires_at)
@@ -158,14 +171,12 @@ class OnlineDebugService:
                 run_id=run_id, result_dir=run_dir, duration_ms=result.duration_ms,
                 expires_at=self._format_timestamp(expires_at), documents=documents,
             )
-        except OnlineDebugError:
-            shutil.rmtree(run_dir, ignore_errors=True)
-            shutil.rmtree(work_dir, ignore_errors=True)
-            raise
         except Exception as exc:
             shutil.rmtree(run_dir, ignore_errors=True)
             shutil.rmtree(work_dir, ignore_errors=True)
-            raise OnlineDebugError(f"在线调试沙箱启动失败：{exc}") from exc
+            detail = str(exc) if isinstance(exc, OnlineDebugError) else f'{type(exc).__name__}：{exc}'
+            secrets = [model_environment.get(key) for key in ('OPENAI_API_KEY', 'AGENT_FALLBACK_API_KEY', 'KNOWLEDGE_RUN_TOKEN')]
+            raise OnlineDebugError(f'步骤={phase}；{safe_error_text(detail, limit=2600, secrets=secrets)}') from exc
 
     def get_document(
         self, run_id: str, owner_id: int, is_superuser: bool, filename: str | None = None,
@@ -195,16 +206,8 @@ class OnlineDebugService:
         return self._documents_from_metadata(run_dir, metadata)
 
     @staticmethod
-    def _validate_sandbox_result(
-        result: SandboxResult, skill_result: dict[str, Any] | None, output_dir: Path,
-    ) -> tuple[OnlineDebugDocument, ...]:
-        """校验容器状态并读取 Skill 自主生成的一个或多个最终文件。"""
-        if result.status == "timed_out":
-            raise OnlineDebugError("在线调试沙箱执行超时")
-        if result.status != "succeeded":
-            raise OnlineDebugError(OnlineDebugService._result_error("沙箱执行失败", result))
-        if skill_result is None:
-            raise OnlineDebugError("容器未按在线调试协议返回执行结果")
+    def _collect_documents(output_dir: Path) -> tuple[OnlineDebugDocument, ...]:
+        """校验 Skill 自主生成的一个或多个最终文件。"""
         result_files = tuple(sorted(
             (
                 path for path in output_dir.iterdir()
@@ -384,7 +387,7 @@ class OnlineDebugService:
         """读取结果保留时长；范围限制为 1 小时到 7 天。"""
         raw_value = os.environ.get("ZHAOYUNLONG_DEBUG_RESULT_RETENTION_SECONDS", "").strip()
         if not raw_value:
-            return _RESULT_RETENTION_SECONDS
+            return DEFAULT_RESULT_RETENTION_SECONDS
         try:
             value = int(raw_value)
         except ValueError as exc:
@@ -394,10 +397,18 @@ class OnlineDebugService:
         return value
 
     @staticmethod
-    def _result_error(prefix: str, result: SandboxResult) -> str:
-        """返回简洁执行诊断，避免把整段容器日志放进 HTTP 响应。"""
-        detail = (result.stderr or result.error or result.stdout).strip()
-        return f"{prefix}：{detail[:1000]}" if detail else f"{prefix}（退出码：{result.exit_code}）"
+    def _result_error(result: SandboxResult, skill_result: dict[str, Any] | None) -> str:
+        """保留沙箱报告的原因，兼容只向 stderr 写错误的旧入口。"""
+        context = (f'容器={result.container_name}，状态={result.status}，退出码={result.exit_code}，'
+                   f'耗时={result.duration_ms} ms')
+        detail = (skill_result or {}).get('error')
+        if not isinstance(detail, str) or not detail.strip():
+            detail = result.error
+            if not detail:
+                lines = result.stderr.strip().splitlines()
+                docker_error = next((line for line in lines if line.startswith(('docker:', 'Error response from daemon:'))), '')
+                detail = docker_error or (lines[-1] if lines else '')
+        return f'{context}；{detail}' if detail else context
 
     @staticmethod
     def _validate_payload(payload: dict[str, Any]) -> None:

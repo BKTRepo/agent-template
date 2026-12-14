@@ -474,6 +474,8 @@ class ProjectConfig(BaseSettings):
     CHAT_PIP_TRUSTED_HOST: str = Field(default="", description="可选，仅供明确授权的 HTTP pip 源使用")
     CHAT_NPM_REGISTRY: str = Field(default="", description="对话容器使用的 npm 源")
     CHAT_SANDBOX_TIMEOUT_SECONDS: int = Field(default=7200, ge=1, description="对话容器执行时限（秒）")
+    ZHAOYUNLONG_SANDBOX_IMAGE: str = Field(default="test-case-sandbox:openai-agents-local", min_length=1,
+                                           description="悬浮窗和在线调试共用的 OpenAI Agents SDK 沙箱镜像")
     CHAT_QUESTION_WAIT_SECONDS: int = Field(default=3600, ge=60, description="单次澄清等待上限；不计入模型执行时限")
     SKILL_CREATOR_ENABLED: bool = Field(default=True, description="启用内置Skill Creator，升级前须执行creator迁移")
     CHAT_MODEL_HEALTH_TTL_SECONDS: int = Field(default=60, ge=1, le=3600, description="模型健康状态缓存秒数")

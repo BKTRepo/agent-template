@@ -331,7 +331,7 @@ async def submit_message(conversation_id, content, selected_model, user, directo
             if model not in await asyncio.to_thread(model_ids):
                 raise HTTPException(400, '不支持的模型')
             try:
-                model_environment(model)
+                await asyncio.to_thread(model_environment, model)
             except RuntimeError as exc:
                 raise HTTPException(400, str(exc)) from exc
             first_message = not await ChatMessage.filter(conversation_id=conversation.id, role='user').using_db(conn).exists()

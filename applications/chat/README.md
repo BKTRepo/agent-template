@@ -8,29 +8,32 @@ UAT 同时保留原知识库问答 `/chat/stream`、`/chat/resume-query`、`/cha
 
 ## 模型配置
 
-悬浮对话台与开发者中心在线调试沙箱共用同一套 `.env` 网关配置，通过 `CHAT_GATEWAY_MODE` 选择：
+悬浮对话台与开发者中心在线调试都用 OpenAI Agents SDK，通过 CCR 的 `/v1/chat/completions` 生成。填写 CCR 基础地址 `CHAT_CCR_BASE_URL`，不要带 `/chat/completions`。容器需要不同地址时填写 `CHAT_CCR_SANDBOX_BASE_URL`。CCR 支持 `bearer`、`api_key`（`x-api-key`）和 `none` 三种鉴权，默认使用 `bearer`。
 
-- `direct`（默认）：复用 `ANTHROPIC_BASE_URL` 和 `ANTHROPIC_API_KEY`。DeepSeek 未单独设置时使用 `ANTHROPIC_MODEL`。
-- `ccr`：使用行内已部署的 CCR，填写 `CHAT_CCR_BASE_URL`、`CHAT_CCR_AUTH_MODE` 和 `CHAT_CCR_API_KEY`。地址是 CCR 的 Anthropic 兼容服务基础地址，不是模型网关的 `/v1/chat/completions` 完整地址。认证方式支持 `bearer`（默认）、`api_key`（`x-api-key`）和 `none`（CCR 不校验凭据）。`none` 模式下 SDK 仍发送非机密占位 token；是否接受需在目标环境验证。
+备用链路由同一个 SDK 直接请求模型服务的 Chat Completions 接口。地址和密钥优先取 `CHAT_DIRECT_BASE_URL`、`CHAT_DIRECT_API_KEY`，缺省时复用 `INTRANET_OPENAI_BASE_URL`、`INTRANET_MODEL_API_KEY`。容器可用 `CHAT_DIRECT_SANDBOX_BASE_URL` 覆盖直连地址。后台和沙箱容器均需能访问相应地址。
 
-公网模型映射使用 `CHAT_MODEL_DEEPSEEK` 等配置。CCR 模式从网关 `/v1/models` 动态读取模型，使用 CCR 返回的完整 ID 校验和调用，页面展示时去掉供应商前缀；无需配置 `CHAT_CCR_MODEL_*` 或模型清单。列表进程内缓存 30 秒，CCR 不可用时返回错误而不展示过期配置。健康检测会向模型发送短请求并可能消耗少量 token；429 表示限流，不代表测到了排队人数。
+应用先等待 CCR 完成上游调用及 CCR 自身的故障转移。CCR 请求上游模型超时或连接失败后，可返回 502、503 或 504。应用收到这些响应，遇到连接错误或达到自身读取超时时，可在当前轮尚未返回文本或工具调用前切到直连。CCR 的 400、401、403、429 按原错误结束。直连先按当前条目的 `direct_model` 顺序尝试，再按清单顺序尝试其他模型，重复的实际模型名只试一次。所有直连模型共用同一个服务地址和密钥。
 
-公网直连模式可以设置 `CHAT_MODEL_REGISTRY` 自定义清单，例如：
+直连遇到连接失败、超时、服务端故障，或上游明确指出当前模型不存在、不可用或达到模型限流时，会继续尝试下一个候选。鉴权失败、余额或账户额度不足，以及未标明模型范围的 429 会结束本次尝试。当前轮已经返回文本或工具调用时保留原错误，避免重放。任务进入直连后继续使用当前直连模型，失败时可继续尝试尚未使用的候选。下一个任务重新优先尝试 CCR。悬浮窗诊断记录每次切换的 `model_fallback` 事件及实际模型名。
+
+日常推理读取超时由 `AGENT_MODEL_READ_TIMEOUT_SECONDS` 控制，默认 900 秒。连接超时为 5 秒。
+
+默认从 CCR 的 `/v1/models` 读取模型。动态发现的 CCR 模型在直连时使用去掉供应商前缀的模型名。CCR 不可达时，模型列表使用上次成功获取的内容，并可用 `INTRANET_CHAT_MODEL` 提供冷启动的默认模型。如果模型真实名称与 CCR 别名不同，或者需要在 CCR 冷启动失败时继续使用指定模型，请配置固定映射：
 
 ```dotenv
-CHAT_MODEL_REGISTRY='[{"id":"deepseek","name":"DeepSeek","direct_model":"deepseek-flash","ccr_model":"bank,deepseek"},{"id":"new-model","name":"新模型","ccr_model":"bank,new-model"}]'
-CHAT_DEFAULT_MODEL=deepseek
+CHAT_MODEL_REGISTRY='[{"id":"bosc-local/qwen","name":"Qwen","ccr_model":"bosc-local/qwen","direct_model":["Qwen3.8-27B","deepseek-flash"]}]'
+CHAT_DEFAULT_MODEL=bosc-local/qwen
 ```
 
-`id` 是公网直连模式的模型标识；`direct_model` 是实际模型名。CCR 模式忽略这份清单，`GET /chat/models` 的 `name` 是完整 ID，`display_name` 是去掉供应商前缀后的模型名。出现在列表中仅表示已配置，可用性仍以健康检测为准。
+`id` 是平台保存的模型标识，`ccr_model` 是 CCR 接受的模型名。`direct_model` 可填写单个直连模型名，也可填写按尝试顺序排列的模型名数组。数组中的模型可仅供直连使用，平台模型菜单仍以条目的 `id` 为准。固定清单中的条目未填写 `direct_model` 时，与 `INTRANET_CHAT_MODEL` 匹配的 CCR 模型名可以用作直连名。自动选模优先使用健康缓存，有候选模型但还未完成探测时使用可用的默认项。
 
-`CHAT_DEFAULT_MODEL` 设置默认模型 id，留空使用当前列表第一项；CCR 模式下若填写须与 CCR 返回的完整 ID 一致。开发者中心在线调试与悬浮窗自动选模优先使用健康缓存中响应最快的模型；没有有效检测结果时优先使用默认模型。
+可用 `CHAT_VISION_MODEL_IDS` 指定能接收图片的模型 id，多项以逗号分隔。选择图片模型时，仅从同样标记为支持图片的条目选取直连候选，请确认这些条目中的每个 `direct_model` 都支持图片输入。
 
-服务端和对话容器必须都能访问 `CHAT_CCR_BASE_URL`；容器中的 `127.0.0.1` 指容器自身。实际 CCR 版本、路由、鉴权以及流式和工具调用转换能力需要在行内联调验证。部署目录也提供 CCR 容器配置。
+`AGENT_MAX_TURNS` 可覆盖单次 Agent 运行的轮数上限，默认 100 轮，包含工具返回后继续请求模型的轮次。`AGENT_MAX_OUTPUT_TOKENS` 可覆盖单次模型调用的输出上限，代码默认 120000，实际可用上限取决于模型服务和网关。
 
 模型健康状态通过项目 Redis 配置共享，正常状态默认缓存 60 秒，异常状态默认缓存 30 秒，分别由 `CHAT_MODEL_HEALTH_TTL_SECONDS` 和 `CHAT_MODEL_HEALTH_FAILURE_TTL_SECONDS` 配置。首次请求没有结果时立即返回 `checking`，缓存过期时返回带 `stale: true` 的上次结果；两种情况均由后台探测更新，前端可在 `refreshing: true` 时稍后重新查询。`checked_at` 是实际检测时间，UTC ISO 8601 格式。Redis 不可用时降级为进程内缓存，此时多进程之间不共享结果。模型网关地址、实际模型名或凭证变更会使用新的缓存键。
 
-要求部署环境具备 Docker、`test-case-sandbox:local` 镜像和可访问的模型网关。知识库检索使用现有 Milvus 与 embedding 配置，并要求安装项目的 `pymilvus` 依赖。容器目录、产物目录必须在运行本任务的机器上可访问；多机器部署应配置共享产物存储。当前异常任务回收由同一机器上的后台循环处理，并非跨机器调度器。
+要求部署环境具备 Docker、包含 OpenAI Agents SDK 的沙箱镜像和可访问的模型网关。本地默认使用 `test-case-sandbox:openai-agents-local`，可通过 `ZHAOYUNLONG_SANDBOX_IMAGE` 指定其他镜像。知识库检索使用现有 Milvus 与 embedding 配置，并要求安装项目的 `pymilvus` 依赖。容器目录、产物目录必须在运行本任务的机器上可访问；多机器部署应配置共享产物存储。当前异常任务回收由同一机器上的后台循环处理，并非跨机器调度器。
 
 生成的产物保存到 `applications/chat/chat_results/conversations/{conversation_id}/{generation}/{task_id}/`，服务进程需要对该目录有写入权限。产物文件不提交到 Git。
 
@@ -40,7 +43,7 @@ CHAT_DEFAULT_MODEL=deepseek
 
 每次对话执行使用一次性 Docker 容器。运行用户为 `65534`，根文件系统、会话输入和已发布技能资源为只读，容器使用独立的临时工作目录 `/work`，将最终交付文件写入本次任务专用的 `/output`。容器受 CPU、内存、进程数和执行时限约束。`CHAT_SANDBOX_TIMEOUT_SECONDS` 默认为 7200 秒（2 小时）。任务结束后清理容器和临时文件。
 
-模型可通过 `AskUserQuestion` 询问澄清问题。待回答问题临时存储在 Redis，可在页面刷新后恢复；回答最长等待 30 分钟，等待期间暂停任务执行计时。该功能需要 Redis 可用，也需要所选模型及网关支持工具调用。
+悬浮窗可通过 `AskUserQuestion` 询问澄清问题。当前问题及回答在数据库中维护，可在页面刷新后恢复，等待期间暂停任务执行计时。模型及网关都需支持工具调用。
 
 平台会收集 `/output` 及其子目录中的普通文件，整次任务最多 20 个文件，单个文件不超过 20 MB。交付清单 `/output/_artifacts.json` 的 `file_name` 使用相对于 `/output` 的路径，例如 `项目名/测试用例.xlsx`。中间文件保存在 `/work`。
 
