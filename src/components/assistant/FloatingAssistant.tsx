@@ -22,7 +22,7 @@ import { getKnowledgeBase } from '@/api/knowledge'
 import type { Implementation, KnowledgeBase } from '@/types/developer'
 import { copyText } from '@/lib/clipboard'
 import { validateResourceFiles } from '@/lib/skillForm'
-import { answerChatClarification, listChatTasks, chatFileExtensions, chatFileLimits, clearChatConversation, createChatConversation, deleteChatConversation, deleteAllChatConversations, favoriteChatConversation, getChatConversation, getChatTask, listChatConversations, listChatMessages, listChatModelHealth, listChatModels, readChatConversation, retryChatTask, saveChatResources, sendChatFeedback, sendChatMessage, stopChatTask, streamChatTask, type AssistantMessage, type ChatArtifactReference, type ChatConversation, type ChatModel, type ChatModelHealth, type ChatTask } from '@/api/assistant'
+import { answerChatClarification, listChatTasks, chatFileExtensions, chatFileLimits, clearChatConversation, compareChatConversationActivity, createChatConversation, deleteChatConversation, deleteAllChatConversations, favoriteChatConversation, getChatConversation, getChatTask, keepLatestConversationActivity, listChatConversations, listChatMessages, listChatModelHealth, listChatModels, readChatConversation, retryChatTask, saveChatResources, sendChatFeedback, sendChatMessage, stopChatTask, streamChatTask, type AssistantMessage, type ChatArtifactReference, type ChatConversation, type ChatModel, type ChatModelHealth, type ChatTask } from '@/api/assistant'
 
 type ReplyStatus = 'generating' | 'completed' | 'stopped' | 'failed'
 type ChatMessage = AssistantMessage & { status?: ReplyStatus; taskId?: number; feedback?: 'up' | 'down' }
@@ -211,7 +211,7 @@ export default function FloatingAssistant({ contextLabel = '当前页面', conte
       try {
         const [history, tasks] = await Promise.all([listChatConversations(), listChatTasks()])
         if (disposed) return
-        setSessions(history.items); setTaskRows(previous => mergePolledTasks(previous, tasks))
+        replaceSessionList(history.items); setTaskRows(previous => mergePolledTasks(previous, tasks))
         for (const row of tasks) {
           applyTask(row.conversationId, String(row.messageId), row)
           if (open && row.conversationId === activeId && history.items.find(item => item.id === activeId)?.unreadCount) {
@@ -243,7 +243,22 @@ export default function FloatingAssistant({ contextLabel = '当前页面', conte
     window.addEventListener(creatorLaunchEvent, launch)
     return () => window.removeEventListener(creatorLaunchEvent, launch)
   }, [])
-  function patchSession(row: ChatConversation) { setSessions(items => [row, ...items.filter(item => item.id !== row.id)].sort((a, b) => +new Date(b.updatedAt) - +new Date(a.updatedAt))) }
+  function replaceSessionList(rows: ChatConversation[]) {
+    setSessions(items => {
+      const existing = new Map(items.map(item => [item.id, item]))
+      return rows.map(row => keepLatestConversationActivity(row, existing.get(row.id))).sort(compareChatConversationActivity)
+    })
+  }
+  function patchSession(row: ChatConversation) {
+    setSessions(items => [keepLatestConversationActivity(row, items.find(item => item.id === row.id)),
+      ...items.filter(item => item.id !== row.id)].sort(compareChatConversationActivity))
+  }
+  function recordMessageActivity(conversation: ChatConversation, activityAt?: string) {
+    if (!activityAt) return
+    setSessions(items => items.map(item => item.id === conversation.id
+      ? keepLatestConversationActivity(item, { generation: conversation.generation, activityAt })
+      : item).sort(compareChatConversationActivity))
+  }
   function updateMessages(conversationId: string, update: (items: ChatMessage[]) => ChatMessage[]) { setMessages(current => ({ ...current, [conversationId]: update(current[conversationId] ?? []) })) }
   function updateMessage(conversationId: string, messageId: string, update: (message: ChatMessage) => ChatMessage) { updateMessages(conversationId, items => items.map(item => item.id === messageId ? update(item) : item)) }
   async function loadConversation(conversationId: string) {
@@ -272,7 +287,7 @@ export default function FloatingAssistant({ contextLabel = '当前页面', conte
     setLoading(true)
     try {
       const [history, availableModels, health] = await Promise.all([listChatConversations(), listChatModels(), listChatModelHealth().catch(() => [])])
-      loaded.current = true; setSessions(history.items); setModels(availableModels); setModelHealth(Object.fromEntries(health.map(item => [item.model, item])))
+      loaded.current = true; replaceSessionList(history.items); setModels(availableModels); setModelHealth(Object.fromEntries(health.map(item => [item.model, item])))
       if (health.some(item => item.status === 'checking' || item.refreshing)) window.setTimeout(() => { void listChatModelHealth().then(items => setModelHealth(Object.fromEntries(items.map(item => [item.model, item])))).catch(() => undefined) }, 1600)
       const lastConversationId = readLastConversation()
       const conversation = history.items.find(item => item.id === lastConversationId) ?? history.items[0]
@@ -383,6 +398,7 @@ export default function FloatingAssistant({ contextLabel = '当前页面', conte
       const conversation = await ensureConversation(); const saved = await persistResources(conversation)
       const context = useAssistantContextStore.getState().object
       const sent = await sendChatMessage(saved.id, prompt, saved.model, selectedFiles, context?.module === contextModule ? { ...context } : { module: contextModule }, resendSource)
+      recordMessageActivity(saved, sent.activityAt)
       const createdAt = new Date().toISOString()
       const user: ChatMessage = { id: `local-${Date.now()}`, role: 'user', taskId: sent.taskId, text: prompt.trim() || '请结合本次上传文件协助分析。', attachments: selectedFiles.map(file => file.name), createdAt }
       const assistant: ChatMessage = { id: String(sent.messageId), serverId: sent.messageId, taskId: sent.taskId, role: 'assistant', text: '', status: 'generating', createdAt }
@@ -395,6 +411,7 @@ export default function FloatingAssistant({ contextLabel = '当前页面', conte
     if (busy || !message.taskId || !active) return
     try {
       const sent = await retryChatTask(message.taskId, replacementFiles)
+      recordMessageActivity(active, sent.activityAt)
       updateMessages(active.id, rows => [...rows, { id: String(sent.messageId), serverId: sent.messageId, taskId: sent.taskId, role: 'assistant', text: '', status: 'generating', createdAt: new Date().toISOString() }])
       const running = { taskId: sent.taskId, conversationId: active.id, messageId: sent.messageId, controller: new AbortController() }
       setRunningTasks(current => ({ ...current, [running.taskId]: running })); void followTask(running)
