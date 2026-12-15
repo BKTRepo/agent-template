@@ -5,6 +5,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { useAuthStore } from '../src/stores/authStore.ts'
 import { getChatTask, listChatTasks, listChatMessages, streamChatTask } from '../src/api/assistant.ts'
 import MessageTime from '../src/components/assistant/MessageTime.tsx'
+import AssistantSessions from '../src/components/assistant/AssistantSessions.tsx'
 
 const createdAt = '2026-12-08T10:00:00+08:00'
 const finishedAt = '2026-12-08T10:08:00+08:00'
@@ -64,4 +65,16 @@ test('实时、后台恢复和历史消息均保留服务端finished_at，用户
     await streamChatTask(5, value => updates.push(value), new AbortController().signal)
     assert.equal(updates[0].finishedAt, finishedAt)
   } finally { globalThis.fetch = original; useAuthStore.getState().setSession(null) }
+})
+
+test('历史会话始终显示创建时间，收藏、取消收藏和重命名不会改变日期', () => {
+  const conversation = { id: 'c1', title: '对话', favorite: false, createdAt, updatedAt: createdAt }
+  const afterFavorite = { ...conversation, favorite: true, updatedAt: finishedAt }
+  const afterUnfavorite = { ...afterFavorite, favorite: false, updatedAt: '2026-12-08T11:00:00+08:00' }
+  const afterRename = { ...afterUnfavorite, title: '新标题', updatedAt: '2026-12-09T11:00:00+08:00' }
+  for (const session of [conversation, afterFavorite, afterUnfavorite, afterRename]) {
+    const output = renderToStaticMarkup(React.createElement(AssistantSessions, { sessions: [session], activeId: session.id }))
+    assert.equal(output.match(/datetime="([^"]*)"/i)?.[1], createdAt)
+    assert.ok(output.includes(new Date(createdAt).toLocaleString('zh-CN')))
+  }
 })

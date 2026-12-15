@@ -314,7 +314,12 @@ export default function FloatingAssistant({ contextLabel = '当前页面', conte
   async function removeSession(conversationId: string) {
     try { await deleteChatConversation(conversationId); removeStoredManualKnowledge(conversationId); const rest = sessions.filter(row => row.id !== conversationId); setSessions(rest); setMessages(current => { const next = { ...current }; delete next[conversationId]; return next }); if (conversationId === activeId) { setActiveId(''); setSkillIds([]); setManualKnowledgeIds([]); setModel(null); if (rest[0]) void loadConversation(rest[0].id) } } catch (reason) { setError((reason as Error).message); throw reason }
   }
-  async function toggleFavorite(conversation: ChatConversation) { try { patchSession(await favoriteChatConversation(conversation.id, !conversation.favorite)) } catch (reason) { setError((reason as Error).message) } }
+  async function toggleFavorite(conversation: ChatConversation) {
+    try {
+      const saved = await favoriteChatConversation(conversation.id, !conversation.favorite)
+      setSessions(items => items.map(item => item.id === saved.id ? { ...item, favorite: saved.favorite } : item))
+    } catch (reason) { setError((reason as Error).message) }
+  }
   function addFiles(incoming: File[]) { const existing = files.map((file, index) => ({ id: String(index), name: file.name, size: file.size, lastModified: file.lastModified })); const result = validateResourceFiles(incoming, existing, chatFileExtensions, chatFileLimits); setFiles(previous => [...previous, ...result.accepted]); setError(result.errors.join('；')); return result }
   function addPastedImages(items: DataTransferItemList | null) {
     const suffixByMime: Record<string, string> = { 'image/png': '.png', 'image/jpeg': '.jpg' }
