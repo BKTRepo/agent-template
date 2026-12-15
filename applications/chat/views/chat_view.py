@@ -136,7 +136,7 @@ async def rename_conversation(body: ConversationRename, user: User = DependAuth)
 async def favorite_conversation(body: ConversationFavorite, user: User = DependAuth):
     row = await require_conversation(body.conversation_id, user.id)
     row.favorite = body.favorite
-    await row.save(update_fields=["favorite", "updated_time"])
+    await row.save(update_fields=["favorite"])
     schedule_history(user.id, row.id)
     return SuccessResponse(data=await conversation_data(row))
 

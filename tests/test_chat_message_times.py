@@ -59,6 +59,28 @@ class ChatMessageTimeTests(unittest.IsolatedAsyncioTestCase):
     def check_finished(self, data):
         self.assertEqual(datetime.fromisoformat(data['finished_at']).replace(tzinfo=None), self.finished)
 
+    async def test_favorite_toggle_preserves_conversation_time_and_order(self):
+        newer = await ChatConversation.create(user_id=self.user.id)
+        await ChatConversation.filter(id=self.conversation.id).update(updated_time=self.started)
+        await ChatConversation.filter(id=newer.id).update(updated_time=self.finished)
+        before = (await self.client.get('/chat/conversation/list')).json()['data']
+        self.assertEqual([row['id'] for row in before], [newer.id, self.conversation.id])
+        original = before[1]
+
+        for favorite in (True, False):
+            response = await self.client.post('/chat/conversation/favorite', json={
+                'conversation_id': self.conversation.id, 'favorite': favorite,
+            })
+            self.assertEqual(response.status_code, 200, response.text)
+            saved = response.json()['data']
+            self.assertEqual(saved['favorite'], favorite)
+            self.assertEqual(saved['created_time'], original['created_time'])
+            self.assertEqual(saved['updated_time'], original['updated_time'])
+            rows = (await self.client.get('/chat/conversation/list')).json()['data']
+            self.assertEqual([row['id'] for row in rows], [newer.id, self.conversation.id])
+            self.assertEqual(rows[1]['updated_time'], original['updated_time'])
+            self.assertEqual(rows[1]['favorite'], favorite)
+
     async def test_live_history_background_and_stream_use_same_database_end_time(self):
         for status in ('success', 'failed', 'cancelled'):
             await ChatTask.filter(id=self.task.id).update(status=status)
