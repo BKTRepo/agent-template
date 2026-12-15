@@ -21,7 +21,7 @@ from applications.chat.models.chat_model import (ChatArtifact, ChatArtifactCount
 from applications.chat.schemas.chat_schema import (ConversationCreate, ConversationFavorite, ConversationId,
                                                    ArtifactInput, ClarificationInput, ConversationRename, ConversationResources, FeedbackInput, SendInput, TaskInput)
 from applications.chat.services.chat_service import (clear_conversation, conversation_data,
-                                                     require_conversation, validate_resources)
+                                                     require_conversation, validate_resources, with_conversation_activity)
 from applications.chat.services.attachments import save_uploads, task_upload_dir, retain_task_uploads, copy_retry_uploads
 from applications.chat.services.history_files import history_store, schedule_history, sync_history, write_history_events
 from applications.chat.services.execution import start_task
@@ -58,10 +58,11 @@ async def list_conversations(search: str = "", favorite: bool | None = None,
     query = ChatConversation.filter(user_id=user.id, state=0)
     if favorite is not None:
         query = query.filter(favorite=favorite)
+    ordered = with_conversation_activity(query).order_by('-activity_time', '-id')
     if search.strip():
         term = search.strip().casefold()
         matches = []
-        for item in await query.order_by('-updated_time', '-id'):
+        for item in await ordered:
             await sync_history(user.id, item.id)
             contents = await asyncio.to_thread(history_store().message_contents, user.id, item.id, item.generation)
             visible_ids = set(await ChatMessage.filter(conversation_id=item.id, generation=item.generation).values_list('id', flat=True))
@@ -69,7 +70,7 @@ async def list_conversations(search: str = "", favorite: bool | None = None,
                 matches.append(item)
         return SuccessResponse(data=[await conversation_data(row) for row in matches[offset:offset + limit]], total=len(matches))
     total = await query.count()
-    rows = await query.order_by("-updated_time", "-id").offset(offset).limit(limit)
+    rows = await ordered.offset(offset).limit(limit)
     return SuccessResponse(data=[await conversation_data(row) for row in rows], total=total)
 
 
@@ -380,7 +381,8 @@ async def submit_message(conversation_id, content, selected_model, user, directo
         start_title_task(conversation.id, user.id, conversation.generation, auto_title, conversation.updated_time,
                          model, content, snapshot['attachments'])
     schedule_history(user.id, conversation.id)
-    return SuccessResponse(data={'task_id': task.id, 'message_id': assistant.id, 'status': task.status})
+    return SuccessResponse(data={'task_id': task.id, 'message_id': assistant.id, 'status': task.status,
+                                 'activity_time': assistant.created_time})
 
 
 async def require_task(task_id, user):
@@ -554,6 +556,7 @@ async def retry_task(old, user, directory=None):
     start_task(task.id)
     schedule_history(user.id, conversation.id)
     return SuccessResponse(data={'task_id': task.id, 'message_id': assistant.id, 'status': task.status,
+                                 'activity_time': assistant.created_time,
                                  'attachments_supplied': bool(directory)})
 
 

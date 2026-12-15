@@ -1,12 +1,26 @@
 """会话权限、资源选择与清空的共享业务规则。"""
 
 from fastapi import HTTPException
+from tortoise.expressions import RawSQL
+from tortoise.fields import DatetimeField
 from tortoise.transactions import in_transaction
 
 from applications.chat.models.chat_model import ChatCleanup, ChatConversation, ChatMessage, ChatTask
 from applications.knowledge_base.services.platform_service import KnowledgeError, KnowledgeService
 from applications.wrq.agent.services.developer_skill_crud import DeveloperError
 from applications.wrq.agent.services.skill_catalog_service import SkillCatalogService
+
+_ACTIVITY_TIME_FIELD = DatetimeField()
+
+
+def with_conversation_activity(query):
+    """Use the latest message of the visible generation, including for existing conversations."""
+    # The conversation/generation/id index supports this lookup without scanning the message history.
+    return query.annotate(activity_time=RawSQL('''COALESCE((
+        SELECT cm.created_time FROM chat_messages AS cm
+        WHERE cm.conversation_id = chat_conversations.id AND cm.generation = chat_conversations.generation
+        ORDER BY cm.id DESC LIMIT 1
+    ), chat_conversations.created_time)'''))
 
 
 async def require_conversation(conversation_id, user_id, *, connection=None):
@@ -74,9 +88,13 @@ async def clear_conversation(conversation_id, user_id, *, delete=False):
 async def conversation_data(conversation):
     unread = await ChatMessage.filter(conversation_id=conversation.id, generation=conversation.generation,
                                       role="assistant", unread=True).count()
+    activity_time = getattr(conversation, 'activity_time', None)
+    if activity_time is None:
+        times = await with_conversation_activity(ChatConversation.filter(id=conversation.id)).values_list('activity_time', flat=True)
+        activity_time = times[0] if times else conversation.created_time
     return {"id": conversation.id, "title": conversation.title, "favorite": conversation.favorite,
             "generation": conversation.generation, "skills": conversation.skills,
             "system_skills": conversation.system_skills or [], "workflow_context": conversation.workflow_context,
             "knowledge_bases": conversation.knowledge_bases, "model": conversation.model,
             "unread_count": unread, "created_time": conversation.created_time,
-            "updated_time": conversation.updated_time}
+            "updated_time": conversation.updated_time, "activity_time": _ACTIVITY_TIME_FIELD.to_python_value(activity_time)}
