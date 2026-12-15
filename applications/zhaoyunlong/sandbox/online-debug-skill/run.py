@@ -13,6 +13,7 @@ from typing import Any
 INPUT_ROOT = Path("/input")
 OUTPUT_ROOT = Path("/output")
 RESULT_PREFIX = "SKILL_SANDBOX_RESULT="
+MODEL_FAILURE_PREFIX = "SKILL_SANDBOX_MODEL_FAILURE="
 MAX_DISPLAY_CHARS = 200_000
 MAX_ERROR_DETAIL_CHARS = 4_000
 RESULT_FILE_SUFFIXES = frozenset({".txt", ".md", ".json", ".csv", ".xlsx", ".docx", ".pdf"})
@@ -68,7 +69,7 @@ Skill 定义中引用的附件相对路径以 /input/resources 为根目录。
 完成后在最终回复中用简短中文说明生成了哪些结果文件。"""
 
 
-async def call_agent(prompt: str) -> tuple[str, dict[str, Any]]:
+async def call_agent(prompt: str, *, on_attempt_failure=None) -> tuple[str, dict[str, Any]]:
     """运行 Agent 并保留实际知识检索的凭证。"""
     from agents import Agent, Runner, function_tool
     from agents.mcp import MCPServerStdio
@@ -84,15 +85,9 @@ async def call_agent(prompt: str) -> tuple[str, dict[str, Any]]:
     knowledge_required = bool(os.environ.get('KNOWLEDGE_RUN_TOKEN'))
     receipts = {}
     route = None
-    ccr_failure = None
     phase = '初始化模型'
     text_chars = 0
     tool_seen = False
-
-    def record_fallback(_model, reason):
-        nonlocal ccr_failure
-        if ccr_failure is None:
-            ccr_failure = reason
 
     def execution_context():
         if route is None:
@@ -108,7 +103,7 @@ async def call_agent(prompt: str) -> tuple[str, dict[str, Any]]:
     try:
         max_turns = positive_setting('AGENT_MAX_TURNS', 100)
         async with AsyncExitStack() as stack:
-            route = await stack.enter_async_context(model_session(model, on_fallback=record_fallback))
+            route = await stack.enter_async_context(model_session(model, on_attempt_failure=on_attempt_failure))
             tools = workspace_tools('/tmp')
             if knowledge_required:
                 phase = '启动知识检索工具'
@@ -167,8 +162,6 @@ async def call_agent(prompt: str) -> tuple[str, dict[str, Any]]:
             raise DebugExecutionError('流式调用结束后没有返回有效的最终文本')
     except Exception as exc:
         detail = str(exc) if isinstance(exc, DebugExecutionError) else error_detail(exc)
-        if ccr_failure:
-            detail += f'；CCR 切换直连原因：{ccr_failure[:600]}'
         raise DebugExecutionError(f'OpenAI Agents SDK 执行失败（{execution_context()}）：{detail}') from None
     return result.final_output.strip(), {
         'knowledge_search_ids': sorted(receipts),
@@ -181,6 +174,15 @@ async def call_agent(prompt: str) -> tuple[str, dict[str, Any]]:
 
 def main() -> int:
     """输出模型摘要和结构化执行结果，供宿主机收集最终产物。"""
+    failed_attempts = 0
+
+    def report_attempt_failure(route, model, duration_ms, error):
+        nonlocal failed_attempts
+        failed_attempts += 1
+        print(MODEL_FAILURE_PREFIX + json.dumps({
+            'attempt': failed_attempts, 'route': route, 'model': model, 'duration_ms': duration_ms, 'error': error,
+        }, ensure_ascii=False), flush=True)
+
     try:
         request = load_request()
         if not Path('/.dockerenv').is_file():
@@ -189,7 +191,7 @@ def main() -> int:
         from keenrobot_sandbox_agents import protect_process_environment
 
         protect_process_environment()
-        result, summary = asyncio.run(call_agent(build_prompt(request)))
+        result, summary = asyncio.run(call_agent(build_prompt(request), on_attempt_failure=report_attempt_failure))
         OUTPUT_ROOT.mkdir(parents=True, exist_ok=True)
         result_files = sorted(
             (

@@ -12,7 +12,9 @@ from typing import Any
 from applications.zhaoyunlong.models.online_debug_run_model import OnlineDebugRun as OnlineDebugRunModel
 from services.sandbox_agents import safe_error_text
 
-from .online_debug_service import DEFAULT_RESULT_RETENTION_SECONDS, OnlineDebugError, OnlineDebugService
+from .online_debug_service import (
+    DEFAULT_RESULT_RETENTION_SECONDS, MAX_DEBUG_ERROR_CHARS, OnlineDebugError, OnlineDebugService,
+)
 
 
 class OnlineDebugRunNotFoundError(OnlineDebugError):
@@ -109,7 +111,8 @@ class OnlineDebugRunService:
             if model_id:
                 context += f'；选用模型={model_id}'
             detail = str(exc) if isinstance(exc, OnlineDebugError) else f'{type(exc).__name__}：{exc}'
-            error = safe_error_text(f'{context}；{detail}', limit=3000, secrets=(payload.get('_knowledge_token'),))
+            error = safe_error_text(f'{context}；{detail}', limit=MAX_DEBUG_ERROR_CHARS,
+                                    secrets=(payload.get('_knowledge_token'),))
             await OnlineDebugRunModel.filter(id=record_id).update(
                 status="failed",
                 finished_at=finished_at,
@@ -252,7 +255,7 @@ class OnlineDebugRunService:
     @staticmethod
     def _get_public_error_message(detail: str) -> str:
         """将模型服务的临时不可用错误转换为前端统一提示。"""
-        final_error = detail.partition('；CCR 切换直连原因：')[0]
+        final_error = detail.partition('；模型失败尝试：')[0].partition('；CCR 切换直连原因：')[0]
         status = re.search(r'\bHTTP (\d{3})\b', final_error)
         if 'OpenAI Agents SDK' in final_error and status and status[1] in {'429', '500', '504'}:
             return '模型不可用，请稍后再试'

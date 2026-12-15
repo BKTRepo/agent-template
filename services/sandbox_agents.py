@@ -6,9 +6,11 @@ import math
 import os
 import re
 import signal
+import time
 from contextlib import AsyncExitStack, aclosing, asynccontextmanager
 from pathlib import Path
 
+import httpcore
 import httpx
 from agents import ModelSettings, OpenAIChatCompletionsModel, function_tool, set_tracing_disabled
 from agents.tool_context import ToolContext
@@ -20,15 +22,16 @@ _DIRECT_MODEL_ERRORS = frozenset({
     'model_not_found', 'model_not_supported', 'model_not_available',
     'model_unavailable', 'model_overloaded', 'model_rate_limit_exceeded',
 })
+_TRANSPORT_EXCEPTIONS = (httpx.TransportError, httpcore.TimeoutException, httpcore.NetworkError, httpcore.ProtocolError)
 _TRANSPORT_ERRORS = {
-    httpx.ConnectTimeout: '连接模型地址超时',
-    httpx.ReadTimeout: '等待模型响应数据超时',
-    httpx.WriteTimeout: '向模型发送请求超时',
-    httpx.PoolTimeout: '等待可用 HTTP 连接超时',
-    httpx.ConnectError: '无法建立连接',
-    httpx.ReadError: '读取响应时连接中断',
-    httpx.WriteError: '发送请求时连接中断',
-    httpx.RemoteProtocolError: '对端提前关闭连接或返回了无效的 HTTP 响应',
+    'ConnectTimeout': '连接模型地址超时',
+    'ReadTimeout': '等待模型响应数据超时',
+    'WriteTimeout': '向模型发送请求超时',
+    'PoolTimeout': '等待可用 HTTP 连接超时',
+    'ConnectError': '无法建立连接',
+    'ReadError': '读取响应时连接中断',
+    'WriteError': '发送请求时连接中断',
+    'RemoteProtocolError': '对端提前关闭连接或返回了无效的 HTTP 响应',
 }
 
 
@@ -92,11 +95,12 @@ def model_settings(*, tools=False):
 
 
 class CCRChatModel(OpenAIChatCompletionsModel):
-    def __init__(self, model, client, direct_models, on_fallback):
+    def __init__(self, model, client, direct_models, on_fallback, on_attempt_failure):
         super().__init__(model=model, openai_client=client)
         self._standby_models = iter(direct_models)
         self._direct_model = None
         self._on_fallback = on_fallback
+        self._on_attempt_failure = on_attempt_failure
 
     @property
     def route(self):
@@ -118,18 +122,26 @@ class CCRChatModel(OpenAIChatCompletionsModel):
             self._on_fallback(standby.model, error_detail(error))
         return True
 
+    def _report_attempt_failure(self, error, started):
+        if self._on_attempt_failure:
+            duration_ms = round((time.monotonic() - started) * 1000)
+            self._on_attempt_failure(self.route, self.active_model_name, duration_ms, error_detail(error, message_limit=240))
+
     async def get_response(self, *args, **kwargs):
         while True:
             target = self._direct_model or super()
+            started = time.monotonic()
             try:
                 return await target.get_response(*args, **kwargs)
             except (APIError, httpx.HTTPError) as error:
+                self._report_attempt_failure(error, started)
                 if not self._advance_route(error):
                     raise
 
     async def stream_response(self, *args, **kwargs):
         while True:
             target = self._direct_model or super()
+            started = time.monotonic()
             initial_events = []
             output_started = False
             try:
@@ -145,12 +157,13 @@ class CCRChatModel(OpenAIChatCompletionsModel):
                         yield event
                 return
             except (APIError, httpx.HTTPError) as error:
+                self._report_attempt_failure(error, started)
                 if output_started or not self._advance_route(error):
                     raise
 
 
 @asynccontextmanager
-async def model_session(model, *, config=None, primary_client=None, on_fallback=None, read_timeout=None):
+async def model_session(model, *, config=None, primary_client=None, on_fallback=None, on_attempt_failure=None, read_timeout=None):
     config = os.environ if config is None else config
     set_tracing_disabled(True)
     async with AsyncExitStack() as stack:
@@ -162,16 +175,17 @@ async def model_session(model, *, config=None, primary_client=None, on_fallback=
         if names:
             direct_client = await stack.enter_async_context(openai_client(config, fallback=True, read_timeout=read_timeout))
             direct_models = [OpenAIChatCompletionsModel(model=name, openai_client=direct_client) for name in names]
-        yield CCRChatModel(model, client, direct_models, on_fallback)
+        yield CCRChatModel(model, client, direct_models, on_fallback, on_attempt_failure)
 
 
-def error_detail(exc):
+def error_detail(exc, *, message_limit=800):
     error_type = type(exc).__name__
-    if isinstance(exc, (APIConnectionError, httpx.TransportError)):
+    if isinstance(exc, (APIConnectionError, *_TRANSPORT_EXCEPTIONS)):
         cause = exc
         while cause is not None:
-            if (reason := _TRANSPORT_ERRORS.get(type(cause))) is not None:
-                return f'{error_type} ({type(cause).__name__})：{reason}'
+            cause_type = type(cause).__name__
+            if isinstance(cause, _TRANSPORT_EXCEPTIONS) and (reason := _TRANSPORT_ERRORS.get(cause_type)):
+                return f'{error_type} ({cause_type})：{reason}'
             if isinstance(cause, ConnectionResetError):
                 return f'{error_type} (ConnectionResetError)：连接被重置'
             cause = cause.__cause__
@@ -194,7 +208,7 @@ def error_detail(exc):
         if message is None and isinstance(body, str) and not body.lstrip().startswith(('<', '{', '[')):
             message = body
         if isinstance(message, str) and message.strip():
-            label += '：' + safe_error_text(message)
+            label += '：' + safe_error_text(message, limit=message_limit)
         return safe_error_text(label, limit=1200)
     message = str(exc)
     if message.startswith('Invalid JSON input for tool '):

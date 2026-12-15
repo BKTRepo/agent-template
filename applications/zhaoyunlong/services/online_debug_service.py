@@ -24,7 +24,9 @@ from .online_debug_file_parser import MAX_ORIGINAL_RESOURCE_BYTES, ORIGINAL_RESO
 
 
 _RESULT_PREFIX = "SKILL_SANDBOX_RESULT="
+_MODEL_FAILURE_PREFIX = "SKILL_SANDBOX_MODEL_FAILURE="
 DEFAULT_RESULT_RETENTION_SECONDS = 24 * 60 * 60
+MAX_DEBUG_ERROR_CHARS = 15000
 _RUN_ID_PATTERN = re.compile(r"^[a-f0-9]{32}$")
 _MAX_RESULT_DOCUMENTS = 20
 _MAX_RESULT_FILE_BYTES = 20 * 1024 * 1024
@@ -176,7 +178,8 @@ class OnlineDebugService:
             shutil.rmtree(work_dir, ignore_errors=True)
             detail = str(exc) if isinstance(exc, OnlineDebugError) else f'{type(exc).__name__}：{exc}'
             secrets = [model_environment.get(key) for key in ('OPENAI_API_KEY', 'AGENT_FALLBACK_API_KEY', 'KNOWLEDGE_RUN_TOKEN')]
-            raise OnlineDebugError(f'步骤={phase}；{safe_error_text(detail, limit=2600, secrets=secrets)}') from exc
+            detail = safe_error_text(detail, limit=MAX_DEBUG_ERROR_CHARS - 512, secrets=secrets)
+            raise OnlineDebugError(f'步骤={phase}；{detail}') from exc
 
     def get_document(
         self, run_id: str, owner_id: int, is_superuser: bool, filename: str | None = None,
@@ -408,7 +411,33 @@ class OnlineDebugService:
                 lines = result.stderr.strip().splitlines()
                 docker_error = next((line for line in lines if line.startswith(('docker:', 'Error response from daemon:'))), '')
                 detail = docker_error or (lines[-1] if lines else '')
-        return f'{context}；{detail}' if detail else context
+        message = f'{context}；{detail}' if detail else context
+        attempts = OnlineDebugService._format_failed_model_attempts(result.stdout)
+        if attempts:
+            message += '；模型失败尝试：' + '；'.join(attempts)
+        return message
+
+    @staticmethod
+    def _format_failed_model_attempts(stdout: str) -> list[str]:
+        attempts = {}
+        for line in stdout.splitlines():
+            if not line.startswith(_MODEL_FAILURE_PREFIX):
+                continue
+            try:
+                event = json.loads(line.removeprefix(_MODEL_FAILURE_PREFIX))
+            except ValueError:
+                continue
+            if not isinstance(event, dict):
+                continue
+            number, route = event.get('attempt'), event.get('route')
+            model, duration_ms, error = event.get('model'), event.get('duration_ms'), event.get('error')
+            if (not isinstance(number, int) or number < 1 or route not in ('ccr', 'direct')
+                    or not isinstance(model, str) or not isinstance(duration_ms, int) or not isinstance(error, str)):
+                continue
+            label = 'CCR' if route == 'ccr' else '直连'
+            # Docker 超时后再次收集 stdout 可能带回相同事件。
+            attempts[number] = f'#{number} {label} 模型={model}，耗时={duration_ms} ms，{error}'
+        return [attempts[number] for number in sorted(attempts)]
 
     @staticmethod
     def _validate_payload(payload: dict[str, Any]) -> None:
