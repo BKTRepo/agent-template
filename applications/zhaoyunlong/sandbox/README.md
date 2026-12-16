@@ -20,7 +20,7 @@ applications/zhaoyunlong/sandbox_results/
 
 ## 模型网关
 
-在线调试沙箱使用 OpenAI Agents SDK，并与悬浮对话共用 CCR 和备用直连配置。在线调试不会向用户弹出交互式澄清。模型地址、密钥和模型映射见[悬浮对话台模型配置](../../chat/README.md#模型配置)。升级后需要重新构建沙箱镜像，以安装新版 SDK。
+在线调试沙箱使用 OpenAI Agents SDK，与悬浮对话共用模型路由配置。调用顺序、地址、密钥和模型映射见[悬浮对话台模型配置](../../chat/README.md#模型配置)。在线调试只运行执行工具。升级 SDK 后需要重新构建沙箱镜像。
 
 ## 接口
 

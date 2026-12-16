@@ -407,9 +407,11 @@ async def _read_events(process, task, assistant_id, skill_ids, user_id, input_di
                 elif event.get('type') == 'model_fallback' and diagnostics:
                     model = event.get('model')
                     reason = diagnostics.redact(str(event.get('reason') or ''))
-                    ccr_reason = reason if diagnostics.summary.get('model_route') == 'ccr' else diagnostics.summary.get('ccr_fallback_reason')
-                    diagnostics.update(model_route='direct', actual_model=model, ccr_fallback_reason=ccr_reason)
-                    diagnostics.event('model_fallback', model=model, reason=reason)
+                    previous_route = diagnostics.summary.get('model_route')
+                    route = 'ccr' if event.get('route') == 'ccr' else 'direct'
+                    diagnostics.update(model_route=route, actual_model=model,
+                                       model_fallback_reason=reason, model_fallback_from=previous_route)
+                    diagnostics.event('model_fallback', from_route=previous_route, route=route, model=model, reason=reason)
                 elif event.get('type') == 'execution_trace' and task.runtime_context is not None:
                     trace = task.runtime_context.setdefault('execution_trace', [])
                     if len(trace) < 100 and isinstance(event.get('id'), str):
@@ -730,8 +732,11 @@ async def execute_task(task_id):
         request, packages = await build_request(task, conversation)
         environment = await asyncio.to_thread(sandbox_model_environment, task.model)
         diagnostics.set_secrets(environment)
-        diagnostics.update(model=environment.get('OPENAI_MODEL'), model_route='ccr', actual_model=None,
-                           ccr_fallback_reason=None,
+        direct_models = json.loads(environment.get('AGENT_FALLBACK_MODELS') or '[]')
+        uses_direct = bool(direct_models) and (
+            environment['CHAT_MODEL_ROUTE_PRIORITY'] == 'direct' or not environment.get('OPENAI_BASE_URL'))
+        diagnostics.update(model=environment.get('OPENAI_MODEL'), model_route='direct' if uses_direct else 'ccr',
+                           actual_model=direct_models[0] if uses_direct else environment.get('OPENAI_MODEL'),
                            output_token_limit=environment.get('AGENT_MAX_OUTPUT_TOKENS', str(DEFAULT_MODEL_OUTPUT_TOKENS)),
                            execution_timeout_seconds=PROJECT_CONFIG.CHAT_SANDBOX_TIMEOUT_SECONDS)
         for variable, setting in (('PIP_INDEX_URL', PROJECT_CONFIG.CHAT_PIP_INDEX_URL),
@@ -868,8 +873,10 @@ async def execute_task(task_id):
                 model = diagnostics.summary.get('actual_model') or diagnostics.summary.get('model')
                 if route and model:
                     context.extend([f'链路={"CCR" if route == "ccr" else "直连"}', f'模型={model}'])
-                if reason := diagnostics.summary.get('ccr_fallback_reason'):
-                    detail += '；CCR 切换直连原因：' + str(reason)[:600]
+                if reason := diagnostics.summary.get('model_fallback_reason'):
+                    labels = {('ccr', 'direct'): 'CCR 切换直连原因', ('direct', 'ccr'): '直连切换 CCR 原因'}
+                    label = labels.get((diagnostics.summary.get('model_fallback_from'), route), '切换模型原因')
+                    detail += f'；{label}：' + str(reason)[:600]
         LOGGER.warning('悬浮窗任务执行失败: task_id={}, type={}', task_id, type(exc).__name__)
         try:
             error = '；'.join([*context, detail])

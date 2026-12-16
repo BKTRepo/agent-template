@@ -140,8 +140,8 @@ async def main():
 async def run_conversation(client, router, request, *, work_dir=Path('/work')):
     from keenrobot_sandbox_agents import model_session
 
-    def report_fallback(model, reason):
-        emit({'type': 'model_fallback', 'model': model, 'reason': reason})
+    def report_fallback(route, model, reason):
+        emit({'type': 'model_fallback', 'route': route, 'model': model, 'reason': reason})
 
     async with model_session(request['model'], primary_client=client, on_fallback=report_fallback) as model:
         await _run_conversation(model, router, request, work_dir)

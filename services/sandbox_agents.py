@@ -7,12 +7,13 @@ import os
 import re
 import signal
 import time
+from collections import deque
 from contextlib import AsyncExitStack, aclosing, asynccontextmanager
 from pathlib import Path
 
 import httpcore
 import httpx
-from agents import ModelSettings, OpenAIChatCompletionsModel, function_tool, set_tracing_disabled
+from agents import Model, ModelSettings, OpenAIChatCompletionsModel, function_tool, set_tracing_disabled
 from agents.tool_context import ToolContext
 from openai import APIConnectionError, APIError, AsyncOpenAI, omit
 
@@ -64,10 +65,10 @@ def direct_model_unavailable(error):
     return status in {None, 400, 404, 429} and isinstance(code, str) and code in _DIRECT_MODEL_ERRORS
 
 
-def openai_client(config, *, fallback=False, read_timeout=None):
-    prefix = 'AGENT_FALLBACK_' if fallback else 'OPENAI_'
+def openai_client(config, *, direct=False, read_timeout=None):
+    prefix = 'AGENT_FALLBACK_' if direct else 'OPENAI_'
     base, key = config[prefix + 'BASE_URL'], config.get(prefix + 'API_KEY', '')
-    mode = 'bearer' if fallback else config.get('AGENT_CCR_AUTH_MODE', 'bearer')
+    mode = 'bearer' if direct else config.get('AGENT_CCR_AUTH_MODE', 'bearer')
     headers = {}
     if mode != 'bearer':
         headers['Authorization'] = omit
@@ -94,32 +95,40 @@ def model_settings(*, tools=False):
     )
 
 
-class CCRChatModel(OpenAIChatCompletionsModel):
-    def __init__(self, model, client, direct_models, on_fallback, on_attempt_failure):
-        super().__init__(model=model, openai_client=client)
-        self._standby_models = iter(direct_models)
-        self._direct_model = None
+def model_route_priority(value):
+    priority = (value or '').strip().lower() or 'direct'
+    if priority not in {'ccr', 'direct'}:
+        raise RuntimeError('CHAT_MODEL_ROUTE_PRIORITY 只能设置为 direct 或 ccr')
+    return priority
+
+
+class RoutedChatModel(Model):
+    def __init__(self, candidates, on_fallback, on_attempt_failure):
+        self._standby = deque(candidates)
+        if not self._standby:
+            raise RuntimeError('未配置可用的模型调用链路')
+        self.route, self._active_model = self._standby.popleft()
         self._on_fallback = on_fallback
         self._on_attempt_failure = on_attempt_failure
 
     @property
-    def route(self):
-        return 'ccr' if self._direct_model is None else 'direct'
-
-    @property
     def active_model_name(self):
-        return self.model if self._direct_model is None else self._direct_model.model
+        return self._active_model.model
 
     def _advance_route(self, error):
-        can_switch = gateway_unavailable if self._direct_model is None else direct_model_unavailable
-        if not can_switch(error):
+        if self.route == 'ccr':
+            if not gateway_unavailable(error):
+                return False
+        elif not direct_model_unavailable(error):
+            if getattr(error, 'status_code', None) not in {401, 402, 403, 429}:
+                return False
+            # Direct models share credentials. Only an unused CCR route can help here.
+            self._standby = deque(candidate for candidate in self._standby if candidate[0] == 'ccr')
+        if not self._standby:
             return False
-        standby = next(self._standby_models, None)
-        if standby is None:
-            return False
-        self._direct_model = standby
+        self.route, self._active_model = self._standby.popleft()
         if self._on_fallback:
-            self._on_fallback(standby.model, error_detail(error))
+            self._on_fallback(self.route, self.active_model_name, error_detail(error))
         return True
 
     def _report_attempt_failure(self, error, started):
@@ -129,10 +138,9 @@ class CCRChatModel(OpenAIChatCompletionsModel):
 
     async def get_response(self, *args, **kwargs):
         while True:
-            target = self._direct_model or super()
             started = time.monotonic()
             try:
-                return await target.get_response(*args, **kwargs)
+                return await self._active_model.get_response(*args, **kwargs)
             except (APIError, httpx.HTTPError) as error:
                 self._report_attempt_failure(error, started)
                 if not self._advance_route(error):
@@ -140,12 +148,11 @@ class CCRChatModel(OpenAIChatCompletionsModel):
 
     async def stream_response(self, *args, **kwargs):
         while True:
-            target = self._direct_model or super()
             started = time.monotonic()
             initial_events = []
             output_started = False
             try:
-                async with aclosing(target.stream_response(*args, **kwargs)) as stream:
+                async with aclosing(self._active_model.stream_response(*args, **kwargs)) as stream:
                     async for event in stream:
                         if not output_started:
                             if event.type in {'response.created', 'response.in_progress'}:
@@ -165,17 +172,24 @@ class CCRChatModel(OpenAIChatCompletionsModel):
 @asynccontextmanager
 async def model_session(model, *, config=None, primary_client=None, on_fallback=None, on_attempt_failure=None, read_timeout=None):
     config = os.environ if config is None else config
+    priority = model_route_priority(config.get('CHAT_MODEL_ROUTE_PRIORITY'))
     set_tracing_disabled(True)
     async with AsyncExitStack() as stack:
-        client = primary_client or await stack.enter_async_context(openai_client(config, read_timeout=read_timeout))
+        ccr_client = primary_client
+        if ccr_client is None and config.get('OPENAI_BASE_URL'):
+            ccr_client = await stack.enter_async_context(openai_client(config, read_timeout=read_timeout))
+        ccr_model = OpenAIChatCompletionsModel(model=model, openai_client=ccr_client) if ccr_client else None
         names = json.loads(config['AGENT_FALLBACK_MODELS']) if config.get('AGENT_FALLBACK_MODELS') else []
         if not names and (legacy_name := config.get('AGENT_FALLBACK_MODEL')):
             names = [legacy_name]
         direct_models = []
         if names:
-            direct_client = await stack.enter_async_context(openai_client(config, fallback=True, read_timeout=read_timeout))
+            direct_client = await stack.enter_async_context(openai_client(config, direct=True, read_timeout=read_timeout))
             direct_models = [OpenAIChatCompletionsModel(model=name, openai_client=direct_client) for name in names]
-        yield CCRChatModel(model, client, direct_models, on_fallback, on_attempt_failure)
+        direct_candidates = [('direct', candidate) for candidate in direct_models]
+        ccr_candidates = [('ccr', ccr_model)] if ccr_model else []
+        candidates = ccr_candidates + direct_candidates if priority == 'ccr' else direct_candidates + ccr_candidates
+        yield RoutedChatModel(candidates, on_fallback, on_attempt_failure)
 
 
 def error_detail(exc, *, message_limit=800):

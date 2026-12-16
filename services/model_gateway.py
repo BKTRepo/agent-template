@@ -1,4 +1,4 @@
-"""悬浮窗和在线调试的 CCR 模型目录及备用直连配置。"""
+"""悬浮窗和在线调试的模型目录、直连及 CCR 配置。"""
 import json
 import os
 import re
@@ -10,8 +10,10 @@ from urllib.parse import urlsplit
 import httpx
 from dotenv import dotenv_values
 
-from services.sandbox_agents import gateway_unavailable
+from configure import LOGGER
+from services.sandbox_agents import gateway_unavailable, model_route_priority
 
+_ROUTE_FILE = Path('/data/model_route.conf')
 _OPTIONAL_ENV = ('AGENT_MAX_TURNS', 'AGENT_MAX_OUTPUT_TOKENS', 'AGENT_MODEL_READ_TIMEOUT_SECONDS')
 _cache = {}
 _lock = threading.Lock()
@@ -23,6 +25,19 @@ def _values():
     def value(name):
         return (os.environ.get(name) or file_values.get(name) or '').strip()
     return value
+
+
+def _route_priority(default):
+    # 每次构建任务环境时读取一次，已启动的沙箱继续使用自己的环境快照。
+    try:
+        override = _ROUTE_FILE.read_text(encoding='utf-8-sig').strip()
+        if override:
+            return model_route_priority(override)
+    except FileNotFoundError:
+        pass
+    except (OSError, UnicodeError, RuntimeError) as exc:
+        LOGGER.warning('无法使用模型路由文件 {}，回退到环境配置，原因={}', _ROUTE_FILE, type(exc).__name__)
+    return model_route_priority(default)
 
 
 def _base_url(value):
@@ -49,6 +64,17 @@ def _direct_connection(value):
     if address and key:
         return _base_url(address), key
     return None
+
+
+def _connections(value):
+    direct = _direct_connection(value)
+    try:
+        ccr = _connection(value)
+    except RuntimeError:
+        if direct is None:
+            raise
+        ccr = None
+    return direct, ccr
 
 
 def _ccr_models(base, auth, key):
@@ -82,13 +108,17 @@ def _ccr_models(base, auth, key):
         return ids, True
 
 
-def _registry(value):
+def _registry(value, direct, ccr):
     raw = value('CHAT_MODEL_REGISTRY')
     if not raw:
-        ids, ccr_available = _ccr_models(*_connection(value))
         upstream = value('INTRANET_CHAT_MODEL')
-        # An explicit upstream default keeps discovery usable on a cold start without CCR.
-        if not ccr_available and upstream and _direct_connection(value):
+        try:
+            ids, ccr_available = _ccr_models(*ccr) if ccr else ((), False)
+        except RuntimeError:
+            if not (upstream and direct):
+                raise
+            ids, ccr_available = (), False
+        if (not ccr_available or not ids) and upstream and direct:
             if not any(model.partition('/')[2] == upstream or model == upstream for model in ids):
                 ids = (*ids, upstream)
         return [{'id': model, 'ccr_model': model, 'display_name': model.partition('/')[2] or model,
@@ -127,9 +157,8 @@ def _registry(value):
 
 def configured_model_registry():
     value = _values()
-    _connection(value)
     return [{'id': row['id'], 'model_name': row['ccr_model'], 'display_name': row['display_name']}
-            for row in _registry(value)]
+            for row in _registry(value, *_connections(value))]
 
 
 def model_ids():
@@ -142,7 +171,7 @@ def configured_model_ids():
 
 def default_model():
     value = _values()
-    rows = _registry(value)
+    rows = _registry(value, *_connections(value))
     if not rows:
         raise RuntimeError('当前没有可用模型，请检查 CCR 或配置直连模型')
     preferred = value('CHAT_DEFAULT_MODEL')
@@ -151,13 +180,16 @@ def default_model():
 
 def model_environment(model):
     value = _values()
-    base, auth, key = _connection(value)
-    registry = _registry(value)
+    priority = _route_priority(value('CHAT_MODEL_ROUTE_PRIORITY'))
+    direct, ccr = _connections(value)
+    registry = _registry(value, direct, ccr)
     row = next((item for item in registry if item['id'] == model), None)
     if not row:
         raise RuntimeError('所选模型不在当前模型列表中，请重新选择')
-    result = {'OPENAI_BASE_URL': base, 'OPENAI_API_KEY': key, 'OPENAI_MODEL': row['ccr_model'],
-              'AGENT_CCR_AUTH_MODE': auth}
+    result = {'OPENAI_MODEL': row['ccr_model'], 'CHAT_MODEL_ROUTE_PRIORITY': priority}
+    if ccr:
+        base, auth, key = ccr
+        result.update(OPENAI_BASE_URL=base, OPENAI_API_KEY=key, AGENT_CCR_AUTH_MODE=auth)
     result.update({name: value(name) for name in _OPTIONAL_ENV if value(name)})
     for name, legacy in (('AGENT_MAX_TURNS', 'CLAUDE_MAX_TURNS'), ('AGENT_MAX_OUTPUT_TOKENS', 'CLAUDE_CODE_MAX_OUTPUT_TOKENS')):
         if name not in result and value(legacy):
@@ -177,16 +209,18 @@ def model_environment(model):
         if not names and upstream and upstream in {ccr_model, ccr_model.partition('/')[2]}:
             names = [upstream]
         direct_models.update(dict.fromkeys(names))
-    if direct_models and (direct := _direct_connection(value)):
+    if direct_models and direct:
         result.update(AGENT_FALLBACK_BASE_URL=direct[0], AGENT_FALLBACK_API_KEY=direct[1],
                       AGENT_FALLBACK_MODELS=json.dumps(list(direct_models)))
+    elif ccr is None:
+        raise RuntimeError('所选模型没有可用直连候选，请检查模型映射和行内模型配置')
     return result
 
 
 def sandbox_model_environment(model):
     value = _values()
     environment = model_environment(model)
-    if sandbox_url := value('CHAT_CCR_SANDBOX_BASE_URL'):
+    if 'OPENAI_BASE_URL' in environment and (sandbox_url := value('CHAT_CCR_SANDBOX_BASE_URL')):
         environment['OPENAI_BASE_URL'] = _base_url(sandbox_url)
     if 'AGENT_FALLBACK_MODELS' in environment and (sandbox_url := value('CHAT_DIRECT_SANDBOX_BASE_URL')):
         environment['AGENT_FALLBACK_BASE_URL'] = _base_url(sandbox_url)

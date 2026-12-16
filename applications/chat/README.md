@@ -8,13 +8,15 @@ UAT 同时保留原知识库问答 `/chat/stream`、`/chat/resume-query`、`/cha
 
 ## 模型配置
 
-悬浮对话台与开发者中心在线调试都用 OpenAI Agents SDK，通过 CCR 的 `/v1/chat/completions` 生成。填写 CCR 基础地址 `CHAT_CCR_BASE_URL`，不要带 `/chat/completions`。容器需要不同地址时填写 `CHAT_CCR_SANDBOX_BASE_URL`。CCR 支持 `bearer`、`api_key`（`x-api-key`）和 `none` 三种鉴权，默认使用 `bearer`。
+后端为每个新沙箱、会话标题和健康探测读取 `/data/model_route.conf`。文件中的 `direct` 或 `ccr` 优先于 `CHAT_MODEL_ROUTE_PRIORITY`。文件缺失、空白、不可读或内容无效时采用环境配置。运行中的沙箱沿用启动时的顺序。宿主机操作见[部署说明](../../deploy/README.md)。
 
-备用链路由同一个 SDK 直接请求模型服务的 Chat Completions 接口。地址和密钥优先取 `CHAT_DIRECT_BASE_URL`、`CHAT_DIRECT_API_KEY`，缺省时复用 `INTRANET_OPENAI_BASE_URL`、`INTRANET_MODEL_API_KEY`。容器可用 `CHAT_DIRECT_SANDBOX_BASE_URL` 覆盖直连地址。后台和沙箱容器均需能访问相应地址。
+悬浮对话台与开发者中心在线调试都用 OpenAI Agents SDK。`CHAT_MODEL_ROUTE_PRIORITY=direct` 表示直连优先（默认），`CHAT_MODEL_ROUTE_PRIORITY=ccr` 表示 CCR 优先。直连地址和密钥优先取 `CHAT_DIRECT_BASE_URL`、`CHAT_DIRECT_API_KEY`，缺省时复用 `INTRANET_OPENAI_BASE_URL`、`INTRANET_MODEL_API_KEY`。容器可用 `CHAT_DIRECT_SANDBOX_BASE_URL` 覆盖直连地址。
 
-应用先等待 CCR 完成上游调用及 CCR 自身的故障转移。CCR 请求上游模型超时或连接失败后，可返回 502、503 或 504。应用收到这些响应，遇到连接错误或达到自身读取超时时，可在当前轮尚未返回文本或工具调用前切到直连。CCR 的 400、401、403、429 按原错误结束。直连先按当前条目的 `direct_model` 顺序尝试，再按清单顺序尝试其他模型，重复的实际模型名只试一次。所有直连模型共用同一个服务地址和密钥。
+CCR 使用 `CHAT_CCR_BASE_URL` 和 `CHAT_CCR_API_KEY`。沙箱地址可用 `CHAT_CCR_SANDBOX_BASE_URL` 覆盖。CCR 支持 `bearer`、`api_key`（`x-api-key`）和 `none` 三种鉴权，默认使用 `bearer`。地址均填到 `/v1` 或服务根路径。后台和沙箱容器均需能访问相应地址。
 
-直连遇到连接失败、超时、服务端故障，或上游明确指出当前模型不存在、不可用或达到模型限流时，会继续尝试下一个候选。鉴权失败、余额或账户额度不足，以及未标明模型范围的 429 会结束本次尝试。当前轮已经返回文本或工具调用时保留原错误，避免重放。任务进入直连后继续使用当前直连模型，失败时可继续尝试尚未使用的候选。下一个任务重新优先尝试 CCR。悬浮窗诊断记录每次切换的 `model_fallback` 事件及实际模型名。
+直连先按当前条目的 `direct_model` 顺序尝试，再按清单顺序尝试其他模型，重复的实际模型名只试一次。连接失败、读取超时、部分服务端错误或明确的单模型不可用会触发切换。直连候选用尽或遇到鉴权失败、账户额度不足、未标明模型范围的 429 时，交给尚未尝试过的 CCR。CCR 遇到连接失败、读取超时或 502、503、504 时，切到尚未尝试的直连候选。参数格式类 400 保留原错误。
+
+当前轮已经返回文本或工具调用时保留原错误，避免重放。一次任务内后续模型调用继续使用当前链路和模型，新任务按配置中的顺序开始。悬浮窗诊断记录每次切换的链路、模型和原因。只配置了一条链路时直接使用该链路。
 
 日常推理读取超时由 `AGENT_MODEL_READ_TIMEOUT_SECONDS` 控制，默认 900 秒。连接超时为 5 秒。
 

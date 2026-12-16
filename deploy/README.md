@@ -37,7 +37,20 @@ docker compose ps -a
 
 Word（DOCX）转 PDF 服务随 Compose 启动，默认地址为 `http://document-preview:3000`，仅后端可从 Compose 内部网络访问。产出物中的 DOCX 段落编辑、XLSX 预览和单元格编辑、文本与代码编辑，以及 PDF.js 预览脚本和资源已随应用镜像提供，浏览器无需访问外部 CDN。
 
-悬浮对话和在线调试使用 OpenAI Agents SDK，通过 `http://ccr:3456/v1/chat/completions` 调用模型。当 CCR 请求上游模型超时或连接失败，且本轮尚未返回正文或工具调用时，后端可直连 OpenAI 兼容模型服务。现有 Compose 会从 `.env` 读取直连所需的地址和密钥。备用模型配置见[模型配置](../applications/chat/README.md#模型配置)。浏览器访问 `http://部署机内网IP:3458/?ccr_web_token=<CCR_WEB_AUTH_TOKEN>` 打开 CCR 管理页。3456 仅在容器网络内提供服务。CCR 的配置和界面修改保存在 `/zdhgj/keenrobo/ccr`。首次启动会从 `.env` 初始化模型源及凭据。已有部署变更上游时需同时更新 CCR 管理页面和 `.env`，使知识库和 CCR 使用同一配置。
+悬浮对话和在线调试使用 OpenAI Agents SDK。部署支持动态切换的版本后，可在宿主机写入 `${PLATFORM_DATA_DIR}/model_route.conf`，后端通过现有挂载读取 `/data/model_route.conf`。以下命令使用默认部署目录，按需选择其中一条。
+
+```bash
+# CCR 优先
+echo ccr > /zdhgj/keenrobo/app/model_route.conf
+# 直连优先
+echo direct > /zdhgj/keenrobo/app/model_route.conf
+# 恢复环境配置
+echo > /zdhgj/keenrobo/app/model_route.conf
+```
+
+修改文件后，新任务按新顺序调用，已启动的沙箱沿用启动时的配置，无需重启后端。文件缺失、空白、不可读或内容无效时使用后端容器启动时的 `CHAT_MODEL_ROUTE_PRIORITY`，默认值为 `direct`。切换条件见[模型配置](../applications/chat/README.md#模型配置)。
+
+浏览器访问 `http://部署机内网IP:3458/?ccr_web_token=<CCR_WEB_AUTH_TOKEN>` 打开 CCR 管理页。3456 仅在容器网络内提供服务。CCR 的配置和界面修改保存在 `/zdhgj/keenrobo/ccr`。首次启动会从 `.env` 初始化模型源及凭据。已有部署变更上游时需同时更新 CCR 管理页面和 `.env`，使知识库和 CCR 使用同一配置。
 
 CCR 使用 `keenrobot-ccr:3.1.3-20261119`，通过 `CCR_REQUEST_LOGS_ENABLED=true` 开启请求日志。SQLite 请求日志、正文和跟踪文件位于容器 `/data/.claude-code-router/app-data`，映射到宿主机 `${DATABASE_DATA_ROOT:-/zdhgj/keenrobo}/ccr/.claude-code-router/app-data`。已有 `/data` 根挂载也覆盖这个目录。入口会为已有配置启用请求日志，保留管理页面配置的上游模型和路由。容器重建后继续读取相同宿主机目录。
 

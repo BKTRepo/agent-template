@@ -42,10 +42,10 @@ def _get_redis():
 def _identity(model, config):
     # 配置变化后不能继续使用旧服务或旧凭证的健康结果；不保存凭证明文。
     value = '\0'.join(config.get(key, '') for key in (
-        'OPENAI_BASE_URL', 'OPENAI_MODEL', 'OPENAI_API_KEY', 'AGENT_CCR_AUTH_MODE',
+        'OPENAI_BASE_URL', 'OPENAI_MODEL', 'OPENAI_API_KEY', 'AGENT_CCR_AUTH_MODE', 'CHAT_MODEL_ROUTE_PRIORITY',
         'AGENT_FALLBACK_BASE_URL', 'AGENT_FALLBACK_MODELS', 'AGENT_FALLBACK_API_KEY'))
     digest = hashlib.sha256(value.encode()).hexdigest()[:20]
-    return f'chat:model-health:v1:{model}:{digest}'
+    return f'chat:model-health:v2:{model}:{digest}'
 
 
 def _unconfigured(model):
