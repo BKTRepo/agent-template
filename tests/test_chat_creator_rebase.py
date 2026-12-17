@@ -26,6 +26,11 @@ class CreatorArtifactExclusionTests(unittest.TestCase):
 
 
 class ClarificationTimeoutTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        # 澄清时还会写消息未读状态，隔离该写入，避免依赖其他用例遗留的数据库。
+        self.enterContext(patch.object(execution.ChatMessage, 'filter',
+                                       return_value=SimpleNamespace(update=AsyncMock())))
+
     def process(self, event):
         reader = asyncio.StreamReader()
         for value in [event, {'type': 'result', 'text': 'done'}]:

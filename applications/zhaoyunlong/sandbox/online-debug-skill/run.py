@@ -14,9 +14,10 @@ INPUT_ROOT = Path("/input")
 OUTPUT_ROOT = Path("/output")
 RESULT_PREFIX = "SKILL_SANDBOX_RESULT="
 MODEL_FAILURE_PREFIX = "SKILL_SANDBOX_MODEL_FAILURE="
-MAX_DISPLAY_CHARS = 200_000
+MODEL_FALLBACK_PREFIX = "SKILL_SANDBOX_MODEL_FALLBACK="
+MAX_DISPLAY_CHARS = 512
 MAX_ERROR_DETAIL_CHARS = 4_000
-RESULT_FILE_SUFFIXES = frozenset({".txt", ".md", ".json", ".csv", ".xlsx", ".docx", ".pdf"})
+MAX_REPAIRS = 2
 
 
 class DebugExecutionError(RuntimeError):
@@ -66,10 +67,11 @@ Skill 定义中引用的附件相对路径以 /input/resources 为根目录。
 
 支持的最终格式为：`.txt`、`.md`、`.json`、`.csv`、`.xlsx`、`.docx`、`.pdf`。普通文本可使用 Write 或 Edit 写入；生成 XLSX、DOCX、PDF 时可使用 Bash 调用容器内的 Python，并可使用已安装的 openpyxl、python-docx、reportlab。脚本和临时文件只能放在 `/tmp`，不要保留脚本、临时文件或其他中间文件在 /output。
 
-完成后在最终回复中用简短中文说明生成了哪些结果文件。"""
+工具的工作目录为 /tmp。请使用 /output 下的绝对路径保存最终文件，确认文件存在且非空后，再用简短中文说明生成了哪些结果文件。"""
 
 
-async def call_agent(prompt: str, *, on_attempt_failure=None) -> tuple[str, dict[str, Any]]:
+async def call_agent(prompt: str, *, on_attempt_failure=None, on_fallback=None,
+                     inspect_output=None) -> tuple[str, dict[str, Any]]:
     """运行 Agent 并保留实际知识检索的凭证。"""
     from agents import Agent, Runner, function_tool
     from agents.mcp import MCPServerStdio
@@ -103,7 +105,8 @@ async def call_agent(prompt: str, *, on_attempt_failure=None) -> tuple[str, dict
     try:
         max_turns = positive_setting('AGENT_MAX_TURNS', 100)
         async with AsyncExitStack() as stack:
-            route = await stack.enter_async_context(model_session(model, on_attempt_failure=on_attempt_failure))
+            route = await stack.enter_async_context(model_session(
+                model, on_attempt_failure=on_attempt_failure, on_fallback=on_fallback))
             tools = workspace_tools('/tmp')
             if knowledge_required:
                 phase = '启动知识检索工具'
@@ -140,7 +143,9 @@ async def call_agent(prompt: str, *, on_attempt_failure=None) -> tuple[str, dict
                           model=route, model_settings=model_settings(tools=True))
             history = [{'role': 'user', 'content': prompt}]
             requests = 0
-            for _ in range(3 if knowledge_required else 1):
+            repairs = 0
+            # 知识检索与文件补救共用两次追问预算。保留同一会话、工具现场和当前模型。
+            for attempt in range(MAX_REPAIRS + 1):
                 result = Runner.run_streamed(agent, history, max_turns=max_turns)
                 async for event in result.stream_events():
                     if event.type != 'raw_response_event':
@@ -151,15 +156,27 @@ async def call_agent(prompt: str, *, on_attempt_failure=None) -> tuple[str, dict
                     elif data.type == 'response.output_item.added' and data.item.type == 'function_call':
                         tool_seen = True
                 requests += result.context_wrapper.usage.requests
-                if not knowledge_required or receipts:
+                if not isinstance(result.final_output, str):
+                    raise DebugExecutionError('流式调用结束后没有返回有效的最终文本')
+                corrections = []
+                if knowledge_required and not receipts:
+                    corrections.append('未取得有效知识库检索证据。请调整关键词重新检索并核对交付文件。')
+                if inspect_output:
+                    scan = inspect_output()
+                    if not scan.files and not scan.error and attempt < MAX_REPAIRS:
+                        repairs += 1
+                        corrections.append(
+                            f'第 {repairs} 次文件补救。没有合格的交付文件，{scan.missing_detail()}。'
+                            '请先用工具检查 /tmp 和 /output。如有已生成的业务文件，请将其保存到 /output 根目录，'
+                            '否则请根据原始任务直接生成所需文件。使用支持的格式和绝对路径，确认文件非空。'
+                            '不要重复已完成的业务操作，不要用占位文件或完成说明代替交付物。')
+                if not corrections or attempt == MAX_REPAIRS:
                     break
                 history = result.to_input_list()
-                history.append({'role': 'user', 'content': '未取得有效知识库检索证据。请调整关键词重新检索并核对交付文件。'})
+                history.append({'role': 'user', 'content': '\n'.join(corrections)})
         if knowledge_required and not receipts:
             phase = '检查知识检索证据'
             raise DebugExecutionError('未取得有效知识库检索证据：未调用、查询失败或无命中')
-        if not isinstance(result.final_output, str):
-            raise DebugExecutionError('流式调用结束后没有返回有效的最终文本')
     except Exception as exc:
         detail = str(exc) if isinstance(exc, DebugExecutionError) else error_detail(exc)
         raise DebugExecutionError(f'OpenAI Agents SDK 执行失败（{execution_context()}）：{detail}') from None
@@ -168,6 +185,7 @@ async def call_agent(prompt: str, *, on_attempt_failure=None) -> tuple[str, dict
         'knowledge_receipts': [{'search_id': sid, 'tool_call_id': call_id} for sid, call_id in receipts.items()],
         'model': route.active_model_name,
         'model_route': route.route, 'agent_sdk': 'openai-agents',
+        'artifact_repairs': repairs, 'tool_seen': tool_seen,
         'num_turns': requests, 'duration_ms': round((time.monotonic() - start) * 1000),
     }
 
@@ -175,6 +193,11 @@ async def call_agent(prompt: str, *, on_attempt_failure=None) -> tuple[str, dict
 def main() -> int:
     """输出模型摘要和结构化执行结果，供宿主机收集最终产物。"""
     failed_attempts = 0
+
+    def report_fallback(route, model, reason):
+        print(MODEL_FALLBACK_PREFIX + json.dumps({
+            'route': route, 'model': model, 'reason': reason,
+        }, ensure_ascii=False), flush=True)
 
     def report_attempt_failure(route, model, duration_ms, error):
         nonlocal failed_attempts
@@ -188,26 +211,26 @@ def main() -> int:
         if not Path('/.dockerenv').is_file():
             raise DebugExecutionError('在线调试执行器必须由 Docker 按任务启动')
         sys.path.insert(1, '/input')
-        from keenrobot_sandbox_agents import protect_process_environment
+        from keenrobot_debug_artifacts import scan_output
+        from keenrobot_sandbox_agents import protect_process_environment, safe_error_text
 
         protect_process_environment()
-        result, summary = asyncio.run(call_agent(build_prompt(request), on_attempt_failure=report_attempt_failure))
         OUTPUT_ROOT.mkdir(parents=True, exist_ok=True)
-        result_files = sorted(
-            (
-                path for path in OUTPUT_ROOT.iterdir()
-                if path.is_file() and path.suffix.lower() in RESULT_FILE_SUFFIXES and path.stat().st_size > 0
-            ),
-            key=lambda path: path.name,
-        )
+        result, summary = asyncio.run(call_agent(
+            build_prompt(request), on_attempt_failure=report_attempt_failure, on_fallback=report_fallback,
+            inspect_output=lambda: scan_output(OUTPUT_ROOT)))
+        scan = scan_output(OUTPUT_ROOT)
+        result_files = [path.relative_to(OUTPUT_ROOT).as_posix() for path, _ in scan.files]
+        error = scan.validation_error()
         print(RESULT_PREFIX + json.dumps({
-            "status": "succeeded", "output_files": [path.name for path in sorted(result_files)], "model_output": result[:MAX_DISPLAY_CHARS],
+            "status": "failed" if error else "succeeded", "phase": "validate_artifacts", "error": error,
+            "output_files": result_files, "model_output": safe_error_text(result, limit=MAX_DISPLAY_CHARS),
             "model_output_truncated": len(result) > MAX_DISPLAY_CHARS,
             "summary": {"document_count": len(request.get("document_paths", [])),
                         "resource_count": len(request.get("resource_paths", [])),
                         "result_file_count": len(result_files), **summary},
         }, ensure_ascii=False))
-        return 0
+        return 1 if error else 0
     except Exception as exc:
         detail = str(exc) if isinstance(exc, DebugExecutionError) else f'{type(exc).__name__}：{exc}'
         print(RESULT_PREFIX + json.dumps({"status": "failed", "error": detail[:MAX_ERROR_DETAIL_CHARS]}, ensure_ascii=False))

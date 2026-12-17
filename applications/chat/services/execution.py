@@ -37,7 +37,7 @@ from applications.wrq.agent.services.skill_catalog_service import SkillCatalogSe
 from applications.wrq.agent.services.skill_knowledge_scope import visible_skill_knowledge
 from applications.wrq.markdown_storage import read_markdown
 from configure import LOGGER, PROJECT_CONFIG
-from services.model_gateway import sandbox_model_environment
+from services.model_gateway import fallback_model_fields, initial_model_fields, sandbox_model_environment
 from services.docker_paths import docker_source
 from services.sandbox_agents import DEFAULT_MODEL_OUTPUT_TOKENS
 from applications.chat.services.task_diagnostics import TaskDiagnostics, capture_container, drain_stderr, record_event
@@ -291,6 +291,7 @@ async def _event_lines(reader, flush_response, next_flush):
 
 async def _read_events(process, task, assistant_id, skill_ids, user_id, input_dir=None, task_timeout=None, diagnostics=None):
     result, response, flushed_response, last_flush = None, '', '', 0.0
+    fallback_count = 0
     assistant_message = ChatMessage.filter(id=assistant_id)
 
     async def flush_response():
@@ -405,14 +406,19 @@ async def _read_events(process, task, assistant_id, skill_ids, user_id, input_di
                     await acknowledge_answer(task.id, event.get('id'))
                 elif event.get('type') == 'session' and isinstance(event.get('id'), str):
                     await ChatTask.filter(id=task.id).update(sdk_session_id=event['id'][:128])
-                elif event.get('type') == 'model_fallback' and diagnostics:
-                    model = event.get('model')
-                    reason = diagnostics.redact(str(event.get('reason') or ''))
-                    previous_route = diagnostics.summary.get('model_route')
-                    route = 'ccr' if event.get('route') == 'ccr' else 'direct'
-                    diagnostics.update(model_route=route, actual_model=model,
-                                       model_fallback_reason=reason, model_fallback_from=previous_route)
-                    diagnostics.event('model_fallback', from_route=previous_route, route=route, model=model, reason=reason)
+                elif event.get('type') == 'model_fallback':
+                    event.setdefault('route', 'direct')  # 兼容旧版仅支持切换到直连的事件
+                    fields = fallback_model_fields(event, fallback_count, secrets=diagnostics.secrets if diagnostics else ())
+                    if not fields:
+                        continue
+                    fallback_count = fields['fallback_count']
+                    if diagnostics:
+                        previous_route = diagnostics.summary.get('model_route')
+                        diagnostics.update(**fields, model_fallback_reason=fields['fallback_reason'],
+                                           model_fallback_from=previous_route)
+                        diagnostics.event('model_fallback', from_route=previous_route, route=fields['model_route'],
+                                          model=fields['actual_model'], reason=fields['fallback_reason'])
+                    await ChatTask.filter(id=task.id, status__in=['running', 'waiting_input']).update(**fields)
                 elif event.get('type') == 'execution_trace' and task.runtime_context is not None:
                     trace = task.runtime_context.setdefault('execution_trace', [])
                     if len(trace) < 100 and isinstance(event.get('id'), str):
@@ -739,11 +745,9 @@ async def _execute_claimed_task(task, expects_uploads):
         request, packages = await build_request(task, conversation)
         environment = await asyncio.to_thread(sandbox_model_environment, task.model)
         diagnostics.set_secrets(environment)
-        direct_models = json.loads(environment.get('AGENT_FALLBACK_MODELS') or '[]')
-        uses_direct = bool(direct_models) and (
-            environment['CHAT_MODEL_ROUTE_PRIORITY'] == 'direct' or not environment.get('OPENAI_BASE_URL'))
-        diagnostics.update(model=environment.get('OPENAI_MODEL'), model_route='direct' if uses_direct else 'ccr',
-                           actual_model=direct_models[0] if uses_direct else environment.get('OPENAI_MODEL'),
+        fields = initial_model_fields(environment)
+        await ChatTask.filter(id=task.id, status='running').update(**fields)
+        diagnostics.update(model=environment.get('OPENAI_MODEL'), **fields,
                            output_token_limit=environment.get('AGENT_MAX_OUTPUT_TOKENS', str(DEFAULT_MODEL_OUTPUT_TOKENS)),
                            execution_timeout_seconds=PROJECT_CONFIG.CHAT_SANDBOX_TIMEOUT_SECONDS)
         for variable, setting in (('PIP_INDEX_URL', PROJECT_CONFIG.CHAT_PIP_INDEX_URL),

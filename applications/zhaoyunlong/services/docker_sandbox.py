@@ -5,13 +5,15 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import subprocess
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Mapping
+from typing import Callable, Mapping
 from services.docker_paths import docker_source
 
 
@@ -35,6 +37,7 @@ class SandboxConfig:
     cpus: float = 1.0
     network: str = "bridge"
     max_output_bytes: int = 200_000
+    on_stdout_line: Callable[[str], None] | None = None
 
 
 @dataclass(frozen=True)
@@ -69,19 +72,23 @@ def _overlap(left: Path, right: Path) -> bool:
     return left == right or left.is_relative_to(right) or right.is_relative_to(left)
 
 
-def _trim_output(value: str, limit: int) -> str:
-    """限制日志尺寸，避免异常进程无限输出占满 API 进程内存。"""
-    encoded = value.encode("utf-8", errors="replace")
-    if len(encoded) <= limit:
-        return value
-    return encoded[:limit].decode("utf-8", errors="ignore") + "\n[日志已截断]"
-
-
-def _as_text(value: str | bytes | None) -> str:
-    """将 subprocess 在超时路径返回的 bytes 统一为文本。"""
-    if value is None:
-        return ""
-    return value.decode("utf-8", errors="replace") if isinstance(value, bytes) else value
+def _read_output(stream, limit, on_line=None):
+    """持续排空管道，日志达到保留上限后仍传递实时事件。"""
+    data = bytearray()
+    with stream:
+        continued = False
+        while line := stream.readline(256 * 1024):
+            if on_line and not continued:
+                try:
+                    on_line(line)
+                except Exception as exc:
+                    logging.getLogger(__name__).warning("沙箱输出通知失败: %s", type(exc).__name__)
+            continued = not line.endswith('\n')
+            if len(data) <= limit:
+                data.extend(line.encode('utf-8')[:limit + 1 - len(data)])
+    if len(data) > limit:
+        return data[:limit].decode('utf-8', errors='ignore') + '\n[日志已截断]'
+    return data.decode('utf-8')
 
 
 class DockerSandboxRunner:
@@ -157,31 +164,29 @@ class DockerSandboxRunner:
 
         try:
             process = subprocess.Popen(
-                args, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=child_env
+                args, text=True, encoding='utf-8', errors='replace',
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=child_env
             )
-            try:
-                if config.timeout_seconds is None:
-                    stdout, stderr = process.communicate()
-                else:
-                    stdout, stderr = process.communicate(timeout=config.timeout_seconds)
-                exit_code = process.returncode
-                status = "succeeded" if exit_code == 0 else "failed"
-            except subprocess.TimeoutExpired as exc:
-                stdout, stderr = _as_text(exc.stdout), _as_text(exc.stderr)
+            # 两个管道必须并行读取，避免大量 stderr 阻塞 stdout 的切换通知。
+            with ThreadPoolExecutor(max_workers=2) as readers:
+                output = readers.submit(_read_output, process.stdout, config.max_output_bytes, config.on_stdout_line)
+                errors = readers.submit(_read_output, process.stderr, config.max_output_bytes)
                 try:
-                    self._docker("stop", "--time", "0", container_name, timeout=10)
-                except Exception:
-                    pass
-                try:
-                    more_stdout, more_stderr = process.communicate(timeout=15)
+                    exit_code = process.wait(timeout=config.timeout_seconds)
+                    status = "succeeded" if exit_code == 0 else "failed"
                 except subprocess.TimeoutExpired:
-                    process.kill()
-                    more_stdout, more_stderr = process.communicate()
-                stdout += _as_text(more_stdout)
-                stderr += _as_text(more_stderr)
-                exit_code = process.returncode
-                status = "timed_out"
-                error = f"执行超过 {config.timeout_seconds:g} 秒"
+                    try:
+                        self._docker("stop", "--time", "0", container_name, timeout=10)
+                    except Exception:
+                        pass
+                    try:
+                        exit_code = process.wait(timeout=15)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        exit_code = process.wait()
+                    status = "timed_out"
+                    error = f"执行超过 {config.timeout_seconds:g} 秒"
+                stdout, stderr = output.result(), errors.result()
         except Exception as exc:
             error = str(exc)
         finally:
@@ -196,8 +201,8 @@ class DockerSandboxRunner:
         return SandboxResult(
             status=status,
             exit_code=exit_code,
-            stdout=_trim_output(stdout, config.max_output_bytes),
-            stderr=_trim_output(stderr, config.max_output_bytes),
+            stdout=stdout,
+            stderr=stderr,
             duration_ms=round((time.monotonic() - started) * 1000),
             container_name=container_name,
             cleanup_succeeded=cleanup_succeeded,

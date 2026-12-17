@@ -24,6 +24,7 @@ core/chroma_db/chroma.sqlite3
 applications/chat/chat_results/
 applications/chat/chat_history/
 applications/chat/chat_uploads/
+applications/zhaoyunlong/sandbox_results/diagnostics/
 
 docling_offline/
 

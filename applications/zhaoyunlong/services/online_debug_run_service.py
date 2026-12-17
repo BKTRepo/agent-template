@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from applications.zhaoyunlong.models.online_debug_run_model import OnlineDebugRun as OnlineDebugRunModel
+from configure import LOGGER
 from services.sandbox_agents import safe_error_text
 
 from .online_debug_service import (
@@ -56,6 +57,31 @@ class OnlineDebugRunService:
         task.add_done_callback(cls._tasks.discard)
         return await cls.as_response(record)
 
+    @staticmethod
+    async def _run_sandbox(sandbox, record_id, run_id, payload, owner_id, model_id):
+        """容器线程只上报事件，按到达顺序在主事件循环落库，收完再写任务终态。"""
+        loop = asyncio.get_running_loop()
+        updates = asyncio.Queue()
+
+        def report(fields):
+            loop.call_soon_threadsafe(updates.put_nowait, fields)
+
+        async def persist():
+            while (fields := await updates.get()) is not None:
+                try:
+                    await OnlineDebugRunModel.filter(id=record_id, status='running').update(**fields)
+                except Exception as exc:
+                    LOGGER.warning('调试模型链路记录失败: run_id={}, type={}', run_id, type(exc).__name__)
+
+        await OnlineDebugRunModel.filter(id=record_id).update(model=model_id)
+        writer = asyncio.create_task(persist())
+        try:
+            return await asyncio.to_thread(sandbox.run, payload, owner_id, run_id,
+                                           model_id=model_id, on_model_update=report)
+        finally:
+            updates.put_nowait(None)
+            await writer
+
     @classmethod
     async def _execute(
         cls,
@@ -90,7 +116,7 @@ class OnlineDebugRunService:
                 raise OnlineDebugError(f'当前没有可用的健康模型；健康检查记录={detail}')
             phase = 'run_sandbox'
             async with model_load.track(model_id, reservation):
-                result = await asyncio.to_thread(sandbox.run, payload, owner_id, run_id, model_id=model_id)
+                result = await cls._run_sandbox(sandbox, record_id, run_id, payload, owner_id, model_id)
             phase = 'verify_knowledge'
             from applications.wrq.knowledge import verify_evidence
             await verify_evidence(run_id, payload.get('_knowledge_receipts', []), required=bool(payload.get('_knowledge_token')))

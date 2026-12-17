@@ -17,6 +17,11 @@ class OnlineDebugRun(ScaffoldModel):
     run_id = fields.CharField(max_length=32, unique=True, index=True, description="在线调试任务编号")
     # 状态仅允许由服务端按 queued、running、completed、failed 四种值写入。
     status = fields.CharField(max_length=16, default="queued", index=True, description="任务执行状态")
+    model = fields.CharField(max_length=128, null=True, description="任务初始选用的平台模型标识")
+    actual_model = fields.CharField(max_length=256, null=True, description="SDK 当前或最后请求的模型名")
+    model_route = fields.CharField(max_length=16, null=True, description="SDK 当前或最后使用的链路 direct/ccr")
+    fallback_count = fields.IntField(null=True, description="SDK 已切换模型或链路的次数")
+    fallback_reason = fields.TextField(null=True, description="SDK 最近一次切换原因（已脱敏）")
     # 创建任务时记录当前登录人的姓名；历史任务和无法识别姓名的情况保留为空字符串。
     debugger = fields.CharField(max_length=64, default="", index=True, description="调试人")
 

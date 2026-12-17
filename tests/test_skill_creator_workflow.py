@@ -761,6 +761,9 @@ class CreatorWorkflowTests(unittest.IsolatedAsyncioTestCase):
         failure = {'type': 'error', 'message': 'simulated sandbox error ' + 'x' * 350 + ' request_id=direct-req sk-example-key'}
         await self.run_executor({'mode': 'create'}, archive(), expected_status='failed',
                                 runtime_events=[fallback, failure])
+        self.assertEqual((self.task.model_route, self.task.actual_model, self.task.fallback_count),
+                         ('direct', 'backup-model', 1))
+        self.assertEqual(self.task.fallback_reason, fallback['reason'])
         for detail in ('阶段=model_execution', '链路=直连', '模型=backup-model', 'request_id=direct-req',
                        'CCR 切换直连原因：HTTP 504, request_id=ccr-req'):
             self.assertIn(detail, self.task.error)
@@ -911,7 +914,8 @@ class CreatorWorkflowTests(unittest.IsolatedAsyncioTestCase):
             return process
         request = {'model': 'test', 'skills': [], 'creator': context, 'case_workbook_headers': []}
         with patch.object(execution, 'build_request', AsyncMock(return_value=(request, []))), \
-             patch.object(execution, 'sandbox_model_environment', return_value={'OPENAI_MODEL': 'test'}), \
+             patch.object(execution, 'sandbox_model_environment', return_value={
+                 'OPENAI_MODEL': 'test', 'OPENAI_BASE_URL': 'http://gateway.test/v1'}), \
              patch.object(execution, '_remove_container', AsyncMock(return_value=cleanup_ok)), \
              patch.object(execution.asyncio, 'create_subprocess_exec', side_effect=launch):
             worker = asyncio.create_task(execution.execute_task(self.task.id))

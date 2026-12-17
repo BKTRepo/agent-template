@@ -49,6 +49,25 @@ CHAT_DEFAULT_MODEL=bosc-local/qwen
 
 同一会话继续修改历史产物时，旧文件从 `/input/previous-artifacts/` 只读挂载。在共享目录部署下，后端确认两条路径指向同一份已归档文件后，会为本来不可读的 root 归档文件授予沙箱组 `65534` 的读取权限。新文件仍写入本轮的 `/output`。
 
+## 运行中任务查询
+
+已有数据库先执行[任务模型链路迁移](../../docs/migrations/20261217-task-model-routing.sql)。悬浮窗和在线调试在准备沙箱时写入首选链路，每次 SDK 切换时更新，任务结束后保留最后一次记录。
+
+```sql
+SELECT id, status, model, model_route, actual_model, fallback_count, fallback_reason
+FROM chat_tasks
+WHERE status IN ('running', 'waiting_input') ORDER BY id DESC;
+
+SELECT run_id, status, model, model_route, actual_model, fallback_count, fallback_reason
+FROM keenrobot_online_debug_runs
+WHERE status = 'running' ORDER BY id DESC;
+```
+
+- `model` 保存平台最初选中的模型 ID。切换后仍保留原值。
+- `model_route` 为 `direct`（直连）或 `ccr`（网关）。`actual_model` 是 SDK 向这条链路发送的模型名。CCR 内部最终选择的上游模型需查看 CCR 日志。
+- `fallback_count` 从 0 开始，直连模型间切换、直连与 CCR 互切都计数。未切换的失败请求、CCR 内部重试和健康探测不计数。`fallback_reason` 只保留最近一次切换的脱敏原因。
+- 历史任务和未进入模型路由阶段的任务，新增字段可为空。查询已结束的任务时改用 `id` 或 `run_id` 筛选。
+
 ## 技能执行与依赖源
 
 每次对话执行使用一次性 Docker 容器。运行用户为 `65534`，根文件系统、会话输入和已发布技能资源为只读，容器使用独立的临时工作目录 `/work`，将最终交付文件写入本次任务专用的 `/output`。容器受 CPU、内存、进程数和执行时限约束。`CHAT_SANDBOX_TIMEOUT_SECONDS` 默认为 7200 秒（2 小时）。任务结束后清理容器和临时文件。

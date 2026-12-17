@@ -169,26 +169,30 @@ class RoutedChatModel(Model):
                     raise
 
 
+def model_candidates(model, config, *, has_ccr_client=False):
+    """宿主机记录的首选模型和沙箱执行顺序共用同一份环境快照。"""
+    priority = model_route_priority(config.get('CHAT_MODEL_ROUTE_PRIORITY'))
+    names = json.loads(config.get('AGENT_FALLBACK_MODELS') or '[]')
+    if not names and (legacy_name := config.get('AGENT_FALLBACK_MODEL')):
+        names = [legacy_name]
+    direct = [('direct', name) for name in names]
+    ccr = [('ccr', model)] if has_ccr_client or config.get('OPENAI_BASE_URL') else []
+    return ccr + direct if priority == 'ccr' else direct + ccr
+
+
 @asynccontextmanager
 async def model_session(model, *, config=None, primary_client=None, on_fallback=None, on_attempt_failure=None, read_timeout=None):
     config = os.environ if config is None else config
-    priority = model_route_priority(config.get('CHAT_MODEL_ROUTE_PRIORITY'))
+    routes = model_candidates(model, config, has_ccr_client=primary_client is not None)
     set_tracing_disabled(True)
     async with AsyncExitStack() as stack:
-        ccr_client = primary_client
-        if ccr_client is None and config.get('OPENAI_BASE_URL'):
-            ccr_client = await stack.enter_async_context(openai_client(config, read_timeout=read_timeout))
-        ccr_model = OpenAIChatCompletionsModel(model=model, openai_client=ccr_client) if ccr_client else None
-        names = json.loads(config['AGENT_FALLBACK_MODELS']) if config.get('AGENT_FALLBACK_MODELS') else []
-        if not names and (legacy_name := config.get('AGENT_FALLBACK_MODEL')):
-            names = [legacy_name]
-        direct_models = []
-        if names:
-            direct_client = await stack.enter_async_context(openai_client(config, direct=True, read_timeout=read_timeout))
-            direct_models = [OpenAIChatCompletionsModel(model=name, openai_client=direct_client) for name in names]
-        direct_candidates = [('direct', candidate) for candidate in direct_models]
-        ccr_candidates = [('ccr', ccr_model)] if ccr_model else []
-        candidates = ccr_candidates + direct_candidates if priority == 'ccr' else direct_candidates + ccr_candidates
+        clients = {'ccr': primary_client}
+        candidates = []
+        for route, name in routes:
+            if clients.get(route) is None:
+                clients[route] = await stack.enter_async_context(
+                    openai_client(config, direct=route == 'direct', read_timeout=read_timeout))
+            candidates.append((route, OpenAIChatCompletionsModel(model=name, openai_client=clients[route])))
         yield RoutedChatModel(candidates, on_fallback, on_attempt_failure)
 
 

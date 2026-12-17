@@ -11,7 +11,7 @@ import httpx
 from dotenv import dotenv_values
 
 from configure import LOGGER
-from services.sandbox_agents import gateway_unavailable, model_route_priority
+from services.sandbox_agents import gateway_unavailable, model_candidates, model_route_priority, safe_error_text
 
 _ROUTE_FILE = Path('/data/model_route.conf')
 _OPTIONAL_ENV = ('AGENT_MAX_TURNS', 'AGENT_MAX_OUTPUT_TOKENS', 'AGENT_MODEL_READ_TIMEOUT_SECONDS')
@@ -229,3 +229,21 @@ def sandbox_model_environment(model):
     if 'AGENT_FALLBACK_MODELS' in environment and (sandbox_url := value('CHAT_DIRECT_SANDBOX_BASE_URL')):
         environment['AGENT_FALLBACK_BASE_URL'] = _base_url(sandbox_url)
     return environment
+
+
+def initial_model_fields(environment):
+    model = environment['OPENAI_MODEL']
+    candidates = model_candidates(model, environment)
+    route, name = candidates[0] if candidates else (None, None)
+    return dict(model_route=route, actual_model=name, fallback_count=0, fallback_reason=None)
+
+
+def fallback_model_fields(event, count, *, secrets=()):
+    """只接受沙箱切换通知中的指定字段，失败但未切换的请求不计数。"""
+    if not isinstance(event, dict):
+        return None
+    route, name = event.get('route'), event.get('model')
+    if route not in ('direct', 'ccr') or not isinstance(name, str) or not name.strip() or len(name) > 256:
+        return None
+    reason = safe_error_text(str(event.get('reason') or ''), limit=2000, secrets=secrets)
+    return dict(model_route=route, actual_model=name, fallback_count=count + 1, fallback_reason=reason)
