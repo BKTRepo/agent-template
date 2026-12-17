@@ -298,6 +298,29 @@ async def send_with_files(conversation_id: str = Form(..., min_length=1, max_len
                                 context=parsed_context, source_task_id=source_task_id)
 
 
+async def _select_task_model(preferred, assistant_id):
+    """发送和重新生成共用选模规则，自动模式为本次回复单独占位。"""
+    if preferred:
+        return preferred, None
+    reservation = f'chat:{assistant_id}'
+    try:
+        model = await select_model(reservation=reservation)
+    except RuntimeError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if model is None:
+        raise HTTPException(503, '当前没有可用的健康模型，请稍后重试或手动选择')
+    return model, reservation
+
+
+async def _validate_task_model(model):
+    try:
+        if model not in await asyncio.to_thread(model_ids):
+            raise HTTPException(400, '不支持的模型')
+        await asyncio.to_thread(model_environment, model)
+    except RuntimeError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
 async def submit_message(conversation_id, content, selected_model, user, directory=None, expected_generation=None, *, context=None, source_task_id=None):
     content = content.strip()
     if not content and not directory:
@@ -329,21 +352,8 @@ async def submit_message(conversation_id, content, selected_model, user, directo
                                                role='user', using_db=conn)
             assistant = await ChatMessage.create(conversation_id=conversation.id, generation=conversation.generation,
                                                  role='assistant', using_db=conn)
-            try:
-                model = selected_model or conversation.model
-                if not model:
-                    reservation = f'chat:{assistant.id}'
-                    model = await select_model(reservation=reservation)
-            except RuntimeError as exc:
-                raise HTTPException(400, str(exc)) from exc
-            if model is None:
-                raise HTTPException(503, '当前没有可用的健康模型，请稍后重试或手动选择')
-            if model not in await asyncio.to_thread(model_ids):
-                raise HTTPException(400, '不支持的模型')
-            try:
-                await asyncio.to_thread(model_environment, model)
-            except RuntimeError as exc:
-                raise HTTPException(400, str(exc)) from exc
+            model, reservation = await _select_task_model(selected_model or conversation.model, assistant.id)
+            await _validate_task_model(model)
             await write_history_events(user.id, conversation.id, [
                 {'type': 'message_content', 'generation': conversation.generation, 'message_id': message.id, 'content': content},
                 {'type': 'message_content', 'generation': conversation.generation, 'message_id': assistant.id, 'content': ''},
@@ -510,9 +520,14 @@ async def retry_with_files(task_id: int = Form(..., gt=0), files: list[UploadFil
 
 async def retry_task(old, user, directory=None):
     adopted = None
+    reservation = model = None
     try:
         async with in_transaction() as conn:
             conversation = await require_conversation(old.conversation_id, user.id, connection=conn)
+            if old.generation != conversation.generation:
+                raise HTTPException(409, '会话已清空，请重新发送')
+            if old.task_type == 'optimize':
+                raise HTTPException(409, '优化任务请通过报告重新发起，避免重复保存')
             latest = await ChatTask.filter(conversation_id=conversation.id, generation=conversation.generation).using_db(conn).order_by('-id').first()
             if old.status not in ('success', 'failed', 'cancelled') or (latest and latest.status in ('pending', 'running', 'waiting_input', 'cancelling', 'recovering')):
                 raise HTTPException(409, '请等待当前会话任务结束后再重试')
@@ -530,16 +545,16 @@ async def retry_task(old, user, directory=None):
             # Preserve the original request and response for history/traceability.
             assistant = await ChatMessage.create(conversation_id=conversation.id, generation=conversation.generation,
                                                  role='assistant', using_db=conn)
+            model, reservation = await _select_task_model(conversation.model, assistant.id)
+            await _validate_task_model(model)
             await write_history_events(user.id, conversation.id, [
                 {'type': 'message_content', 'generation': conversation.generation, 'message_id': assistant.id, 'content': ''}])
-            if old.task_type == 'optimize':
-                raise HTTPException(409, '优化任务请通过报告重新发起，避免重复保存')
             from applications.chat.services.creator_service import freeze_context
             runtime = await freeze_context(conversation, user, conn)
             task = await ChatTask.create(task_type=runtime['mode'] if runtime else 'chat', runtime_context=runtime,
                 conversation_id=conversation.id, generation=conversation.generation,
                 user_message_id=old.user_message_id, assistant_message_id=assistant.id,
-                retry_of_task_id=old.id, model=old.model,
+                retry_of_task_id=old.id, model=model,
                 worker_host=socket.gethostname() if directory else None, using_db=conn)
             snapshot = {**snapshot, 'attachments': [file.name for file in directory.glob('*/*')] if directory else []}
             from applications.wrq.models.overview_event_model import OverviewEvent
@@ -553,6 +568,8 @@ async def retry_task(old, user, directory=None):
                 directory.rename(target)
                 adopted = target
     except BaseException:
+        if reservation and model:
+            await model_load.release(model, reservation)
         if adopted and adopted.exists():
             shutil.rmtree(adopted, ignore_errors=True)
         raise

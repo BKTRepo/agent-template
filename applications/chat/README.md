@@ -39,7 +39,7 @@ CHAT_DEFAULT_MODEL=bosc-local/qwen
 
 每次探测仅向目标发送一次非流式 `Hi`，输出上限 32 token，读取超时 6 秒，总时限 15 秒。直连优先且已配置直连时只测该条目的首个直连映射，缺少映射时标为未配置。CCR 优先时只向 CCR 请求该条目。平台探测不重试、不换模型、不切链路。CCR 内部的上游路由仍由网关管理。正式任务保留故障转移。
 
-自动选模优先选择健康缓存有效且在途任务最少的模型，任务数相同时选择探测耗时最短的模型。没有有效健康结果时，在待检测或过期的候选中按任务数选择，同负载时优先默认模型，再按清单顺序选择。没有候选时返回不可用。手动指定和重新生成沿用指定模型。
+自动选模优先选择健康缓存有效且在途任务最少的模型，任务数相同时选择探测耗时最短的模型。没有有效健康结果时，在待检测或过期的候选中按任务数选择，同负载时优先默认模型，再按清单顺序选择。没有候选时返回不可用。手动指定模型时跳过自动选模。重新生成读取当前会话已保存的模型设置，选择“自动”时重新选模，原任务的模型记录保持不变。
 
 悬浮窗与在线调试通过 Redis 共享健康结果和任务数。按任务初始选定的平台模型 ID 计数，任务中途切换不转移计数。自动选择时即占位，执行期间每 30 秒续期，结束时释放，异常退出后最长约 90 秒自动过期。Redis 不可用时退回进程内缓存和计数。
 
@@ -86,8 +86,8 @@ CHAT_DEFAULT_MODEL=bosc-local/qwen
 | GET `/chat/events` | `task_id` | SSE 返回任务状态及目前完整回复；前端按返回内容替换，不要拼接。 |
 | POST `/chat/clarification` | `task_id`、`request_id`、`answers` | 回答当前用户任务的澄清问题；问题内容由任务状态的 `clarification` 返回。 |
 | POST `/chat/stop` | `task_id` | 停止生成。 |
-| POST `/chat/retry` | `task_id` | 重试已结束任务，保留旧回复并复用有效期内的原附件。 |
-| POST `/chat/retry-with-files` | multipart：`task_id`、`files`（多文件） | 重新上传附件并重试最新的已结束任务。 |
+| POST `/chat/retry` | `task_id` | 按会话当前模型设置重新生成，保留旧回复并复用有效期内的原附件。 |
+| POST `/chat/retry-with-files` | multipart：`task_id`、`files`（多文件） | 补传附件后按会话当前模型设置重新生成。 |
 | POST `/chat/feedback` | `message_id`、`rating`、可选 `reason` | 点赞或点踩。 |
 | POST `/chat/artifact/count-retry` | `artifact_id` | 对仍保留的文件重新发起统计。 |
 | GET `/chat/statistics` | 可选 `skill_id` | 查询悬浮窗技能调用和全局产物数量。 |
