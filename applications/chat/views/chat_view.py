@@ -25,7 +25,7 @@ from applications.chat.services.chat_service import (clear_conversation, convers
 from applications.chat.services.attachments import save_uploads, task_upload_dir, retain_task_uploads, copy_retry_uploads
 from applications.chat.services.history_files import history_store, schedule_history, sync_history, write_history_events
 from applications.chat.services.execution import start_task
-from applications.chat.services.model_health import health, model_load, select_model
+from applications.chat.services.model_health import health, manual_model_error, model_load, select_model
 from services.model_gateway import configured_model_registry, model_environment, model_ids
 from applications.user.models.user_model import User
 from core.responses import SuccessResponse
@@ -301,6 +301,8 @@ async def send_with_files(conversation_id: str = Form(..., min_length=1, max_len
 async def _select_task_model(preferred, assistant_id):
     """发送和重新生成共用选模规则，自动模式为本次回复单独占位。"""
     if preferred:
+        if error := await manual_model_error(preferred):
+            raise HTTPException(503, error)
         return preferred, None
     reservation = f'chat:{assistant_id}'
     try:
@@ -308,7 +310,7 @@ async def _select_task_model(preferred, assistant_id):
     except RuntimeError as exc:
         raise HTTPException(400, str(exc)) from exc
     if model is None:
-        raise HTTPException(503, '当前没有可用的健康模型，请稍后重试或手动选择')
+        raise HTTPException(503, '当前没有可用模型，请稍后重试或在模型列表查看检测状态')
     return model, reservation
 
 

@@ -101,6 +101,7 @@ class ChatMessageTimeTests(unittest.IsolatedAsyncioTestCase):
         latest_time = datetime(2026, 12, 8, 11, 0)
         with patch.object(timezone, 'now', return_value=timezone.make_aware(latest_time)), \
              patch('applications.chat.views.chat_view.model_ids', return_value=('test',)), \
+             patch('applications.chat.views.chat_view.manual_model_error', return_value=None), \
              patch('applications.chat.views.chat_view.model_environment', return_value={}), \
              patch('applications.chat.views.chat_view.start_task'):
             sent = await self.client.post('/chat/send', json={

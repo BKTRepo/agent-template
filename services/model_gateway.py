@@ -178,7 +178,7 @@ def default_model():
     return next((row['id'] for row in rows if row['id'] == preferred), rows[0]['id'])
 
 
-def model_environment(model, *, for_probe=False):
+def model_environment(model, *, for_probe=False, direct_order=None):
     value = _values()
     priority = _route_priority(value('CHAT_MODEL_ROUTE_PRIORITY'))
     direct, ccr = _connections(value)
@@ -200,30 +200,45 @@ def model_environment(model, *, for_probe=False):
     if use_vision:
         result['AGENT_USE_VISION'] = 'true'
     upstream = value('INTRANET_CHAT_MODEL')
-    direct_models = {}
-    # 探测只允许使用本条目的首个直连映射，不能借用其他条目的模型。
-    candidates = [row] if for_probe else [row, *(item for item in registry if item['id'] != model)]
-    for candidate in candidates:
-        if use_vision and candidate['id'] not in vision_ids:
-            continue
+
+    def mapped_names(candidate):
         ccr_model = candidate['ccr_model']
         names = candidate['direct_models']
         if not names and upstream and upstream in {ccr_model, ccr_model.partition('/')[2]}:
-            names = [upstream]
-        direct_models.update(dict.fromkeys(names[:1] if for_probe else names))
+            return [upstream]
+        return names
+
+    if for_probe:
+        # 只探测本条目的首个映射，不借用其他模型。
+        direct_models = mapped_names(row)[:1]
+    else:
+        mappings = {item['id']: mapped_names(item) for item in registry}
+        order = mappings if direct_order is None else direct_order
+        if model not in order:
+            raise RuntimeError(f'所选模型 {model} 当前不可用，请切换模型或稍后重试')
+        candidates = [model, *(key for key in order if key != model and key in mappings
+                              and (not use_vision or key in vision_ids))]
+        if direct_order is None:
+            direct_models = list(dict.fromkeys(name for key in candidates for name in mappings[key]))
+        else:
+            # 显式模型池可能重复列出其他条目的首选模型，不能绕过健康过滤或抢排。
+            registered = {names[0] for names in mappings.values() if names}
+            primary = [mappings[key][0] for key in candidates if mappings[key]]
+            extras = [name for key in candidates for name in mappings[key][1:] if name not in registered]
+            direct_models = list(dict.fromkeys(primary + extras))
     if for_probe and priority == 'direct' and direct and not direct_models:
         raise RuntimeError('当前模型未配置直连映射')
     if direct_models and direct:
         result.update(AGENT_FALLBACK_BASE_URL=direct[0], AGENT_FALLBACK_API_KEY=direct[1],
-                      AGENT_FALLBACK_MODELS=json.dumps(list(direct_models)))
+                      AGENT_FALLBACK_MODELS=json.dumps(direct_models))
     elif ccr is None:
         raise RuntimeError('所选模型没有可用直连候选，请检查模型映射和行内模型配置')
     return result
 
 
-def sandbox_model_environment(model):
+def sandbox_model_environment(model, *, direct_order=None):
     value = _values()
-    environment = model_environment(model)
+    environment = model_environment(model, direct_order=direct_order)
     if 'OPENAI_BASE_URL' in environment and (sandbox_url := value('CHAT_CCR_SANDBOX_BASE_URL')):
         environment['OPENAI_BASE_URL'] = _base_url(sandbox_url)
     if 'AGENT_FALLBACK_MODELS' in environment and (sandbox_url := value('CHAT_DIRECT_SANDBOX_BASE_URL')):

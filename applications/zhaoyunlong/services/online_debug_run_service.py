@@ -58,7 +58,7 @@ class OnlineDebugRunService:
         return await cls.as_response(record)
 
     @staticmethod
-    async def _run_sandbox(sandbox, record_id, run_id, payload, owner_id, model_id):
+    async def _run_sandbox(sandbox, record_id, run_id, payload, owner_id, model_id, order):
         """容器线程只上报事件，按到达顺序在主事件循环落库，收完再写任务终态。"""
         loop = asyncio.get_running_loop()
         updates = asyncio.Queue()
@@ -77,7 +77,7 @@ class OnlineDebugRunService:
         writer = asyncio.create_task(persist())
         try:
             return await asyncio.to_thread(sandbox.run, payload, owner_id, run_id,
-                                           model_id=model_id, on_model_update=report)
+                                           model_id=model_id, direct_order=order, on_model_update=report)
         finally:
             updates.put_nowait(None)
             await writer
@@ -104,7 +104,7 @@ class OnlineDebugRunService:
             sandbox = OnlineDebugService()
             retention_seconds = sandbox.retention_seconds
             phase = 'select_model'
-            from applications.chat.services.model_health import health, model_load, select_model
+            from applications.chat.services.model_health import direct_order, health, model_load, select_model
             samples = await health()
             reservation = f'debug:{run_id}'
             model_id = await select_model(samples=samples, reservation=reservation)
@@ -116,7 +116,8 @@ class OnlineDebugRunService:
                 raise OnlineDebugError(f'当前没有可用的健康模型；健康检查记录={detail}')
             phase = 'run_sandbox'
             async with model_load.track(model_id, reservation):
-                result = await cls._run_sandbox(sandbox, record_id, run_id, payload, owner_id, model_id)
+                result = await cls._run_sandbox(sandbox, record_id, run_id, payload, owner_id, model_id,
+                                                direct_order(samples))
             phase = 'verify_knowledge'
             from applications.wrq.knowledge import verify_evidence
             await verify_evidence(run_id, payload.get('_knowledge_receipts', []), required=bool(payload.get('_knowledge_token')))

@@ -914,6 +914,7 @@ class CreatorWorkflowTests(unittest.IsolatedAsyncioTestCase):
             return process
         request = {'model': 'test', 'skills': [], 'creator': context, 'case_workbook_headers': []}
         with patch.object(execution, 'build_request', AsyncMock(return_value=(request, []))), \
+             patch.object(execution, 'health', return_value=[]), \
              patch.object(execution, 'sandbox_model_environment', return_value={
                  'OPENAI_MODEL': 'test', 'OPENAI_BASE_URL': 'http://gateway.test/v1'}), \
              patch.object(execution, '_remove_container', AsyncMock(return_value=cleanup_ok)), \

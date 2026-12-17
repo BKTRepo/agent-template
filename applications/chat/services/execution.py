@@ -29,7 +29,7 @@ from applications.chat.services.attachments import (
     retain_task_uploads, stage_attachments, stage_previous_attachments, task_upload_dir,
 )
 from applications.chat.services.history_files import history_store, schedule_history, sync_history, write_history_events
-from applications.chat.services.model_health import model_load
+from applications.chat.services.model_health import direct_order, health, model_load
 from applications.conversation.exceptions import ConversationBusinessError
 from applications.conversation.services.artifact_workbook import STANDARD_CASE_HEADER, read_workbook
 from applications.user.models.user_model import User
@@ -743,7 +743,9 @@ async def _execute_claimed_task(task, expects_uploads):
         if expects_uploads and not task_upload_dir(task.id).is_dir():
             raise RuntimeError('附件已失效，请重新上传')
         request, packages = await build_request(task, conversation)
-        environment = await asyncio.to_thread(sandbox_model_environment, task.model)
+        # 排队期间健康状态可能改变。沙箱启动时只读缓存，不额外触发模型请求。
+        order = direct_order(await health(refresh=False))
+        environment = await asyncio.to_thread(sandbox_model_environment, task.model, direct_order=order)
         diagnostics.set_secrets(environment)
         fields = initial_model_fields(environment)
         await ChatTask.filter(id=task.id, status='running').update(**fields)

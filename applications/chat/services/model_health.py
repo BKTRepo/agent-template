@@ -177,7 +177,7 @@ def _schedule(key, model, config):
     task.add_done_callback(finished)
 
 
-async def _status(model):
+async def _status(model, *, refresh=True):
     try:
         config = await asyncio.to_thread(model_environment, model, for_probe=True)
     except RuntimeError:
@@ -186,15 +186,34 @@ async def _status(model):
     sample = await _read(key, model)
     if sample and sample['fresh_until'] > time.time():
         return _public(sample, stale=False, refreshing=False)
-    _schedule(key, model, config)
+    if refresh:
+        _schedule(key, model, config)
     if sample:
-        return _public(sample, stale=True, refreshing=True)
+        return _public(sample, stale=True, refreshing=refresh)
     return _checking(model)
 
 
-async def health():
+async def health(*, refresh=True):
     models = await asyncio.to_thread(configured_model_ids)
-    return await asyncio.gather(*(_status(model) for model in models))
+    return await asyncio.gather(*(_status(model, refresh=refresh) for model in models))
+
+
+def eligible(sample):
+    # 失败记录过期只允许重新检测，不能把上次失败当成首次检测。
+    return sample['status'] in ('healthy', 'checking')
+
+
+async def manual_model_error(model):
+    sample = await _status(model)
+    if not eligible(sample):
+        reason = '繁忙' if sample['status'] == 'busy' else '不可用'
+        return f'所选模型 {model} 当前{reason}，请切换到自动或其他模型，或稍后重试'
+
+
+def direct_order(samples):
+    """健康候选优先，同组按注册顺序。具体模型名由网关配置映射。"""
+    candidates = [item for item in samples if eligible(item)]
+    return [item['model'] for item in sorted(candidates, key=lambda item: item['stale'])]
 
 
 async def select_model(*, reservation=None, samples=None):
@@ -205,7 +224,7 @@ async def select_model(*, reservation=None, samples=None):
     if available:
         ordered = [item['model'] for item in sorted(available, key=lambda item: item['latency_ms'])]
     else:
-        ordered = [item['model'] for item in samples if item['status'] == 'checking' or item['stale']]
+        ordered = [item['model'] for item in samples if eligible(item)]
         if not ordered:
             return None
         preferred = await asyncio.to_thread(default_model)
