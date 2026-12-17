@@ -1,3 +1,4 @@
+import { modelOption } from '@/lib/assistantModelHealth'
 import { ConversationIdentifier, FailureReason, TaskIdentifier } from './ReplyDiagnostics'
 import { applyTaskReply, mergeConversationHistory, mergePolledTasks, wouldReopenSuccessfulTask } from '@/lib/assistantReply'
 import MessageTime from './MessageTime'
@@ -144,18 +145,36 @@ export default function FloatingAssistant({ contextLabel = '当前页面', conte
   const knowledgeIds = effectiveKnowledgeIds(skillIds, manualKnowledgeIds, catalog)
   const selectedKnowledge = knowledgeIds.map(id => knowledgeBases.find(row => row.id === id) ?? catalog.flatMap(skill => skill.knowledgeBases ?? []).find(row => row.id === id) ?? { id, name: `不可用知识库 ${id}` })
   const modelLabel = model ? models.find(item => item.name === model)?.displayName || model : '自动'
-  const healthFor = (name: string) => modelHealth[name]
-  const modelTier = (name: string) => {
-    const health = healthFor(name)
-    if (!health || health.status === 'checking' || health.refreshing) return '检测中'
-    if (health.status === 'busy') return '繁忙'
-    if (health.status === 'unavailable' || health.status === 'unconfigured') return '不可用'
-    if (health.stale) return '状态待刷新'
-    if ((health.latencyMs ?? Infinity) <= 1500) return '极速'
-    if ((health.latencyMs ?? Infinity) <= 4000) return '标准'
-    return '较慢'
-  }
-  const modelDescription = (name: string) => { const health = healthFor(name); if (!health) return '正在读取健康状态'; if (health.status === 'healthy' && health.latencyMs !== null) return `健康 · 最近响应 ${health.latencyMs} ms`; if (health.status === 'checking') return '正在进行后端健康检测'; return health.status === 'busy' ? '后端当前繁忙，请稍后重试' : '后端当前不可用' }
+  const [healthFailed, setHealthFailed] = useState(false)
+  useEffect(() => {
+    if (!open || !modelOpen) return
+    let disposed = false
+    let timer: number | undefined
+    let retries = 0
+    async function refreshHealth() {
+      try {
+        const items = await listChatModelHealth()
+        if (disposed) return
+        setModelHealth(Object.fromEntries(items.map(item => [item.model, item])))
+        setHealthFailed(false)
+        const checking = items.some(item => item.status === 'checking' || item.refreshing)
+        // 后端异步探测最多 15 秒，只在菜单展开时短暂追踪结果。
+        if (checking && retries < 10) {
+          retries++
+          timer = window.setTimeout(refreshHealth, 1600)
+          return
+        }
+        retries = 0
+      } catch {
+        if (disposed) return
+        setHealthFailed(true)
+      }
+      timer = window.setTimeout(refreshHealth, 30000)
+    }
+    void listChatModels().then(items => { if (!disposed) setModels(items) }).catch(() => {})
+    void refreshHealth()
+    return () => { disposed = true; window.clearTimeout(timer) }
+  }, [open, modelOpen])
   const busy = !!task || taskRows.some(item => item.conversationId === activeId && ['pending', 'running', 'waiting_input', 'cancelling', 'recovering'].includes(item.status)), unread = sessions.reduce((total, row) => total + row.unreadCount, 0)
   const state = Object.keys(runningTasks).length || taskRows.some(item => ['pending', 'running', 'waiting_input', 'cancelling', 'recovering'].includes(item.status)) ? 'busy' : unread ? 'unread' : error ? 'error' : 'idle'
 
@@ -286,15 +305,16 @@ export default function FloatingAssistant({ contextLabel = '当前页面', conte
     if (loaded.current && sessions.some(item => item.id === activeId)) return
     setLoading(true)
     try {
-      const [history, availableModels, health] = await Promise.all([listChatConversations(), listChatModels(), listChatModelHealth().catch(() => [])])
-      loaded.current = true; replaceSessionList(history.items); setModels(availableModels); setModelHealth(Object.fromEntries(health.map(item => [item.model, item])))
-      if (health.some(item => item.status === 'checking' || item.refreshing)) window.setTimeout(() => { void listChatModelHealth().then(items => setModelHealth(Object.fromEntries(items.map(item => [item.model, item])))).catch(() => undefined) }, 1600)
+      // 首次打开预热缓存，菜单展开后单独读取最新结果。
+      void listChatModelHealth().catch(() => undefined)
+      const [history, availableModels] = await Promise.all([listChatConversations(), listChatModels()])
+      loaded.current = true; replaceSessionList(history.items); setModels(availableModels)
       const lastConversationId = readLastConversation()
       const conversation = history.items.find(item => item.id === lastConversationId) ?? history.items[0]
       if (conversation) await loadConversation(conversation.id)
     } catch (reason) { setError((reason as Error).message) } finally { setLoading(false) }
   }
-  function close() { setOpen(false); setMaximized(false); setDrawer(false); setArtifactList(undefined); trigger.current?.focus() }
+  function close() { setOpen(false); setModelOpen(false); setMaximized(false); setDrawer(false); setArtifactList(undefined); trigger.current?.focus() }
   async function newSession() {
     conversationLoadVersion.current++
     setLoading(true); setError('')
@@ -501,7 +521,17 @@ export default function FloatingAssistant({ contextLabel = '当前页面', conte
         </aside>}
         </div>
 
-        <section className="aip-composer"><button className="aip-action" disabled={busy || !active} onClick={() => setConfirmClear(true)}>清空当前会话</button><ConversationIdentifier conversationId={active?.id} />{resendSource && <p className="helper-text">正在修改原请求；发送后保留原消息。<button onClick={() => setResendSource(undefined)}>取消重发</button></p>}<div className="aip-attachments">{files.map((file, index) => <span key={`${file.name}-${index}`}><Paperclip size={11} />{file.name}<button disabled={busy} aria-label={`移除 ${file.name}`} onClick={() => setFiles(current => current.filter((_, fileIndex) => fileIndex !== index))}>×</button></span>)}</div><div className="aip-input"><textarea aria-label="向智能助手提问" placeholder="描述你的诉求，Enter 发送，Shift + Enter 换行" maxLength={40000} value={text} disabled={busy || loading} onChange={event => setText(event.target.value)} onKeyDown={event => { if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); void send() } }} /><div><label className={busy ? 'disabled' : ''}><Paperclip size={16} /><input type="file" multiple accept={chatFileExtensions.join(',')} disabled={busy} aria-label="上传本次对话文件" onChange={event => { addFiles(Array.from(event.target.files ?? [])); event.target.value = '' }} /></label><small>单文件 ≤ 20 MB，最多 10 个</small><span className="aip-model-picker"><button className={`aip-model ${modelOpen ? 'on' : ''}`} type="button" aria-label="选择对话模型" aria-haspopup="dialog" aria-expanded={modelOpen} disabled={busy} onClick={() => setModelOpen(value => !value)}><Sparkles size={12} /><span>{modelLabel}</span><ChevronDown size={12} /></button>{modelOpen && <span className="aip-model-pop" role="dialog" aria-label="模型选择"><button className={!model ? 'selected' : ''} onClick={() => { setModelOpen(false); void changeResources({ selectedModel: null }) }}><span><strong>自动 <em>推荐</em></strong><small>按诉求复杂度、已加载 Skill 和知识库自动选择健康模型</small></span>{!model && <Check size={16} />}</button>{models.map(item => <button key={item.name} className={model === item.name ? 'selected' : ''} disabled={['unavailable', 'unconfigured'].includes(healthFor(item.name)?.status ?? '')} onClick={() => { setModelOpen(false); void changeResources({ selectedModel: item.name }) }}><span><strong>{item.displayName}<em className={`model-tier ${healthFor(item.name)?.status ?? 'checking'}`}>{modelTier(item.name)}</em></strong><small>{modelDescription(item.name)}</small></span>{model === item.name && <Check size={16} />}</button>)}</span>}</span>{busy ? <button className="aip-stop" onClick={() => void stop()}><Square size={12} />停止</button> : <button className="aip-send" disabled={loading || (!text.trim() && !files.length)} onClick={() => void send()}><Send size={13} />发送</button>}</div></div>{error && <p className="aip-error" role="alert">{error}</p>}</section>
+        <section className="aip-composer"><button className="aip-action" disabled={busy || !active} onClick={() => setConfirmClear(true)}>清空当前会话</button><ConversationIdentifier conversationId={active?.id} />{resendSource && <p className="helper-text">正在修改原请求；发送后保留原消息。<button onClick={() => setResendSource(undefined)}>取消重发</button></p>}<div className="aip-attachments">{files.map((file, index) => <span key={`${file.name}-${index}`}><Paperclip size={11} />{file.name}<button disabled={busy} aria-label={`移除 ${file.name}`} onClick={() => setFiles(current => current.filter((_, fileIndex) => fileIndex !== index))}>×</button></span>)}</div><div className="aip-input"><textarea aria-label="向智能助手提问" placeholder="描述你的诉求，Enter 发送，Shift + Enter 换行" maxLength={40000} value={text} disabled={busy || loading} onChange={event => setText(event.target.value)} onKeyDown={event => { if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); void send() } }} /><div><label className={busy ? 'disabled' : ''}><Paperclip size={16} /><input type="file" multiple accept={chatFileExtensions.join(',')} disabled={busy} aria-label="上传本次对话文件" onChange={event => { addFiles(Array.from(event.target.files ?? [])); event.target.value = '' }} /></label><small>单文件 ≤ 20 MB，最多 10 个</small><span className="aip-model-picker"><button className={`aip-model ${modelOpen ? 'on' : ''}`} type="button" aria-label="选择对话模型" aria-haspopup="dialog" aria-expanded={modelOpen} disabled={busy} onClick={() => {
+          if (!modelOpen) { setModelHealth({}); setHealthFailed(false) }
+          setModelOpen(value => !value)
+        }}><Sparkles size={12} /><span>{modelLabel}</span><ChevronDown size={12} /></button>{modelOpen && <span className="aip-model-pop" role="dialog" aria-label="模型选择">{healthFailed && <small role="status">健康状态刷新失败，发送时将重新校验</small>}<button className={!model ? 'selected' : ''} onClick={() => { setModelOpen(false); void changeResources({ selectedModel: null }) }}><span><strong>自动 <em>推荐</em></strong><small>优先选择健康、负载较低的模型</small></span>{!model && <Check size={16} />}</button>{models.map(item => {
+          const health = modelHealth[item.name]
+          const option = modelOption(health)
+          return <button key={item.name} className={model === item.name ? 'selected' : ''} disabled={option.disabled} onClick={() => { setModelOpen(false); void changeResources({ selectedModel: item.name }) }}>
+            <span><strong>{item.displayName}<em className={`model-tier ${health?.status ?? 'checking'}`}>{option.label}</em></strong><small>{option.description}</small></span>
+            {model === item.name && <Check size={16} />}
+          </button>
+        })}</span>}</span>{busy ? <button className="aip-stop" onClick={() => void stop()}><Square size={12} />停止</button> : <button className="aip-send" disabled={loading || (!text.trim() && !files.length)} onClick={() => void send()}><Send size={13} />发送</button>}</div></div>{error && <p className="aip-error" role="alert">{error}</p>}</section>
         {drawer && <AssistantSessions sessions={sessions} activeId={activeId} onClose={() => setDrawer(false)} onSelect={id => { setDrawer(false); void loadConversation(id) }}
           onNew={() => void newSession()} onFavorite={item => void toggleFavorite(item)} onDelete={removeSession} onRenamed={patchSession}
           onClearAll={async () => { await deleteAllChatConversations(); sessions.forEach(item => removeStoredManualKnowledge(item.id)); setSessions([]); setMessages({}); setActiveId(''); setSkillIds([]); setManualKnowledgeIds([]) }} />}

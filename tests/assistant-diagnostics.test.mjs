@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { modelOption } from '../src/lib/assistantModelHealth.ts'
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { useAuthStore } from '../src/stores/authStore.ts'
@@ -116,4 +117,17 @@ test('历史、轮询、后台恢复和SSE均保留后端error，不被已完成
     globalThis.fetch = original
     useAuthStore.getState().setSession(null)
   }
+})
+
+test('模型上次检测失败或繁忙时，重新探测期间仍不可选，恢复后可选', () => {
+  for (const status of ['unavailable', 'busy', 'unconfigured']) {
+    assert.equal(modelOption({ status }).disabled, true)
+    assert.equal(modelOption({ status, stale: true, refreshing: true }).disabled, true)
+  }
+  const retrying = modelOption({ status: 'unavailable', stale: true, refreshing: true })
+  assert.equal(retrying.label, '不可用')
+  assert.match(retrying.description, /重新检测/)
+  assert.equal(modelOption({ status: 'healthy', latencyMs: 500 }).disabled, false)
+  assert.equal(modelOption().disabled, true)
+  assert.equal(modelOption({ status: 'checking', stale: true }).disabled, false)
 })
