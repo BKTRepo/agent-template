@@ -25,7 +25,7 @@ from applications.chat.services.chat_service import (clear_conversation, convers
 from applications.chat.services.attachments import save_uploads, task_upload_dir, retain_task_uploads, copy_retry_uploads
 from applications.chat.services.history_files import history_store, schedule_history, sync_history, write_history_events
 from applications.chat.services.execution import start_task
-from applications.chat.services.model_health import health, select_model
+from applications.chat.services.model_health import health, model_load, select_model
 from services.model_gateway import configured_model_registry, model_environment, model_ids
 from applications.user.models.user_model import User
 from core.responses import SuccessResponse
@@ -304,6 +304,7 @@ async def submit_message(conversation_id, content, selected_model, user, directo
         raise HTTPException(400, '消息和附件不能同时为空')
     adopted = None
     auto_title = None
+    reservation = model = None
     try:
         page_context = await resolve_page_context(context, user)
         source_snapshot = None
@@ -323,8 +324,16 @@ async def submit_message(conversation_id, content, selected_model, user, directo
             if await ChatTask.filter(conversation_id=conversation.id, generation=conversation.generation,
                                      status__in=['pending', 'running', 'waiting_input', 'cancelling', 'recovering']).using_db(conn).exists():
                 raise HTTPException(409, '当前会话有正在运行的任务')
+            first_message = not await ChatMessage.filter(conversation_id=conversation.id, role='user').using_db(conn).exists()
+            message = await ChatMessage.create(conversation_id=conversation.id, generation=conversation.generation,
+                                               role='user', using_db=conn)
+            assistant = await ChatMessage.create(conversation_id=conversation.id, generation=conversation.generation,
+                                                 role='assistant', using_db=conn)
             try:
-                model = selected_model or conversation.model or await select_model()
+                model = selected_model or conversation.model
+                if not model:
+                    reservation = f'chat:{assistant.id}'
+                    model = await select_model(reservation=reservation)
             except RuntimeError as exc:
                 raise HTTPException(400, str(exc)) from exc
             if model is None:
@@ -335,11 +344,6 @@ async def submit_message(conversation_id, content, selected_model, user, directo
                 await asyncio.to_thread(model_environment, model)
             except RuntimeError as exc:
                 raise HTTPException(400, str(exc)) from exc
-            first_message = not await ChatMessage.filter(conversation_id=conversation.id, role='user').using_db(conn).exists()
-            message = await ChatMessage.create(conversation_id=conversation.id, generation=conversation.generation,
-                                               role='user', using_db=conn)
-            assistant = await ChatMessage.create(conversation_id=conversation.id, generation=conversation.generation,
-                                                 role='assistant', using_db=conn)
             await write_history_events(user.id, conversation.id, [
                 {'type': 'message_content', 'generation': conversation.generation, 'message_id': message.id, 'content': content},
                 {'type': 'message_content', 'generation': conversation.generation, 'message_id': assistant.id, 'content': ''},
@@ -369,6 +373,8 @@ async def submit_message(conversation_id, content, selected_model, user, directo
                 adopted = target
             await conversation.save(using_db=conn, update_fields=['title', 'updated_time'] if auto_title else ['updated_time'])
     except BaseException:
+        if reservation and model:
+            await model_load.release(model, reservation)
         if adopted and adopted.exists():
             shutil.rmtree(adopted, ignore_errors=True)
         raise

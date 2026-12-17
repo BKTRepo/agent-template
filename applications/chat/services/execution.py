@@ -29,6 +29,7 @@ from applications.chat.services.attachments import (
     retain_task_uploads, stage_attachments, stage_previous_attachments, task_upload_dir,
 )
 from applications.chat.services.history_files import history_store, schedule_history, sync_history, write_history_events
+from applications.chat.services.model_health import model_load
 from applications.conversation.exceptions import ConversationBusinessError
 from applications.conversation.services.artifact_workbook import STANDARD_CASE_HEADER, read_workbook
 from applications.user.models.user_model import User
@@ -709,6 +710,12 @@ async def execute_task(task_id):
             status='running', started_at=datetime.now(), heartbeat_at=datetime.now(), worker_host=socket.gethostname()):
         return
     await task.refresh_from_db()
+    async with model_load.track(task.model, f'chat:{task.assistant_message_id}'):
+        await _execute_claimed_task(task, expects_uploads)
+
+
+async def _execute_claimed_task(task, expects_uploads):
+    task_id = task.id
     process = watcher = None
     name = None
     temporary = None

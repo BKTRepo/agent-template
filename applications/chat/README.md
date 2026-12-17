@@ -27,13 +27,21 @@ CHAT_MODEL_REGISTRY='[{"id":"bosc-local/qwen","name":"Qwen","ccr_model":"bosc-lo
 CHAT_DEFAULT_MODEL=bosc-local/qwen
 ```
 
-`id` 是平台保存的模型标识，`ccr_model` 是 CCR 接受的模型名。`direct_model` 可填写单个直连模型名，也可填写按尝试顺序排列的模型名数组。数组中的模型可仅供直连使用，平台模型菜单仍以条目的 `id` 为准。固定清单中的条目未填写 `direct_model` 时，与 `INTRANET_CHAT_MODEL` 匹配的 CCR 模型名可以用作直连名。自动选模优先使用健康缓存，有候选模型但还未完成探测时使用可用的默认项。
+`id` 是平台保存的模型标识，`ccr_model` 是 CCR 接受的模型名。`direct_model` 可填写单个直连模型名，也可填写按尝试顺序排列的模型名数组。数组中的模型可仅供直连使用，平台模型菜单仍以条目的 `id` 为准。固定清单中的条目未填写 `direct_model` 时，与 `INTRANET_CHAT_MODEL` 匹配的 CCR 模型名可以用作直连名。
 
 可用 `CHAT_VISION_MODEL_IDS` 指定能接收图片的模型 id，多项以逗号分隔。选择图片模型时，仅从同样标记为支持图片的条目选取直连候选，请确认这些条目中的每个 `direct_model` 都支持图片输入。
 
 `AGENT_MAX_TURNS` 可覆盖单次 Agent 运行的轮数上限，默认 100 轮，包含工具返回后继续请求模型的轮次。`AGENT_MAX_OUTPUT_TOKENS` 可覆盖单次模型调用的输出上限，代码默认 120000，实际可用上限取决于模型服务和网关。
 
-模型健康状态通过项目 Redis 配置共享，正常状态默认缓存 60 秒，异常状态默认缓存 30 秒，分别由 `CHAT_MODEL_HEALTH_TTL_SECONDS` 和 `CHAT_MODEL_HEALTH_FAILURE_TTL_SECONDS` 配置。首次请求没有结果时立即返回 `checking`，缓存过期时返回带 `stale: true` 的上次结果；两种情况均由后台探测更新，前端可在 `refreshing: true` 时稍后重新查询。`checked_at` 是实际检测时间，UTC ISO 8601 格式。Redis 不可用时降级为进程内缓存，此时多进程之间不共享结果。模型网关地址、实际模型名或凭证变更会使用新的缓存键。
+### 健康检测与自动选模
+
+查询健康状态、悬浮窗自动发送和在线调试都会读取健康缓存。缓存缺失或过期时后台异步刷新，当前请求不等待探测。首次查询返回 `checking`，过期结果带 `stale: true`，前端可在 `refreshing: true` 时稍后重新查询。`checked_at` 是 UTC 检测时间。正常和异常结果默认分别缓存 60 秒和 30 秒，可通过 `CHAT_MODEL_HEALTH_TTL_SECONDS` 和 `CHAT_MODEL_HEALTH_FAILURE_TTL_SECONDS` 调整。
+
+每次探测仅向目标发送一次非流式 `Hi`，输出上限 32 token，读取超时 6 秒，总时限 15 秒。直连优先且已配置直连时只测该条目的首个直连映射，缺少映射时标为未配置。CCR 优先时只向 CCR 请求该条目。平台探测不重试、不换模型、不切链路。CCR 内部的上游路由仍由网关管理。正式任务保留故障转移。
+
+自动选模优先选择健康缓存有效且在途任务最少的模型，任务数相同时选择探测耗时最短的模型。没有有效健康结果时，在待检测或过期的候选中按任务数选择，同负载时优先默认模型，再按清单顺序选择。没有候选时返回不可用。手动指定和重新生成沿用指定模型。
+
+悬浮窗与在线调试通过 Redis 共享健康结果和任务数。按任务初始选定的平台模型 ID 计数，任务中途切换不转移计数。自动选择时即占位，执行期间每 30 秒续期，结束时释放，异常退出后最长约 90 秒自动过期。Redis 不可用时退回进程内缓存和计数。
 
 要求部署环境具备 Docker、包含 OpenAI Agents SDK 的沙箱镜像和可访问的模型网关。本地默认使用 `test-case-sandbox:openai-agents-local`，可通过 `ZHAOYUNLONG_SANDBOX_IMAGE` 指定其他镜像。知识库检索使用现有 Milvus 与 embedding 配置，并要求安装项目的 `pymilvus` 依赖。容器目录、产物目录必须在运行本任务的机器上可访问；多机器部署应配置共享产物存储。当前异常任务回收由同一机器上的后台循环处理，并非跨机器调度器。
 

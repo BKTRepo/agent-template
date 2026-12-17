@@ -178,7 +178,7 @@ def default_model():
     return next((row['id'] for row in rows if row['id'] == preferred), rows[0]['id'])
 
 
-def model_environment(model):
+def model_environment(model, *, for_probe=False):
     value = _values()
     priority = _route_priority(value('CHAT_MODEL_ROUTE_PRIORITY'))
     direct, ccr = _connections(value)
@@ -201,14 +201,18 @@ def model_environment(model):
         result['AGENT_USE_VISION'] = 'true'
     upstream = value('INTRANET_CHAT_MODEL')
     direct_models = {}
-    for candidate in [row, *(item for item in registry if item['id'] != model)]:
+    # 探测只允许使用本条目的首个直连映射，不能借用其他条目的模型。
+    candidates = [row] if for_probe else [row, *(item for item in registry if item['id'] != model)]
+    for candidate in candidates:
         if use_vision and candidate['id'] not in vision_ids:
             continue
         ccr_model = candidate['ccr_model']
         names = candidate['direct_models']
         if not names and upstream and upstream in {ccr_model, ccr_model.partition('/')[2]}:
             names = [upstream]
-        direct_models.update(dict.fromkeys(names))
+        direct_models.update(dict.fromkeys(names[:1] if for_probe else names))
+    if for_probe and priority == 'direct' and direct and not direct_models:
+        raise RuntimeError('当前模型未配置直连映射')
     if direct_models and direct:
         result.update(AGENT_FALLBACK_BASE_URL=direct[0], AGENT_FALLBACK_API_KEY=direct[1],
                       AGENT_FALLBACK_MODELS=json.dumps(list(direct_models)))

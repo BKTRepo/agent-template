@@ -78,9 +78,10 @@ class OnlineDebugRunService:
             sandbox = OnlineDebugService()
             retention_seconds = sandbox.retention_seconds
             phase = 'select_model'
-            from applications.chat.services.model_health import health, select_model
+            from applications.chat.services.model_health import health, model_load, select_model
             samples = await health()
-            model_id = await select_model()
+            reservation = f'debug:{run_id}'
+            model_id = await select_model(samples=samples, reservation=reservation)
             if model_id is None:
                 states = [f'{item["model"]}={item["status"]}' +
                           (f' (HTTP {item["http_status"]})' if item.get('http_status') else '')
@@ -88,7 +89,8 @@ class OnlineDebugRunService:
                 detail = '、'.join(states) or '没有发现模型'
                 raise OnlineDebugError(f'当前没有可用的健康模型；健康检查记录={detail}')
             phase = 'run_sandbox'
-            result = await asyncio.to_thread(sandbox.run, payload, owner_id, run_id, model_id=model_id)
+            async with model_load.track(model_id, reservation):
+                result = await asyncio.to_thread(sandbox.run, payload, owner_id, run_id, model_id=model_id)
             phase = 'verify_knowledge'
             from applications.wrq.knowledge import verify_evidence
             await verify_evidence(run_id, payload.get('_knowledge_receipts', []), required=bool(payload.get('_knowledge_token')))
