@@ -245,6 +245,8 @@ class ProjectConfig(BaseSettings):
     DOCUMENT_PREVIEW_TIMEOUT: int = Field(default=60, ge=5, le=180)
     ASSISTANT_ARTIFACT_MOCK_DIR: str = Field(default="", description="本地联调样例的共享目录，留空关闭")
     ASSISTANT_ARTIFACT_MODEL_GROUPING: bool = Field(default=False, description="使用现有模型归纳导图测试要点")
+    CASE_GROUPING_TIMEOUT_SECONDS: int = Field(default=60, ge=1, description="每批测试要点归纳总超时，含路由切换")
+    CASE_GROUPING_MAX_TOKENS: int = Field(default=3500, ge=1, description="测试要点归纳单次输出上限")
     ASSET_RECYCLE_RETENTION_DAYS: int = Field(default=30, ge=1, le=3650, description="资产回收站保留天数")
     OUTPUT_DOWNLOAD_DIR: str = os.path.abspath(os.path.join(OUTPUT_DIR, "download"))
     OUTPUT_MEDIA_DIR: str = os.path.abspath(os.path.join(OUTPUT_DIR, "media"))

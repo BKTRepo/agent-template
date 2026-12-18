@@ -15,7 +15,7 @@ import httpcore
 import httpx
 from agents import Model, ModelSettings, OpenAIChatCompletionsModel, function_tool, set_tracing_disabled
 from agents.tool_context import ToolContext
-from openai import APIConnectionError, APIError, AsyncOpenAI, omit
+from openai import APIConnectionError, APIError, AsyncOpenAI
 
 DEFAULT_MODEL_OUTPUT_TOKENS = 120000
 _TOOL_OUTPUT_LIMIT = 32000
@@ -65,19 +65,22 @@ def direct_model_unavailable(error):
     return status in {None, 400, 404, 429} and isinstance(code, str) and code in _DIRECT_MODEL_ERRORS
 
 
+async def _remove_bearer(request):
+    # SDK 2.48 对默认头中的 omit 仍做鉴权检查，在实际发送前移除占位头。
+    request.headers.pop('Authorization', None)
+
+
 def openai_client(config, *, direct=False, read_timeout=None):
     prefix = 'AGENT_FALLBACK_' if direct else 'OPENAI_'
     base, key = config[prefix + 'BASE_URL'], config.get(prefix + 'API_KEY', '')
     mode = 'bearer' if direct else config.get('AGENT_CCR_AUTH_MODE', 'bearer')
-    headers = {}
-    if mode != 'bearer':
-        headers['Authorization'] = omit
-        if mode == 'api_key':
-            headers['x-api-key'] = key
+    headers = {'x-api-key': key} if mode == 'api_key' else {}
+    hooks = {'request': [_remove_bearer]} if mode != 'bearer' else {}
     timeout = httpx.Timeout(read_timeout or positive_setting('AGENT_MODEL_READ_TIMEOUT_SECONDS', 900, float),
                             connect=5, write=60, pool=5)
-    return AsyncOpenAI(base_url=base, api_key=key or 'unused', default_headers=headers,
-                       max_retries=0, http_client=httpx.AsyncClient(timeout=timeout, trust_env=False), timeout=timeout)
+    transport = httpx.AsyncClient(timeout=timeout, trust_env=False, event_hooks=hooks)
+    return AsyncOpenAI(base_url=base, api_key=key if mode == 'bearer' and key else 'unused',
+                       default_headers=headers, max_retries=0, http_client=transport, timeout=timeout)
 
 
 def protect_process_environment():
@@ -137,10 +140,13 @@ class RoutedChatModel(Model):
             self._on_attempt_failure(self.route, self.active_model_name, duration_ms, error_detail(error, message_limit=240))
 
     async def get_response(self, *args, **kwargs):
+        return await self._request(lambda: self._active_model.get_response(*args, **kwargs))
+
+    async def _request(self, send):
         while True:
             started = time.monotonic()
             try:
-                return await self._active_model.get_response(*args, **kwargs)
+                return await send()
             except (APIError, httpx.HTTPError) as error:
                 self._report_attempt_failure(error, started)
                 if not self._advance_route(error):
@@ -181,10 +187,9 @@ def model_candidates(model, config, *, has_ccr_client=False):
 
 
 @asynccontextmanager
-async def model_session(model, *, config=None, primary_client=None, on_fallback=None, on_attempt_failure=None, read_timeout=None):
+async def _routed_clients(model, config, primary_client, on_fallback, on_attempt_failure, read_timeout):
     config = os.environ if config is None else config
     routes = model_candidates(model, config, has_ccr_client=primary_client is not None)
-    set_tracing_disabled(True)
     async with AsyncExitStack() as stack:
         clients = {'ccr': primary_client}
         candidates = []
@@ -193,7 +198,24 @@ async def model_session(model, *, config=None, primary_client=None, on_fallback=
                 clients[route] = await stack.enter_async_context(
                     openai_client(config, direct=route == 'direct', read_timeout=read_timeout))
             candidates.append((route, OpenAIChatCompletionsModel(model=name, openai_client=clients[route])))
-        yield RoutedChatModel(candidates, on_fallback, on_attempt_failure)
+        yield RoutedChatModel(candidates, on_fallback, on_attempt_failure), clients
+
+
+@asynccontextmanager
+async def model_session(model, *, config=None, primary_client=None, on_fallback=None, on_attempt_failure=None, read_timeout=None):
+    set_tracing_disabled(True)
+    async with _routed_clients(model, config, primary_client, on_fallback, on_attempt_failure, read_timeout) as (router, _):
+        yield router
+
+
+async def routed_completion(config, *, read_timeout, on_attempt_failure=None, **params):
+    """单次结构化请求复用沙箱路由，保留原始 finish_reason，不启动 Agent。"""
+    async with _routed_clients(config['OPENAI_MODEL'], config, None, None, on_attempt_failure, read_timeout) as (router, clients):
+        def send():
+            return clients[router.route].chat.completions.create(model=router.active_model_name, **params)
+
+        response = await router._request(send)
+        return response, router.route, router.active_model_name
 
 
 def error_detail(exc, *, message_limit=800):
