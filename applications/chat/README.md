@@ -8,37 +8,71 @@ UAT 同时保留原知识库问答 `/chat/stream`、`/chat/resume-query`、`/cha
 
 ## 模型配置
 
-悬浮对话台与开发者中心在线调试沙箱共用同一套 `.env` 网关配置，通过 `CHAT_GATEWAY_MODE` 选择：
+后端为每个新沙箱、会话标题和健康探测读取 `/data/model_route.conf`。文件中的 `direct` 或 `ccr` 优先于 `CHAT_MODEL_ROUTE_PRIORITY`。文件缺失、空白、不可读或内容无效时采用环境配置。运行中的沙箱沿用启动时的顺序。宿主机操作见[部署说明](../../deploy/README.md)。
 
-- `direct`（默认）：复用 `ANTHROPIC_BASE_URL` 和 `ANTHROPIC_API_KEY`。DeepSeek 未单独设置时使用 `ANTHROPIC_MODEL`。
-- `ccr`：使用行内已部署的 CCR，填写 `CHAT_CCR_BASE_URL`、`CHAT_CCR_AUTH_MODE` 和 `CHAT_CCR_API_KEY`。地址是 CCR 的 Anthropic 兼容服务基础地址，不是模型网关的 `/v1/chat/completions` 完整地址。认证方式支持 `bearer`（默认）、`api_key`（`x-api-key`）和 `none`（CCR 不校验凭据）。`none` 模式下 SDK 仍发送非机密占位 token；是否接受需在目标环境验证。
+悬浮对话台与开发者中心在线调试都用 OpenAI Agents SDK。`CHAT_MODEL_ROUTE_PRIORITY=direct` 表示直连优先（默认），`CHAT_MODEL_ROUTE_PRIORITY=ccr` 表示 CCR 优先。直连地址和密钥优先取 `CHAT_DIRECT_BASE_URL`、`CHAT_DIRECT_API_KEY`，缺省时复用 `INTRANET_OPENAI_BASE_URL`、`INTRANET_MODEL_API_KEY`。容器可用 `CHAT_DIRECT_SANDBOX_BASE_URL` 覆盖直连地址。
 
-公网模型映射使用 `CHAT_MODEL_DEEPSEEK` 等配置。CCR 模式从网关 `/v1/models` 动态读取模型，使用 CCR 返回的完整 ID 校验和调用，页面展示时去掉供应商前缀；无需配置 `CHAT_CCR_MODEL_*` 或模型清单。列表进程内缓存 30 秒，CCR 不可用时返回错误而不展示过期配置。健康检测会向模型发送短请求并可能消耗少量 token；429 表示限流，不代表测到了排队人数。
+CCR 使用 `CHAT_CCR_BASE_URL` 和 `CHAT_CCR_API_KEY`。沙箱地址可用 `CHAT_CCR_SANDBOX_BASE_URL` 覆盖。CCR 支持 `bearer`、`api_key`（`x-api-key`）和 `none` 三种鉴权，默认使用 `bearer`。地址均填到 `/v1` 或服务根路径。后台和沙箱容器均需能访问相应地址。
 
-公网直连模式可以设置 `CHAT_MODEL_REGISTRY` 自定义清单，例如：
+直连先按当前条目的 `direct_model` 顺序尝试，再按清单顺序尝试其他模型，重复的实际模型名只试一次。连接失败、读取超时、部分服务端错误或明确的单模型不可用会触发切换。直连候选用尽或遇到鉴权失败、账户额度不足、未标明模型范围的 429 时，交给尚未尝试过的 CCR。CCR 遇到连接失败、读取超时或 502、503、504 时，切到尚未尝试的直连候选。参数格式类 400 保留原错误。
+
+当前轮已经返回文本或工具调用时保留原错误，避免重放。一次任务内后续模型调用继续使用当前链路和模型，新任务按配置中的顺序开始。悬浮窗诊断记录每次切换的链路、模型和原因。只配置了一条链路时直接使用该链路。
+
+日常推理读取超时由 `AGENT_MODEL_READ_TIMEOUT_SECONDS` 控制，默认 900 秒。连接超时为 5 秒。
+
+默认从 CCR 的 `/v1/models` 读取模型。动态发现的 CCR 模型在直连时使用去掉供应商前缀的模型名。CCR 不可达时，模型列表使用上次成功获取的内容，并可用 `INTRANET_CHAT_MODEL` 提供冷启动的默认模型。如果模型真实名称与 CCR 别名不同，或者需要在 CCR 冷启动失败时继续使用指定模型，请配置固定映射：
 
 ```dotenv
-CHAT_MODEL_REGISTRY='[{"id":"deepseek","name":"DeepSeek","direct_model":"deepseek-flash","ccr_model":"bank,deepseek"},{"id":"new-model","name":"新模型","ccr_model":"bank,new-model"}]'
-CHAT_DEFAULT_MODEL=deepseek
+CHAT_MODEL_REGISTRY='[{"id":"bosc-local/qwen","name":"Qwen","ccr_model":"bosc-local/qwen","direct_model":["Qwen3.8-27B","deepseek-flash"]}]'
+CHAT_DEFAULT_MODEL=bosc-local/qwen
 ```
 
-`id` 是公网直连模式的模型标识；`direct_model` 是实际模型名。CCR 模式忽略这份清单，`GET /chat/models` 的 `name` 是完整 ID，`display_name` 是去掉供应商前缀后的模型名。出现在列表中仅表示已配置，可用性仍以健康检测为准。
+`id` 是平台保存的模型标识，`ccr_model` 是 CCR 接受的模型名。`direct_model` 可填写单个直连模型名，也可填写按尝试顺序排列的模型名数组。数组中的模型可仅供直连使用，平台模型菜单仍以条目的 `id` 为准。固定清单中的条目未填写 `direct_model` 时，与 `INTRANET_CHAT_MODEL` 匹配的 CCR 模型名可以用作直连名。
 
-`CHAT_DEFAULT_MODEL` 设置默认模型 id，留空使用当前列表第一项；CCR 模式下若填写须与 CCR 返回的完整 ID 一致。开发者中心在线调试与悬浮窗自动选模优先使用健康缓存中响应最快的模型；没有有效检测结果时优先使用默认模型。
+可用 `CHAT_VISION_MODEL_IDS` 指定能接收图片的模型 id，多项以逗号分隔。选择图片模型时，仅从同样标记为支持图片的条目选取直连候选，请确认这些条目中的每个 `direct_model` 都支持图片输入。
 
-服务端和对话容器必须都能访问 `CHAT_CCR_BASE_URL`；容器中的 `127.0.0.1` 指容器自身。实际 CCR 版本、路由、鉴权以及流式和工具调用转换能力需要在行内联调验证。部署目录也提供 CCR 容器配置。
+`AGENT_MAX_TURNS` 可覆盖单次 Agent 运行的轮数上限，默认 100 轮，包含工具返回后继续请求模型的轮次。`AGENT_MAX_OUTPUT_TOKENS` 可覆盖单次模型调用的输出上限，代码默认 120000，实际可用上限取决于模型服务和网关。
 
-模型健康状态通过项目 Redis 配置共享，正常状态默认缓存 60 秒，异常状态默认缓存 30 秒，分别由 `CHAT_MODEL_HEALTH_TTL_SECONDS` 和 `CHAT_MODEL_HEALTH_FAILURE_TTL_SECONDS` 配置。首次请求没有结果时立即返回 `checking`，缓存过期时返回带 `stale: true` 的上次结果；两种情况均由后台探测更新，前端可在 `refreshing: true` 时稍后重新查询。`checked_at` 是实际检测时间，UTC ISO 8601 格式。Redis 不可用时降级为进程内缓存，此时多进程之间不共享结果。模型网关地址、实际模型名或凭证变更会使用新的缓存键。
+### 健康检测与自动选模
 
-要求部署环境具备 Docker、`test-case-sandbox:local` 镜像和可访问的模型网关。知识库检索使用现有 Milvus 与 embedding 配置，并要求安装项目的 `pymilvus` 依赖。容器目录、产物目录必须在运行本任务的机器上可访问；多机器部署应配置共享产物存储。当前异常任务回收由同一机器上的后台循环处理，并非跨机器调度器。
+查询健康状态、悬浮窗自动发送和在线调试都会读取健康缓存。缓存缺失或过期时后台异步刷新，当前请求不等待探测。首次查询返回 `checking`，过期结果带 `stale: true`，前端可在 `refreshing: true` 时稍后重新查询。`checked_at` 是 UTC 检测时间。正常和异常结果默认分别缓存 60 秒和 30 秒，可通过 `CHAT_MODEL_HEALTH_TTL_SECONDS` 和 `CHAT_MODEL_HEALTH_FAILURE_TTL_SECONDS` 调整。
+
+每次探测仅向目标发送一次非流式 `Hi`，输出上限 32 token，读取超时 6 秒，总时限 15 秒。直连优先且已配置直连时只测该条目的首个直连映射，缺少映射时标为未配置。CCR 优先时只向 CCR 请求该条目。平台探测不重试、不换模型、不切链路。CCR 内部的上游路由仍由网关管理。正式任务保留故障转移。
+
+自动选模优先选择健康缓存有效且在途任务最少的模型，任务数相同时选择探测耗时最短的模型。没有有效健康结果时，在待检测或过期的候选中按任务数选择，同负载时优先默认模型，再按清单顺序选择。没有候选时返回不可用。手动指定模型时跳过自动选模。重新生成读取当前会话已保存的模型设置，选择“自动”时重新选模，原任务的模型记录保持不变。
+
+悬浮窗与在线调试通过 Redis 共享健康结果和任务数。按任务初始选定的平台模型 ID 计数，任务中途切换不转移计数。自动选择时即占位，执行期间每 30 秒续期，结束时释放，异常退出后最长约 90 秒自动过期。Redis 不可用时退回进程内缓存和计数。
+
+要求部署环境具备 Docker、包含 OpenAI Agents SDK 的沙箱镜像和可访问的模型网关。本地默认使用 `test-case-sandbox:openai-agents-local`，可通过 `ZHAOYUNLONG_SANDBOX_IMAGE` 指定其他镜像。知识库检索使用现有 Milvus 与 embedding 配置，并要求安装项目的 `pymilvus` 依赖。容器目录、产物目录必须在运行本任务的机器上可访问；多机器部署应配置共享产物存储。当前异常任务回收由同一机器上的后台循环处理，并非跨机器调度器。
 
 生成的产物保存到 `applications/chat/chat_results/conversations/{conversation_id}/{generation}/{task_id}/`，服务进程需要对该目录有写入权限。产物文件不提交到 Git。
+
+同一会话继续修改历史产物时，旧文件从 `/input/previous-artifacts/` 只读挂载。在共享目录部署下，后端确认两条路径指向同一份已归档文件后，会为本来不可读的 root 归档文件授予沙箱组 `65534` 的读取权限。新文件仍写入本轮的 `/output`。
+
+## 运行中任务查询
+
+已有数据库先执行[任务模型链路迁移](../../docs/migrations/20261217-task-model-routing.sql)。悬浮窗和在线调试在准备沙箱时写入首选链路，每次 SDK 切换时更新，任务结束后保留最后一次记录。
+
+```sql
+SELECT id, status, model, model_route, actual_model, fallback_count, fallback_reason
+FROM chat_tasks
+WHERE status IN ('running', 'waiting_input') ORDER BY id DESC;
+
+SELECT run_id, status, model, model_route, actual_model, fallback_count, fallback_reason
+FROM keenrobot_online_debug_runs
+WHERE status = 'running' ORDER BY id DESC;
+```
+
+- `model` 保存平台最初选中的模型 ID。切换后仍保留原值。
+- `model_route` 为 `direct`（直连）或 `ccr`（网关）。`actual_model` 是 SDK 向这条链路发送的模型名。CCR 内部最终选择的上游模型需查看 CCR 日志。
+- `fallback_count` 从 0 开始，直连模型间切换、直连与 CCR 互切都计数。未切换的失败请求、CCR 内部重试和健康探测不计数。`fallback_reason` 只保留最近一次切换的脱敏原因。
+- 历史任务和未进入模型路由阶段的任务，新增字段可为空。查询已结束的任务时改用 `id` 或 `run_id` 筛选。
 
 ## 技能执行与依赖源
 
 每次对话执行使用一次性 Docker 容器。运行用户为 `65534`，根文件系统、会话输入和已发布技能资源为只读，容器使用独立的临时工作目录 `/work`，将最终交付文件写入本次任务专用的 `/output`。容器受 CPU、内存、进程数和执行时限约束。`CHAT_SANDBOX_TIMEOUT_SECONDS` 默认为 7200 秒（2 小时）。任务结束后清理容器和临时文件。
 
-模型可通过 `AskUserQuestion` 询问澄清问题。待回答问题临时存储在 Redis，可在页面刷新后恢复；回答最长等待 30 分钟，等待期间暂停任务执行计时。该功能需要 Redis 可用，也需要所选模型及网关支持工具调用。
+悬浮窗可通过 `AskUserQuestion` 询问澄清问题。当前问题及回答在数据库中维护，可在页面刷新后恢复，等待期间暂停任务执行计时。模型及网关都需支持工具调用。
 
 平台会收集 `/output` 及其子目录中的普通文件，整次任务最多 20 个文件，单个文件不超过 20 MB。交付清单 `/output/_artifacts.json` 的 `file_name` 使用相对于 `/output` 的路径，例如 `项目名/测试用例.xlsx`。中间文件保存在 `/work`。
 
@@ -71,8 +105,8 @@ CHAT_DEFAULT_MODEL=deepseek
 | GET `/chat/events` | `task_id` | SSE 返回任务状态及目前完整回复；前端按返回内容替换，不要拼接。 |
 | POST `/chat/clarification` | `task_id`、`request_id`、`answers` | 回答当前用户任务的澄清问题；问题内容由任务状态的 `clarification` 返回。 |
 | POST `/chat/stop` | `task_id` | 停止生成。 |
-| POST `/chat/retry` | `task_id` | 重试已结束任务，保留旧回复并复用有效期内的原附件。 |
-| POST `/chat/retry-with-files` | multipart：`task_id`、`files`（多文件） | 重新上传附件并重试最新的已结束任务。 |
+| POST `/chat/retry` | `task_id` | 按会话当前模型设置重新生成，保留旧回复并复用有效期内的原附件。 |
+| POST `/chat/retry-with-files` | multipart：`task_id`、`files`（多文件） | 补传附件后按会话当前模型设置重新生成。 |
 | POST `/chat/feedback` | `message_id`、`rating`、可选 `reason` | 点赞或点踩。 |
 | POST `/chat/artifact/count-retry` | `artifact_id` | 对仍保留的文件重新发起统计。 |
 | GET `/chat/statistics` | 可选 `skill_id` | 查询悬浮窗技能调用和全局产物数量。 |
@@ -80,9 +114,21 @@ CHAT_DEFAULT_MODEL=deepseek
 
 流式接口需要能设置 `token` 请求头的客户端，例如使用 `fetch` 读取流；浏览器原生 `EventSource` 无法自定义这个请求头。
 
-附件支持 PDF、DOCX、XLSX、TXT、Markdown、JSON、CSV、Python、JavaScript、SQL、Shell、PNG 和 JPEG。单文件最多 20 MB，每次消息最多 10 个附件、合计最多 100 MB。临时附件在任务结束后最多保留 24 小时，供同一任务的重新生成使用；清空或删除会话时随旧会话数据清理。附件不新增数据库表，也不提供历史下载或其他对话复用。重试时若附件过期、缺失或不在当前服务节点，返回“附件已失效，请重新上传”；也可通过 `/chat/retry-with-files` 重新上传。每次重新生成产生独立附件副本，并在该次任务结束后重新计算保留时间。模型通过容器中的只读文件路径按需读取，实际图片理解能力取决于模型及网关。临时附件保存在接收请求的机器上，对应任务也由该机器执行。
+会话响应中的 `activity_time` 取当前代次最后一条消息的创建时间。当前代次没有消息时使用会话的 `created_time`。历史会话、收藏和搜索列表按 `activity_time` 由新到旧排列，收藏、取消收藏、改标题和调整资源均不改变该时间。发送和重试接口在新消息入库后返回 `activity_time`，客户端可立即更新该会话的显示时间和位置。
+
+附件支持 PDF、DOCX、XLSX、TXT、Markdown、JSON、CSV、Python、JavaScript、SQL、Shell、PNG 和 JPEG。单文件最多 20 MB，每次消息最多 10 个附件、合计最多 100 MB。临时附件在任务结束后最多保留 24 小时，清空或删除会话时随旧会话数据清理。临时附件保存在接收请求的机器上，对应任务也由该机器执行。
+
+同一会话继续追问或修改产物时，按任务由新到旧检查最近 50 个历史附件。当前服务节点上仍有效的原件只读挂载到沙箱，由模型按需读取，无需复制文件或续期。模型需要失效的原件时会提示重新上传。历史附件以会话当前代次为边界。
+
+单独重试任务时，若原附件过期、缺失或不在当前服务节点，返回“附件已失效，请重新上传”；也可通过 `/chat/retry-with-files` 重新上传。每次重新生成产生独立附件副本，并在该次任务结束后重新计算保留时间。实际图片理解能力取决于模型及网关。
 
 临时附件目录为 `applications/chat/chat_uploads/`，部署容器将其映射到宿主机 `${PLATFORM_DATA_DIR}/chat-uploads/`。旧目录的临时附件不会自动迁移。
+
+## 流式正文刷新
+
+悬浮窗正文按约 250 毫秒批量写入会话文件，即使没有后续模型文字，也会定时刷新尾段。普通对话与 Skill Creator 共用该机制；发布两种澄清问题之前先刷新已收到的正文，用户回答后继续原任务。结束、异常时保留有效尾段；停止或会话代次改变后不补写旧内容。流式接口仍按原约 500 毫秒检测变化，不新增接口、数据库字段或模型配置。
+
+刷新专项回归：`python -m unittest tests.test_chat_stream_flush`。测试使用隔离 SQLite、临时会话文件与模拟流，覆盖普通澄清、Creator 持久化问题及回答确认、无新文字时的尾段刷新、结束/异常、取消和清空代次，不连接模型或生产数据库。
 
 ## 统计和清理
 

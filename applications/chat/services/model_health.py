@@ -9,10 +9,12 @@ from datetime import datetime, timezone
 
 import httpx
 import redis.asyncio as redis
+from openai import APIError
 
-from services.model_gateway import model_environment
+from applications.chat.services.model_load import ModelLoad
 from configure import PROJECT_CONFIG
-from services.model_gateway import configured_model_ids, default_model
+from services.model_gateway import configured_model_ids, default_model, model_environment
+from services.sandbox_agents import openai_client
 
 # 数据保留一小时供刷新期间展示；是否可用于路由由 fresh_until 决定。
 _RETAIN_SECONDS = 3600
@@ -37,12 +39,16 @@ def _get_redis():
     return _client
 
 
+model_load = ModelLoad(_get_redis)
+
+
 def _identity(model, config):
     # 配置变化后不能继续使用旧服务或旧凭证的健康结果；不保存凭证明文。
-    value = '\0'.join((config['ANTHROPIC_BASE_URL'], config['ANTHROPIC_MODEL'],
-                       config.get('ANTHROPIC_API_KEY', ''), config.get('ANTHROPIC_AUTH_TOKEN', '')))
+    value = '\0'.join(config.get(key, '') for key in (
+        'OPENAI_BASE_URL', 'OPENAI_MODEL', 'OPENAI_API_KEY', 'AGENT_CCR_AUTH_MODE', 'CHAT_MODEL_ROUTE_PRIORITY',
+        'AGENT_FALLBACK_BASE_URL', 'AGENT_FALLBACK_MODELS', 'AGENT_FALLBACK_API_KEY'))
     digest = hashlib.sha256(value.encode()).hexdigest()[:20]
-    return f'chat:model-health:v1:{model}:{digest}'
+    return f'chat:model-health:v3:{model}:{digest}'
 
 
 def _unconfigured(model):
@@ -96,23 +102,24 @@ async def _read(key, model):
 
 
 async def probe(model, config):
-    base = config['ANTHROPIC_BASE_URL'].rstrip('/')
-    url = base + ('/messages' if base.endswith('/v1') else '/v1/messages')
+    # 单次、非流式请求，不经过业务的路由切换或 Agent 重试。
+    names = json.loads(config.get('AGENT_FALLBACK_MODELS') or '[]')
+    direct = bool(names) and (config['CHAT_MODEL_ROUTE_PRIORITY'] == 'direct' or not config.get('OPENAI_BASE_URL'))
+    target = names[0] if direct else config['OPENAI_MODEL']
     started = time.monotonic()
     try:
-        async with httpx.AsyncClient(timeout=10.0, trust_env=False) as client:
-            headers = {'anthropic-version': '2023-06-01'}
-            if config.get('ANTHROPIC_AUTH_TOKEN'):
-                headers['Authorization'] = 'Bearer ' + config['ANTHROPIC_AUTH_TOKEN']
-            elif config.get('ANTHROPIC_API_KEY'):
-                headers['x-api-key'] = config['ANTHROPIC_API_KEY']
-            response = await client.post(url, headers=headers, json={'model': config['ANTHROPIC_MODEL'], 'max_tokens': 32,
-                'messages': [{'role': 'user', 'content': 'Hi'}]})
-        status = 'healthy' if response.is_success else 'busy' if response.status_code == 429 else 'unavailable'
-        sample = {'model': model, 'status': status, 'latency_ms': round((time.monotonic() - started) * 1000),
-                  'http_status': response.status_code}
-    except httpx.HTTPError:
-        sample = {'model': model, 'status': 'unavailable', 'latency_ms': None, 'http_status': None}
+        async with asyncio.timeout(15):
+            async with openai_client(config, direct=direct, read_timeout=6) as client:
+                response = await client.chat.completions.create(
+                    model=target, messages=[{'role': 'user', 'content': 'Hi'}], max_tokens=32, stream=False)
+                if not getattr(response, 'choices', None) or not response.choices[0].message:
+                    raise ValueError('模型探测响应缺少消息')
+        sample = {'model': model, 'status': 'healthy', 'latency_ms': round((time.monotonic() - started) * 1000),
+                  'http_status': 200}
+    except (APIError, httpx.HTTPError, TimeoutError, ValueError) as error:
+        status = getattr(error, 'status_code', None)
+        sample = {'model': model, 'status': 'busy' if status == 429 else 'unavailable',
+                  'latency_ms': None, 'http_status': status}
     now = time.time()
     ttl = (PROJECT_CONFIG.CHAT_MODEL_HEALTH_TTL_SECONDS if sample['status'] == 'healthy'
            else PROJECT_CONFIG.CHAT_MODEL_HEALTH_FAILURE_TTL_SECONDS)
@@ -170,9 +177,9 @@ def _schedule(key, model, config):
     task.add_done_callback(finished)
 
 
-async def _status(model, *, refresh):
+async def _status(model, *, refresh=True):
     try:
-        config = model_environment(model)
+        config = await asyncio.to_thread(model_environment, model, for_probe=True)
     except RuntimeError:
         return _unconfigured(model)
     key = _identity(model, config)
@@ -186,26 +193,43 @@ async def _status(model, *, refresh):
     return _checking(model)
 
 
-async def health():
+async def health(*, refresh=True):
     models = await asyncio.to_thread(configured_model_ids)
-    return await asyncio.gather(*(_status(model, refresh=True) for model in models))
+    return await asyncio.gather(*(_status(model, refresh=refresh) for model in models))
 
 
-async def select_model():
-    models = await asyncio.to_thread(configured_model_ids)
-    samples = await asyncio.gather(*(_status(model, refresh=False) for model in models))
-    if not samples:
-        return None
+def eligible(sample):
+    # 失败记录过期只允许重新检测，不能把上次失败当成首次检测。
+    return sample['status'] in ('healthy', 'checking')
+
+
+async def manual_model_error(model):
+    sample = await _status(model)
+    if not eligible(sample):
+        reason = '繁忙' if sample['status'] == 'busy' else '不可用'
+        return f'所选模型 {model} 当前{reason}，请切换到自动或其他模型，或稍后重试'
+
+
+def direct_order(samples):
+    """健康候选优先，同组按注册顺序。具体模型名由网关配置映射。"""
+    candidates = [item for item in samples if eligible(item)]
+    return [item['model'] for item in sorted(candidates, key=lambda item: item['stale'])]
+
+
+async def select_model(*, reservation=None, samples=None):
+    # 缓存失效只触发后台探测，发送请求不等待探测完成。
+    if samples is None:
+        samples = await health()
     available = [item for item in samples if not item['stale'] and item['status'] == 'healthy']
     if available:
-        return min(available, key=lambda item: item['latency_ms'])['model']
-    unknown = [item for item in samples if item['status'] == 'checking' or item['stale']]
-    if unknown:
-        preferred = default_model()
-        return next((item['model'] for item in unknown if item['model'] == preferred), unknown[0]['model'])
-    if any(item['status'] in {'busy', 'unavailable'} for item in samples):
-        return None
-    return default_model()
+        ordered = [item['model'] for item in sorted(available, key=lambda item: item['latency_ms'])]
+    else:
+        ordered = [item['model'] for item in samples if eligible(item)]
+        if not ordered:
+            return None
+        preferred = await asyncio.to_thread(default_model)
+        ordered.sort(key=lambda name: name != preferred)
+    return await model_load.choose(ordered, reservation)
 
 
 async def close_health_cache():

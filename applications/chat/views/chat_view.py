@@ -21,11 +21,11 @@ from applications.chat.models.chat_model import (ChatArtifact, ChatArtifactCount
 from applications.chat.schemas.chat_schema import (ConversationCreate, ConversationFavorite, ConversationId,
                                                    ArtifactInput, ClarificationInput, ConversationRename, ConversationResources, FeedbackInput, SendInput, TaskInput)
 from applications.chat.services.chat_service import (clear_conversation, conversation_data,
-                                                     require_conversation, validate_resources)
+                                                     require_conversation, validate_resources, with_conversation_activity)
 from applications.chat.services.attachments import save_uploads, task_upload_dir, retain_task_uploads, copy_retry_uploads
 from applications.chat.services.history_files import history_store, schedule_history, sync_history, write_history_events
 from applications.chat.services.execution import start_task
-from applications.chat.services.model_health import health, select_model
+from applications.chat.services.model_health import health, manual_model_error, model_load, select_model
 from services.model_gateway import configured_model_registry, model_environment, model_ids
 from applications.user.models.user_model import User
 from core.responses import SuccessResponse
@@ -58,10 +58,11 @@ async def list_conversations(search: str = "", favorite: bool | None = None,
     query = ChatConversation.filter(user_id=user.id, state=0)
     if favorite is not None:
         query = query.filter(favorite=favorite)
+    ordered = with_conversation_activity(query).order_by('-activity_time', '-id')
     if search.strip():
         term = search.strip().casefold()
         matches = []
-        for item in await query.order_by('-updated_time', '-id'):
+        for item in await ordered:
             await sync_history(user.id, item.id)
             contents = await asyncio.to_thread(history_store().message_contents, user.id, item.id, item.generation)
             visible_ids = set(await ChatMessage.filter(conversation_id=item.id, generation=item.generation).values_list('id', flat=True))
@@ -69,7 +70,7 @@ async def list_conversations(search: str = "", favorite: bool | None = None,
                 matches.append(item)
         return SuccessResponse(data=[await conversation_data(row) for row in matches[offset:offset + limit]], total=len(matches))
     total = await query.count()
-    rows = await query.order_by("-updated_time", "-id").offset(offset).limit(limit)
+    rows = await ordered.offset(offset).limit(limit)
     return SuccessResponse(data=[await conversation_data(row) for row in rows], total=total)
 
 
@@ -136,7 +137,7 @@ async def rename_conversation(body: ConversationRename, user: User = DependAuth)
 async def favorite_conversation(body: ConversationFavorite, user: User = DependAuth):
     row = await require_conversation(body.conversation_id, user.id)
     row.favorite = body.favorite
-    await row.save(update_fields=["favorite", "updated_time"])
+    await row.save(update_fields=["favorite"])
     schedule_history(user.id, row.id)
     return SuccessResponse(data=await conversation_data(row))
 
@@ -297,12 +298,38 @@ async def send_with_files(conversation_id: str = Form(..., min_length=1, max_len
                                 context=parsed_context, source_task_id=source_task_id)
 
 
+async def _select_task_model(preferred, assistant_id):
+    """发送和重新生成共用选模规则，自动模式为本次回复单独占位。"""
+    if preferred:
+        if error := await manual_model_error(preferred):
+            raise HTTPException(503, error)
+        return preferred, None
+    reservation = f'chat:{assistant_id}'
+    try:
+        model = await select_model(reservation=reservation)
+    except RuntimeError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if model is None:
+        raise HTTPException(503, '当前没有可用模型，请稍后重试或在模型列表查看检测状态')
+    return model, reservation
+
+
+async def _validate_task_model(model):
+    try:
+        if model not in await asyncio.to_thread(model_ids):
+            raise HTTPException(400, '不支持的模型')
+        await asyncio.to_thread(model_environment, model)
+    except RuntimeError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
 async def submit_message(conversation_id, content, selected_model, user, directory=None, expected_generation=None, *, context=None, source_task_id=None):
     content = content.strip()
     if not content and not directory:
         raise HTTPException(400, '消息和附件不能同时为空')
     adopted = None
     auto_title = None
+    reservation = model = None
     try:
         page_context = await resolve_page_context(context, user)
         source_snapshot = None
@@ -322,23 +349,13 @@ async def submit_message(conversation_id, content, selected_model, user, directo
             if await ChatTask.filter(conversation_id=conversation.id, generation=conversation.generation,
                                      status__in=['pending', 'running', 'waiting_input', 'cancelling', 'recovering']).using_db(conn).exists():
                 raise HTTPException(409, '当前会话有正在运行的任务')
-            try:
-                model = selected_model or conversation.model or await select_model()
-            except RuntimeError as exc:
-                raise HTTPException(400, str(exc)) from exc
-            if model is None:
-                raise HTTPException(503, '当前没有可用的健康模型，请稍后重试或手动选择')
-            if model not in await asyncio.to_thread(model_ids):
-                raise HTTPException(400, '不支持的模型')
-            try:
-                model_environment(model)
-            except RuntimeError as exc:
-                raise HTTPException(400, str(exc)) from exc
             first_message = not await ChatMessage.filter(conversation_id=conversation.id, role='user').using_db(conn).exists()
             message = await ChatMessage.create(conversation_id=conversation.id, generation=conversation.generation,
                                                role='user', using_db=conn)
             assistant = await ChatMessage.create(conversation_id=conversation.id, generation=conversation.generation,
                                                  role='assistant', using_db=conn)
+            model, reservation = await _select_task_model(selected_model or conversation.model, assistant.id)
+            await _validate_task_model(model)
             await write_history_events(user.id, conversation.id, [
                 {'type': 'message_content', 'generation': conversation.generation, 'message_id': message.id, 'content': content},
                 {'type': 'message_content', 'generation': conversation.generation, 'message_id': assistant.id, 'content': ''},
@@ -368,6 +385,8 @@ async def submit_message(conversation_id, content, selected_model, user, directo
                 adopted = target
             await conversation.save(using_db=conn, update_fields=['title', 'updated_time'] if auto_title else ['updated_time'])
     except BaseException:
+        if reservation and model:
+            await model_load.release(model, reservation)
         if adopted and adopted.exists():
             shutil.rmtree(adopted, ignore_errors=True)
         raise
@@ -380,7 +399,8 @@ async def submit_message(conversation_id, content, selected_model, user, directo
         start_title_task(conversation.id, user.id, conversation.generation, auto_title, conversation.updated_time,
                          model, content, snapshot['attachments'])
     schedule_history(user.id, conversation.id)
-    return SuccessResponse(data={'task_id': task.id, 'message_id': assistant.id, 'status': task.status})
+    return SuccessResponse(data={'task_id': task.id, 'message_id': assistant.id, 'status': task.status,
+                                 'activity_time': assistant.created_time})
 
 
 async def require_task(task_id, user):
@@ -502,9 +522,14 @@ async def retry_with_files(task_id: int = Form(..., gt=0), files: list[UploadFil
 
 async def retry_task(old, user, directory=None):
     adopted = None
+    reservation = model = None
     try:
         async with in_transaction() as conn:
             conversation = await require_conversation(old.conversation_id, user.id, connection=conn)
+            if old.generation != conversation.generation:
+                raise HTTPException(409, '会话已清空，请重新发送')
+            if old.task_type == 'optimize':
+                raise HTTPException(409, '优化任务请通过报告重新发起，避免重复保存')
             latest = await ChatTask.filter(conversation_id=conversation.id, generation=conversation.generation).using_db(conn).order_by('-id').first()
             if old.status not in ('success', 'failed', 'cancelled') or (latest and latest.status in ('pending', 'running', 'waiting_input', 'cancelling', 'recovering')):
                 raise HTTPException(409, '请等待当前会话任务结束后再重试')
@@ -522,16 +547,16 @@ async def retry_task(old, user, directory=None):
             # Preserve the original request and response for history/traceability.
             assistant = await ChatMessage.create(conversation_id=conversation.id, generation=conversation.generation,
                                                  role='assistant', using_db=conn)
+            model, reservation = await _select_task_model(conversation.model, assistant.id)
+            await _validate_task_model(model)
             await write_history_events(user.id, conversation.id, [
                 {'type': 'message_content', 'generation': conversation.generation, 'message_id': assistant.id, 'content': ''}])
-            if old.task_type == 'optimize':
-                raise HTTPException(409, '优化任务请通过报告重新发起，避免重复保存')
             from applications.chat.services.creator_service import freeze_context
             runtime = await freeze_context(conversation, user, conn)
             task = await ChatTask.create(task_type=runtime['mode'] if runtime else 'chat', runtime_context=runtime,
                 conversation_id=conversation.id, generation=conversation.generation,
                 user_message_id=old.user_message_id, assistant_message_id=assistant.id,
-                retry_of_task_id=old.id, model=old.model,
+                retry_of_task_id=old.id, model=model,
                 worker_host=socket.gethostname() if directory else None, using_db=conn)
             snapshot = {**snapshot, 'attachments': [file.name for file in directory.glob('*/*')] if directory else []}
             from applications.wrq.models.overview_event_model import OverviewEvent
@@ -545,6 +570,8 @@ async def retry_task(old, user, directory=None):
                 directory.rename(target)
                 adopted = target
     except BaseException:
+        if reservation and model:
+            await model_load.release(model, reservation)
         if adopted and adopted.exists():
             shutil.rmtree(adopted, ignore_errors=True)
         raise
@@ -554,6 +581,7 @@ async def retry_task(old, user, directory=None):
     start_task(task.id)
     schedule_history(user.id, conversation.id)
     return SuccessResponse(data={'task_id': task.id, 'message_id': assistant.id, 'status': task.status,
+                                 'activity_time': assistant.created_time,
                                  'attachments_supplied': bool(directory)})
 
 

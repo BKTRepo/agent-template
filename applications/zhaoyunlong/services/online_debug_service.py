@@ -12,23 +12,24 @@ import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 from urllib.parse import quote
 
-from configure import PROJECT_CONFIG
-from services.model_gateway import default_model, sandbox_model_environment
+from configure import LOGGER, PROJECT_CONFIG
+from services.model_gateway import default_model, fallback_model_fields, initial_model_fields, sandbox_model_environment
+from services.sandbox_agents import safe_error_text
 
+from .debug_artifacts import RESULT_SUFFIXES, OutputScan, download_names, scan_output
 from .docker_sandbox import DockerSandboxRunner, SandboxConfig, SandboxResult
 from .online_debug_file_parser import MAX_ORIGINAL_RESOURCE_BYTES, ORIGINAL_RESOURCE_SUFFIXES
 
 
 _RESULT_PREFIX = "SKILL_SANDBOX_RESULT="
-_RESULT_RETENTION_SECONDS = 24 * 60 * 60
+_MODEL_FAILURE_PREFIX = "SKILL_SANDBOX_MODEL_FAILURE="
+_MODEL_FALLBACK_PREFIX = "SKILL_SANDBOX_MODEL_FALLBACK="
+DEFAULT_RESULT_RETENTION_SECONDS = 24 * 60 * 60
+MAX_DEBUG_ERROR_CHARS = 15000
 _RUN_ID_PATTERN = re.compile(r"^[a-f0-9]{32}$")
-_MAX_RESULT_DOCUMENTS = 20
-_MAX_RESULT_FILE_BYTES = 20 * 1024 * 1024
-_MAX_RESULT_TOTAL_BYTES = 100 * 1024 * 1024
-_RESULT_FILE_SUFFIXES = frozenset({".txt", ".md", ".json", ".csv", ".xlsx", ".docx", ".pdf"})
 _RESULT_MEDIA_TYPES = {
     ".txt": "text/plain; charset=utf-8",
     ".md": "text/markdown; charset=utf-8",
@@ -95,7 +96,8 @@ class OnlineDebugService:
         data_dir = os.environ.get("ZHAOYUNLONG_DEBUG_DATA_DIR")
         self.data_dir = Path(data_dir) if data_dir else Path(__file__).resolve().parents[1] / "sandbox_results"
         self.runs_dir = self.data_dir / "runs"
-        self.image = os.environ.get("ZHAOYUNLONG_SANDBOX_IMAGE", "test-case-sandbox:local")
+        self.diagnostics_dir = self.data_dir / "diagnostics"
+        self.image = PROJECT_CONFIG.ZHAOYUNLONG_SANDBOX_IMAGE
         self.skill_dir = Path(__file__).resolve().parents[1] / "sandbox" / "online-debug-skill"
         # 默认无限等待模型完成；仅在运维主动配置时才启用沙箱执行超时。
         self.execution_timeout_seconds = self._read_execution_timeout_seconds()
@@ -103,11 +105,14 @@ class OnlineDebugService:
         self.runs_dir.mkdir(parents=True, exist_ok=True)
 
     def run(self, payload: dict[str, Any], owner_id: int, run_id: str | None = None,
-            *, model_id: str | None = None) -> OnlineDebugRun:
+            *, model_id: str | None = None, direct_order: list[str] | None = None,
+            on_model_update: Callable[[dict], None] | None = None) -> OnlineDebugRun:
         """同步运行容器，并保留 Skill 在本次运行目录中生成的最终文件。"""
         self._validate_payload(payload)
         self.cleanup_expired_runs()
-        model_environment = self._model_environment(model_id)
+        model_environment = self._model_environment(model_id, direct_order=direct_order)
+        secrets = (model_environment.get('OPENAI_API_KEY'), model_environment.get('AGENT_FALLBACK_API_KEY'),
+                   payload.get('_knowledge_token'))
         if not (self.skill_dir / "SKILL.md").is_file() or not (self.skill_dir / "run.py").is_file():
             raise OnlineDebugError("在线调试容器入口文件不完整")
 
@@ -124,8 +129,13 @@ class OnlineDebugService:
         run_dir.mkdir(mode=0o700)
         input_dir.mkdir(mode=0o700, parents=True)
         output_dir.mkdir(mode=0o700)
+        phase = 'prepare_sandbox'
+        result = skill_result = scan = None
         try:
             self._write_input(input_dir, payload)
+            runtime = Path(__file__).resolve().parents[3] / 'services' / 'sandbox_agents.py'
+            shutil.copyfile(runtime, input_dir / 'keenrobot_sandbox_agents.py')
+            shutil.copyfile(Path(__file__).with_name('debug_artifacts.py'), input_dir / 'keenrobot_debug_artifacts.py')
             skill_dir = self.skill_dir
             if os.environ.get('DOCKER_SHARED_HOST_DIR'):
                 skill_dir = work_dir / 'skill'
@@ -135,6 +145,24 @@ class OnlineDebugService:
                 shutil.copyfile(bridge, input_dir / 'knowledge_mcp.py')
                 model_environment['KNOWLEDGE_RUN_TOKEN'] = payload['_knowledge_token']
                 model_environment['KNOWLEDGE_SEARCH_URL'] = os.environ.get('KNOWLEDGE_SEARCH_URL', 'http://host.docker.internal:8519/skills/knowledge/search')
+            phase = 'sandbox_execution'
+            if on_model_update:
+                on_model_update(initial_model_fields(model_environment))
+            fallback_count = 0
+
+            def on_stdout_line(line):
+                nonlocal fallback_count
+                if not line.startswith(_MODEL_FALLBACK_PREFIX):
+                    return
+                try:
+                    event = json.loads(line.removeprefix(_MODEL_FALLBACK_PREFIX))
+                except (ValueError, RecursionError):
+                    return
+                fields = fallback_model_fields(event, fallback_count, secrets=secrets)
+                if fields:
+                    fallback_count = fields['fallback_count']
+                    on_model_update(fields)
+
             result = self.runner.run(SandboxConfig(
                 skill_dir=skill_dir,
                 input_dir=input_dir,
@@ -144,11 +172,25 @@ class OnlineDebugService:
                 environment=model_environment,
                 network=os.environ.get('PLATFORM_SANDBOX_NETWORK', 'bridge'),
                 timeout_seconds=self.execution_timeout_seconds,
+                on_stdout_line=on_stdout_line if on_model_update else None,
             ))
             _, skill_result = self._extract_skill_result(result.stdout)
-            payload['_knowledge_search_ids'] = (skill_result or {}).get('summary', {}).get('knowledge_search_ids', [])
-            payload['_knowledge_receipts'] = (skill_result or {}).get('summary', {}).get('knowledge_receipts', [])
-            documents = self._validate_sandbox_result(result, skill_result, output_dir)
+            if result.status != 'succeeded' or (skill_result and skill_result.get('status') == 'failed'):
+                if (result.status == 'failed' and skill_result and
+                        skill_result.get('phase') == 'validate_artifacts'):
+                    phase = 'validate_artifacts'
+                    raise OnlineDebugError(skill_result.get('error') or '沙箱产物校验失败')
+                raise OnlineDebugError(self._result_error(result, skill_result))
+            if skill_result is None:
+                info = self._result_error(result, skill_result)
+                raise OnlineDebugError(f'容器未按在线调试协议返回执行结果；{info}')
+            phase = 'validate_artifacts'
+            scan = scan_output(output_dir)
+            documents = self._collect_documents(output_dir, scan=scan)
+            summary = skill_result.get('summary', {})
+            payload['_knowledge_search_ids'] = summary.get('knowledge_search_ids', [])
+            payload['_knowledge_receipts'] = summary.get('knowledge_receipts', [])
+            phase = 'persist_artifacts'
             documents = self._persist_result_files(documents, run_dir)
             expires_at = time.time() + self.retention_seconds
             self._write_metadata(run_dir, run_id, owner_id, result, documents, expires_at)
@@ -158,14 +200,22 @@ class OnlineDebugService:
                 run_id=run_id, result_dir=run_dir, duration_ms=result.duration_ms,
                 expires_at=self._format_timestamp(expires_at), documents=documents,
             )
-        except OnlineDebugError:
-            shutil.rmtree(run_dir, ignore_errors=True)
-            shutil.rmtree(work_dir, ignore_errors=True)
-            raise
         except Exception as exc:
-            shutil.rmtree(run_dir, ignore_errors=True)
-            shutil.rmtree(work_dir, ignore_errors=True)
-            raise OnlineDebugError(f"在线调试沙箱启动失败：{exc}") from exc
+            detail = str(exc) if isinstance(exc, OnlineDebugError) else f'{type(exc).__name__}：{exc}'
+            if phase == 'validate_artifacts' and skill_result:
+                summary = skill_result.get('summary')
+                if isinstance(summary, dict) and isinstance(summary.get('artifact_repairs'), int):
+                    detail += f"；文件补救 {summary['artifact_repairs']} 次"
+            detail = safe_error_text(detail, limit=MAX_DEBUG_ERROR_CHARS - 512, secrets=secrets)
+            try:
+                self._write_failure_diagnostics(run_id, phase, detail, result, skill_result,
+                                                output_dir, scan, secrets)
+            except Exception as diagnostic_error:
+                LOGGER.warning('在线调试诊断记录失败: run_id={}, type={}', run_id, type(diagnostic_error).__name__)
+            finally:
+                shutil.rmtree(run_dir, ignore_errors=True)
+                shutil.rmtree(work_dir, ignore_errors=True)
+            raise OnlineDebugError(f'步骤={phase}；{detail}') from exc
 
     def get_document(
         self, run_id: str, owner_id: int, is_superuser: bool, filename: str | None = None,
@@ -195,46 +245,57 @@ class OnlineDebugService:
         return self._documents_from_metadata(run_dir, metadata)
 
     @staticmethod
-    def _validate_sandbox_result(
-        result: SandboxResult, skill_result: dict[str, Any] | None, output_dir: Path,
-    ) -> tuple[OnlineDebugDocument, ...]:
-        """校验容器状态并读取 Skill 自主生成的一个或多个最终文件。"""
-        if result.status == "timed_out":
-            raise OnlineDebugError("在线调试沙箱执行超时")
-        if result.status != "succeeded":
-            raise OnlineDebugError(OnlineDebugService._result_error("沙箱执行失败", result))
-        if skill_result is None:
-            raise OnlineDebugError("容器未按在线调试协议返回执行结果")
-        result_files = tuple(sorted(
-            (
-                path for path in output_dir.iterdir()
-                if path.is_file()
-                and path.name != "metadata.json"
-                and not path.name.startswith(".")
-                and path.suffix.lower() in _RESULT_FILE_SUFFIXES
-                and path.stat().st_size > 0
-            ),
-            key=lambda path: path.name,
-        ))
-        if not result_files:
-            allowed_suffixes = "、".join(sorted(_RESULT_FILE_SUFFIXES))
-            raise OnlineDebugError(f"Skill 执行结束但未生成最终文件；支持格式：{allowed_suffixes}")
-        if len(result_files) > _MAX_RESULT_DOCUMENTS:
-            raise OnlineDebugError(f"模型生成的结果文件超过 {_MAX_RESULT_DOCUMENTS} 个")
-        total_size = sum(path.stat().st_size for path in result_files)
-        if total_size > _MAX_RESULT_TOTAL_BYTES:
-            raise OnlineDebugError("Skill 生成的结果文件总大小超过 100 MB")
+    def _collect_documents(output_dir: Path, *, scan: OutputScan | None = None) -> tuple[OnlineDebugDocument, ...]:
+        """校验 Skill 自主生成的一个或多个最终文件。"""
+        scan = scan or scan_output(output_dir)
+        if error := scan.validation_error():
+            raise OnlineDebugError(error)
         documents: list[OnlineDebugDocument] = []
-        for file_path in result_files:
-            if file_path.stat().st_size > _MAX_RESULT_FILE_BYTES:
-                raise OnlineDebugError(f"Skill 生成的结果文件超过 20 MB：{file_path.name}")
+        for file_path, size, name in download_names(scan.files):
             documents.append(OnlineDebugDocument(
                 file_path=file_path,
-                filename=file_path.name,
-                size_bytes=file_path.stat().st_size,
+                filename=name,
+                size_bytes=size,
                 media_type=OnlineDebugService._media_type(file_path),
             ))
         return tuple(documents)
+
+    def _write_failure_diagnostics(self, run_id, phase, detail, result, skill_result, output_dir, scan, secrets):
+        """仅保存受限的排查信息，不把回复片段、工作文件或目录清单放进下载接口。"""
+        def redact(text, limit=512):
+            value = safe_error_text(str(text), limit=limit, secrets=secrets)
+            return re.sub(r'(?i)(password|api[_-]?key|token|密码|密钥)["\s]*[:=：]\s*["\x27]?[^\s,，"\x27]+',
+                          r'\1=[REDACTED]', value)
+
+        def relative(path):
+            return redact('/output/' + path.relative_to(output_dir).as_posix())
+
+        report = {
+            'run_id': run_id, 'phase': phase, 'error': redact(detail, 2000),
+            'expires_at': time.time() + self.retention_seconds,
+        }
+        if result:
+            report.update(container=result.container_name, exit_code=result.exit_code, duration_ms=result.duration_ms)
+        if skill_result:
+            summary = skill_result.get('summary')
+            if isinstance(summary, dict):
+                for key in ('model', 'model_route', 'num_turns', 'tool_seen', 'artifact_repairs', 'result_file_count'):
+                    value = summary.get(key)
+                    if isinstance(value, (int, str)):
+                        report[key] = redact(value) if isinstance(value, str) else value
+            report['reply_excerpt'] = redact(skill_result.get('model_output') or '')
+        try:
+            scan = scan or scan_output(output_dir)
+            report['files'] = [{'path': relative(path), 'bytes': size} for path, size in scan.files]
+            report['filtered_count'] = scan.rejected_count
+            report['filtered'] = [{'path': relative(path), 'bytes': size, 'reason': reason}
+                                  for path, size, reason in scan.rejected]
+        except OSError as exc:
+            report['scan_error'] = type(exc).__name__
+        self.diagnostics_dir.mkdir(mode=0o700, exist_ok=True)
+        target = self.diagnostics_dir / f'{run_id}.json'
+        with os.fdopen(os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), 'w', encoding='utf8') as stream:
+            json.dump(report, stream, ensure_ascii=False, indent=2)
 
     def _write_metadata(
         self, run_dir: Path, run_id: str, owner_id: int, result: SandboxResult,
@@ -289,6 +350,14 @@ class OnlineDebugService:
         """清理已过期结果目录并返回已删除任务编号，供定时任务同步删除表记录。"""
         now = time.time()
         deleted_run_ids: set[str] = set()
+        for path in self.diagnostics_dir.glob('*.json'):
+            if not _RUN_ID_PATTERN.fullmatch(path.stem):
+                continue
+            try:
+                if path.stat().st_mtime + self.retention_seconds <= now:
+                    path.unlink(missing_ok=True)
+            except OSError:
+                LOGGER.warning('在线调试诊断清理失败: run_id={}', path.stem)
         for run_dir in self.runs_dir.iterdir():
             if not run_dir.is_dir() or not _RUN_ID_PATTERN.fullmatch(run_dir.name):
                 continue
@@ -309,6 +378,10 @@ class OnlineDebugService:
         for run_id in set(run_ids):
             if not _RUN_ID_PATTERN.fullmatch(run_id):
                 continue
+            try:
+                (self.diagnostics_dir / f'{run_id}.json').unlink(missing_ok=True)
+            except OSError:
+                LOGGER.warning('在线调试诊断清理失败: run_id={}', run_id)
             run_dir = self.runs_dir / run_id
             if not run_dir.is_dir():
                 continue
@@ -331,7 +404,7 @@ class OnlineDebugService:
             if (
                 not isinstance(filename, str)
                 or not OnlineDebugService._is_plain_filename(filename)
-                or Path(filename).suffix.lower() not in _RESULT_FILE_SUFFIXES
+                or Path(filename).suffix.lower() not in RESULT_SUFFIXES
             ):
                 raise OnlineDebugError("调试结果文件名不合法")
             document = run_dir / filename
@@ -384,7 +457,7 @@ class OnlineDebugService:
         """读取结果保留时长；范围限制为 1 小时到 7 天。"""
         raw_value = os.environ.get("ZHAOYUNLONG_DEBUG_RESULT_RETENTION_SECONDS", "").strip()
         if not raw_value:
-            return _RESULT_RETENTION_SECONDS
+            return DEFAULT_RESULT_RETENTION_SECONDS
         try:
             value = int(raw_value)
         except ValueError as exc:
@@ -394,10 +467,44 @@ class OnlineDebugService:
         return value
 
     @staticmethod
-    def _result_error(prefix: str, result: SandboxResult) -> str:
-        """返回简洁执行诊断，避免把整段容器日志放进 HTTP 响应。"""
-        detail = (result.stderr or result.error or result.stdout).strip()
-        return f"{prefix}：{detail[:1000]}" if detail else f"{prefix}（退出码：{result.exit_code}）"
+    def _result_error(result: SandboxResult, skill_result: dict[str, Any] | None) -> str:
+        """保留沙箱报告的原因，兼容只向 stderr 写错误的旧入口。"""
+        context = (f'容器={result.container_name}，状态={result.status}，退出码={result.exit_code}，'
+                   f'耗时={result.duration_ms} ms')
+        detail = (skill_result or {}).get('error')
+        if not isinstance(detail, str) or not detail.strip():
+            detail = result.error
+            if not detail:
+                lines = result.stderr.strip().splitlines()
+                docker_error = next((line for line in lines if line.startswith(('docker:', 'Error response from daemon:'))), '')
+                detail = docker_error or (lines[-1] if lines else '')
+        message = f'{context}；{detail}' if detail else context
+        attempts = OnlineDebugService._format_failed_model_attempts(result.stdout)
+        if attempts:
+            message += '；模型失败尝试：' + '；'.join(attempts)
+        return message
+
+    @staticmethod
+    def _format_failed_model_attempts(stdout: str) -> list[str]:
+        attempts = {}
+        for line in stdout.splitlines():
+            if not line.startswith(_MODEL_FAILURE_PREFIX):
+                continue
+            try:
+                event = json.loads(line.removeprefix(_MODEL_FAILURE_PREFIX))
+            except ValueError:
+                continue
+            if not isinstance(event, dict):
+                continue
+            number, route = event.get('attempt'), event.get('route')
+            model, duration_ms, error = event.get('model'), event.get('duration_ms'), event.get('error')
+            if (not isinstance(number, int) or number < 1 or route not in ('ccr', 'direct')
+                    or not isinstance(model, str) or not isinstance(duration_ms, int) or not isinstance(error, str)):
+                continue
+            label = 'CCR' if route == 'ccr' else '直连'
+            # Docker 超时后再次收集 stdout 可能带回相同事件。
+            attempts[number] = f'#{number} {label} 模型={model}，耗时={duration_ms} ms，{error}'
+        return [attempts[number] for number in sorted(attempts)]
 
     @staticmethod
     def _validate_payload(payload: dict[str, Any]) -> None:
@@ -500,10 +607,10 @@ class OnlineDebugService:
         return paths
 
     @staticmethod
-    def _model_environment(model_id: str | None = None) -> dict[str, str]:
+    def _model_environment(model_id: str | None = None, *, direct_order: list[str] | None = None) -> dict[str, str]:
         """在线调试与悬浮对话台使用同一套网关和默认模型配置。"""
         try:
-            return sandbox_model_environment(model_id or default_model())
+            return sandbox_model_environment(model_id or default_model(), direct_order=direct_order)
         except RuntimeError as exc:
             raise OnlineDebugError(str(exc)) from exc
 

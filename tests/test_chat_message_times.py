@@ -1,4 +1,4 @@
-"""Task end timestamps in live and historical floating chat responses."""
+"""Message and conversation timestamps in live and historical floating chat responses."""
 from datetime import datetime
 import json
 from pathlib import Path
@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 from fastapi import FastAPI
-from tortoise import Tortoise
+from tortoise import Tortoise, timezone
 
 from configure import PROJECT_CONFIG
 from services import DependAuth
@@ -27,6 +27,7 @@ class ChatMessageTimeTests(unittest.IsolatedAsyncioTestCase):
         await Tortoise.init(db_url='sqlite://:memory:', modules={'models': [
             'applications.user.models.user_model', 'applications.wrq.agent.models.agent_model',
             'applications.chat.models.chat_model', 'applications.chat.models.creator_model',
+            'applications.wrq.models.overview_event_model',
         ]}, use_tz=False, timezone='Asia/Shanghai')
         await Tortoise.generate_schemas()
         self.user = await User.create(username='timer', password='unused', alias='Timer', email='timer@example.test')
@@ -58,6 +59,61 @@ class ChatMessageTimeTests(unittest.IsolatedAsyncioTestCase):
 
     def check_finished(self, data):
         self.assertEqual(datetime.fromisoformat(data['finished_at']).replace(tzinfo=None), self.finished)
+
+    async def test_only_new_messages_change_conversation_activity_and_order(self):
+        newer = await ChatConversation.create(user_id=self.user.id, title='会话二')
+        await initialize_history(newer)
+        await ChatConversation.filter(id=self.conversation.id).update(title='会话一', updated_time=self.started)
+        await ChatConversation.filter(id=newer.id).update(created_time=self.finished, updated_time=self.finished)
+
+        async def list_rows(**params):
+            response = await self.client.get('/chat/conversation/list', params=params)
+            self.assertEqual(response.status_code, 200, response.text)
+            return response.json()['data']
+
+        before = await list_rows()
+        ordered_ids = [newer.id, self.conversation.id]
+        self.assertEqual([row['id'] for row in before], ordered_ids)
+        self.assertEqual(before[0]['activity_time'], before[0]['created_time'])
+        original = before[1]
+        self.assertEqual(datetime.fromisoformat(original['activity_time']).replace(tzinfo=None), self.started)
+
+        for favorite in (True, False):
+            response = await self.client.post('/chat/conversation/favorite', json={
+                'conversation_id': self.conversation.id, 'favorite': favorite,
+            })
+            self.assertEqual(response.status_code, 200, response.text)
+            saved = response.json()['data']
+            self.assertEqual(saved['favorite'], favorite)
+            self.assertEqual(saved['created_time'], original['created_time'])
+            self.assertEqual(saved['activity_time'], original['activity_time'])
+            self.assertEqual(saved['updated_time'], original['updated_time'])
+            self.assertEqual([row['id'] for row in await list_rows()], ordered_ids)
+            self.assertEqual([row['id'] for row in await list_rows(favorite=True)], [self.conversation.id] if favorite else [])
+
+        response = await self.client.post('/chat/conversation/rename', json={
+            'conversation_id': self.conversation.id, 'title': '会话一修改标题',
+        })
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()['data']['activity_time'], original['activity_time'])
+        self.assertEqual([row['id'] for row in await list_rows(search='会话')], ordered_ids)
+
+        latest_time = datetime(2026, 12, 8, 11, 0)
+        with patch.object(timezone, 'now', return_value=timezone.make_aware(latest_time)), \
+             patch('applications.chat.views.chat_view.model_ids', return_value=('test',)), \
+             patch('applications.chat.views.chat_view.manual_model_error', return_value=None), \
+             patch('applications.chat.views.chat_view.model_environment', return_value={}), \
+             patch('applications.chat.views.chat_view.start_task'):
+            sent = await self.client.post('/chat/send', json={
+                'conversation_id': self.conversation.id, 'content': '你好', 'model': 'test',
+            })
+        self.assertEqual(sent.status_code, 200, sent.text)
+        self.assertEqual(datetime.fromisoformat(sent.json()['data']['activity_time']).replace(tzinfo=None), latest_time)
+        rows = await list_rows(limit=1)
+        self.assertEqual(rows[0]['id'], self.conversation.id)
+        self.assertEqual(rows[0]['activity_time'], sent.json()['data']['activity_time'])
+        detail = await self.client.get('/chat/conversation/detail', params={'conversation_id': self.conversation.id})
+        self.assertEqual(detail.json()['data']['activity_time'], rows[0]['activity_time'])
 
     async def test_live_history_background_and_stream_use_same_database_end_time(self):
         for status in ('success', 'failed', 'cancelled'):

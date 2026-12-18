@@ -20,22 +20,11 @@ venv/
 */__pycache__/
 
 core/chroma_db/chroma.sqlite3
-output/logs/*
-output/upload/*
-output/skill-builds/
-output/skill-integration/
-output/skill-no-knowledge-integration/
-output/skill-scope-check/
-output/skill-upload-limit-verification/
-output/platform-integration/
-output/knowledge-parsed/
-output/mcp-search-traces/
-output/knowledge-queue-integration/
-output/knowledge-queue-migration/
+/output/
 applications/chat/chat_results/
 applications/chat/chat_history/
 applications/chat/chat_uploads/
-output/skill-engine-verification.json
+applications/zhaoyunlong/sandbox_results/diagnostics/
 
 docling_offline/
 

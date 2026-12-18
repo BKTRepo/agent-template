@@ -757,7 +757,17 @@ class CreatorWorkflowTests(unittest.IsolatedAsyncioTestCase):
     async def test_runtime_failure_exposes_package_and_redacted_logs_to_owner(self):
         from applications.chat.models.chat_model import ChatArtifact
         from applications.chat.views.chat_view import task_data
-        await self.run_executor({'mode': 'create'}, archive(), expected_status='failed', runtime_error=True)
+        fallback = {'type': 'model_fallback', 'model': 'backup-model', 'reason': 'HTTP 504, request_id=ccr-req'}
+        failure = {'type': 'error', 'message': 'simulated sandbox error ' + 'x' * 350 + ' request_id=direct-req sk-example-key'}
+        await self.run_executor({'mode': 'create'}, archive(), expected_status='failed',
+                                runtime_events=[fallback, failure])
+        self.assertEqual((self.task.model_route, self.task.actual_model, self.task.fallback_count),
+                         ('direct', 'backup-model', 1))
+        self.assertEqual(self.task.fallback_reason, fallback['reason'])
+        for detail in ('阶段=model_execution', '链路=直连', '模型=backup-model', 'request_id=direct-req',
+                       'CCR 切换直连原因：HTTP 504, request_id=ccr-req'):
+            self.assertIn(detail, self.task.error)
+        self.assertNotIn('sk-example-key', self.task.error)
         row = await SkillCreatorPackage.get(source_task_id=self.task.id)
         self.assertIn('simulated sandbox error', row.validation_result['runtime_error'])
         self.assertTrue(await ChatArtifact.filter(task_id=self.task.id, file_name='运行日志.txt').exists())
@@ -865,7 +875,7 @@ class CreatorWorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('stop_requested', (directory / 'events.jsonl').read_text(encoding='utf8'))
 
     async def run_executor(self, context, package_data=None, expected_status='success', cleanup_ok=True,
-                           stop_during_question=False, runtime_error=False):
+                           stop_during_question=False, runtime_error=False, runtime_events=None):
         from applications.chat.services import execution
         context = {'creator_version': builtin_info()['version'], **context}
         assistant = await ChatMessage.create(conversation_id=self.conversation.id, generation=1, role='assistant')
@@ -886,7 +896,9 @@ class CreatorWorkflowTests(unittest.IsolatedAsyncioTestCase):
                 answer = json.loads(data)
                 if answer.get('type') == 'question_answer':
                     (self.output_dir / 'skill.zip').write_bytes(package_data or archive(RAW + b'\nHandle empty input explicitly.\n'))
-                    for event in [{'type': 'question_ack', 'id': answer['question_id']}, ({'type': 'error', 'message': 'simulated sandbox error'} if runtime_error else {'type': 'result', 'text': '技能包已生成'})]:
+                    events = runtime_events or [({'type': 'error', 'message': 'simulated sandbox error'}
+                                                 if runtime_error else {'type': 'result', 'text': '技能包已生成'})]
+                    for event in [{'type': 'question_ack', 'id': answer['question_id']}, *events]:
                         self.stdout.feed_data(('CHAT_EVENT=' + json.dumps(event, ensure_ascii=False) + '\n').encode())
                     self.stdout.feed_eof()
             async def drain(self): pass
@@ -902,7 +914,9 @@ class CreatorWorkflowTests(unittest.IsolatedAsyncioTestCase):
             return process
         request = {'model': 'test', 'skills': [], 'creator': context, 'case_workbook_headers': []}
         with patch.object(execution, 'build_request', AsyncMock(return_value=(request, []))), \
-             patch.object(execution, 'sandbox_model_environment', return_value={'ANTHROPIC_MODEL': 'test'}), \
+             patch.object(execution, 'health', return_value=[]), \
+             patch.object(execution, 'sandbox_model_environment', return_value={
+                 'OPENAI_MODEL': 'test', 'OPENAI_BASE_URL': 'http://gateway.test/v1'}), \
              patch.object(execution, '_remove_container', AsyncMock(return_value=cleanup_ok)), \
              patch.object(execution.asyncio, 'create_subprocess_exec', side_effect=launch):
             worker = asyncio.create_task(execution.execute_task(self.task.id))

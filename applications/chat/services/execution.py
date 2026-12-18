@@ -1,11 +1,15 @@
 """悬浮窗容器任务：异步启动、流式保存、取消以及代次校验。"""
 import asyncio
 from collections import Counter
+from contextlib import aclosing
+import csv
 import io
 import json
 import os
+import re
 import shutil
 import socket
+import stat
 import tempfile
 import time
 import uuid
@@ -20,9 +24,12 @@ from tortoise.expressions import Q
 from tortoise.exceptions import DBConnectionError, OperationalError
 
 from applications.chat.models.chat_model import ChatArtifact, ChatConversation, ChatMessage, ChatSkillCall, ChatTask
-from applications.chat.services.artifacts import artifact_root
-from applications.chat.services.attachments import stage_attachments, task_upload_dir, retain_task_uploads
+from applications.chat.services.artifacts import artifact_path, artifact_root
+from applications.chat.services.attachments import (
+    retain_task_uploads, stage_attachments, stage_previous_attachments, task_upload_dir,
+)
 from applications.chat.services.history_files import history_store, schedule_history, sync_history, write_history_events
+from applications.chat.services.model_health import direct_order, health, model_load
 from applications.conversation.exceptions import ConversationBusinessError
 from applications.conversation.services.artifact_workbook import STANDARD_CASE_HEADER, read_workbook
 from applications.user.models.user_model import User
@@ -30,8 +37,9 @@ from applications.wrq.agent.services.skill_catalog_service import SkillCatalogSe
 from applications.wrq.agent.services.skill_knowledge_scope import visible_skill_knowledge
 from applications.wrq.markdown_storage import read_markdown
 from configure import LOGGER, PROJECT_CONFIG
-from services.model_gateway import sandbox_model_environment
+from services.model_gateway import fallback_model_fields, initial_model_fields, sandbox_model_environment
 from services.docker_paths import docker_source
+from services.sandbox_agents import DEFAULT_MODEL_OUTPUT_TOKENS
 from applications.chat.services.task_diagnostics import TaskDiagnostics, capture_container, drain_stderr, record_event
 
 _workers = set()
@@ -39,21 +47,25 @@ _active_workers = {}
 _HEARTBEAT_QUERY_TIMEOUT = 10
 _HEARTBEAT_POLL_SECONDS = 1
 _prefix = 'CHAT_EVENT='
+_REPLY_FLUSH_INTERVAL = 0.25
 STOP_REQUESTED = '用户请求停止'
+SANDBOX_UID = 65534
+SANDBOX_GID = 65534
+SHARED_ARTIFACT_ROOT = Path('/data/chat-results')
 
 
-def sandbox_command(name, sandbox, input_dir, output_dir, environment):
+def sandbox_command(name, sandbox, input_dir, output_dir, environment, history_mounts=()):
     # Keep exit/OOM evidence until finally/recovery explicitly removes the container.
     command = ['docker', 'run', '-i', '--name', name, '--read-only',
                '--security-opt', 'no-new-privileges:true', '--cap-drop', 'ALL',
                '--pids-limit', '128', '--memory', '1g', '--memory-swap', '1g', '--cpus', '1',
                '--network', os.environ.get('PLATFORM_SANDBOX_NETWORK', 'bridge'),
                '--tmpfs', '/tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777',
-               '--tmpfs', '/work:rw,exec,nosuid,nodev,size=256m,uid=65534,gid=65534,mode=0700',
+               '--tmpfs', f'/work:rw,exec,nosuid,nodev,size=256m,uid={SANDBOX_UID},gid={SANDBOX_GID},mode=0700',
                '--mount', f'type=bind,src={docker_source(sandbox)},dst=/skill,readonly',
                '--mount', f'type=bind,src={docker_source(input_dir)},dst=/input,readonly',
                '--mount', f'type=bind,src={docker_source(output_dir)},dst=/output',
-               '--workdir', '/work', '--user', '65534:65534',
+               '--workdir', '/work', '--user', f'{SANDBOX_UID}:{SANDBOX_GID}',
                '--env', 'HOME=/tmp', '--env', 'XDG_CACHE_HOME=/tmp/.cache',
                '--env', 'XDG_CONFIG_HOME=/tmp/.config', '--env', 'XDG_DATA_HOME=/tmp/.local/share',
                '--env', 'TMPDIR=/work/tmp', '--env', 'PYTHONUSERBASE=/work/python-user',
@@ -61,7 +73,11 @@ def sandbox_command(name, sandbox, input_dir, output_dir, environment):
                '--env', 'PATH=/work/python-user/bin:/work/npm-global/bin:/opt/node/bin:/usr/local/bin:/usr/bin:/bin']
     for key in environment:
         command += ['--env', key]
-    return command + [os.environ.get('ZHAOYUNLONG_SANDBOX_IMAGE', 'test-case-sandbox:local'),
+    for source, destination in history_mounts:
+        mount = io.StringIO()
+        csv.writer(mount).writerow(('type=bind', f'src={source}', f'dst={destination}', 'readonly'))
+        command += ['--mount', mount.getvalue().removesuffix('\r\n')]
+    return command + [PROJECT_CONFIG.ZHAOYUNLONG_SANDBOX_IMAGE,
                       'python', '/skill/run.py']
 
 
@@ -93,6 +109,79 @@ def start_task(task_id):
             LOGGER.error('悬浮窗执行器异常退出: task_id={}, type={}', task_id, type(completed.exception()).__name__)
 
     worker.add_done_callback(finished)
+
+
+def _sandbox_can_read(info):
+    if info.st_uid == SANDBOX_UID:
+        return bool(info.st_mode & stat.S_IRUSR)
+    if info.st_gid == SANDBOX_GID:
+        return bool(info.st_mode & stat.S_IRGRP)
+    return bool(info.st_mode & stat.S_IROTH)
+
+
+def _grant_artifact_group_read(source, info):
+    """Allow a root-owned archived file to be read by the sandbox's group."""
+    if os.geteuid() != 0 or info.st_uid != 0:
+        return False
+    with source.open('rb') as stream:
+        fd = stream.fileno()
+        current = os.fstat(fd)
+        if (current.st_dev, current.st_ino, current.st_uid) != (info.st_dev, info.st_ino, info.st_uid):
+            return False
+        mode = stat.S_IMODE(current.st_mode)
+        writable_or_executable = stat.S_IWGRP | stat.S_IXGRP
+        if mode & writable_or_executable:
+            mode &= ~writable_or_executable
+            os.fchmod(fd, mode)
+        os.fchown(fd, -1, SANDBOX_GID)
+        if not mode & stat.S_IRGRP:
+            os.fchmod(fd, mode | stat.S_IRGRP)
+        return _sandbox_can_read(os.fstat(fd))
+
+
+async def stage_previous_artifacts(task, input_dir):
+    """Prepare read-only mounts for recent artifacts in the same conversation generation."""
+    rows = await ChatArtifact.filter(
+        task__conversation_id=task.conversation_id, task__generation=task.generation,
+        task__status='success', task_id__lt=task.id,
+    ).order_by('-task_id', 'id').limit(50)
+    if not rows:
+        return [], []
+    staged, mounts = [], []
+    for artifact in rows:
+        try:
+            source = artifact_path(artifact.storage_key)
+            info = source.stat()
+            if not stat.S_ISREG(info.st_mode) or info.st_size > 50 * 1024 * 1024:
+                continue
+            name = Path(artifact.file_name.replace('\\', '/')).name
+            if not name or name in ('.', '..'):
+                continue
+            host_root = os.environ.get('DOCKER_SHARED_HOST_DIR')
+            if host_root:
+                shared = SHARED_ARTIFACT_ROOT / source.relative_to(artifact_root())
+                if not shared.is_file() or not shared.samefile(source):
+                    raise ValueError('历史产物与共享挂载目录不一致')
+                host_source = docker_source(shared)
+            else:
+                host_source = source
+            if not _sandbox_can_read(info) and not (host_root and _grant_artifact_group_read(source, info)):
+                LOGGER.warning('历史产物沙箱不可读: task_id={}, artifact_id={}', task.id, artifact.id)
+                continue
+            suffix = Path(name).suffix
+            if not re.fullmatch(r'\.[a-zA-Z0-9]{1,16}', suffix):
+                suffix = ''
+            directory = input_dir / 'previous-artifacts' / str(artifact.id)
+            directory.mkdir(parents=True, exist_ok=True)
+            placeholder = directory / ('file' + suffix)
+            placeholder.touch()
+            destination = f'/input/previous-artifacts/{artifact.id}/{placeholder.name}'
+            mounts.append((host_source, destination))
+            staged.append({'artifact_id': artifact.id, 'task_id': artifact.task_id,
+                           'file_name': name, 'path': destination})
+        except (OSError, ValueError):
+            LOGGER.warning('历史产物无法加载: task_id={}, artifact_id={}', task.id, artifact.id)
+    return staged, mounts
 
 
 async def build_request(task, conversation):
@@ -171,129 +260,206 @@ def stage_skill_packages(packages, input_dir):
                     shutil.copyfileobj(src, dst)
 
 
-async def _read_events(process, task, assistant_id, skill_ids, user_id, input_dir=None, task_timeout=None, diagnostics=None):
-    result, response, last_flush = None, '', 0.0
-    while line := await process.stdout.readline():
-        raw = line.decode('utf-8', errors='replace').strip()
-        if diagnostics:
-            diagnostics.append('stdout.log', raw + '\n')
-        if not raw.startswith(_prefix):
-            continue
-        try:
-            event = json.loads(raw[len(_prefix):])
-        except (ValueError, TypeError):
-            continue
-        if event.get('type') == 'error':
-            message = str(event.get('message') or '沙箱未提供错误详情')
-            if diagnostics:
-                diagnostics.event('sandbox_error', message=message)
-                message = diagnostics.redact(message)
-            raise RuntimeError('沙箱执行失败：' + message[:2000])
-        if event.get('type') == 'delta':
-            text = event.get('text')
-            if isinstance(text, str):
-                first_delta = not response and bool(text)
-                response += text
-                if len(response) > 500000:
-                    raise RuntimeError('回复超过长度上限')
-                if (first_delta or time.monotonic() - last_flush >= 0.25) and \
-                   await ChatTask.filter(id=task.id, status='running').exists():
-                    async with in_transaction() as conn:
-                        current = await ChatConversation.filter(id=task.conversation_id).using_db(conn).select_for_update().first()
-                        if not current or current.state or current.generation != task.generation or not await ChatTask.filter(id=task.id, status='running').using_db(conn).exists():
-                            continue
-                        await write_history_events(user_id, task.conversation_id, [
-                            {'type': 'message_content', 'generation': task.generation, 'message_id': assistant_id, 'content': response}])
-                        if first_delta:
-                            await ChatMessage.filter(id=assistant_id).using_db(conn).update(unread=True)
-                    schedule_history(user_id, task.conversation_id)
-                    last_flush = time.monotonic()
-        elif event.get('type') == 'skill_call' and event.get('skill_id') in skill_ids:
-            call_id = event.get('call_id')
-            if isinstance(call_id, str) and len(call_id) <= 64:
-                owner = await User.get(id=user_id)
-                _, _, invoked = await SkillCatalogService().published(event['skill_id'], online=True)
-                record, _ = await ChatSkillCall.get_or_create(call_id=call_id, defaults={'task_id': task.id, 'skill_id': event['skill_id'], 'operator_login_name': owner.username, 'skill_name_snapshot': invoked.name})
-                if record.task_id != task.id or record.skill_id != event['skill_id']:
-                    raise RuntimeError('技能调用标识冲突')
-                process.stdin.write((json.dumps({'call_id': call_id}) + '\n').encode())
-                await process.stdin.drain()
-        elif event.get('type') == 'clarification':
-            from applications.chat.services import clarification
-            call_id = event.get('call_id')
-            if not isinstance(call_id, str) or len(call_id) != 32:
-                raise RuntimeError('澄清请求标识无效')
-            await clarification.publish(task.id, call_id, event.get('questions'))
-            loop = asyncio.get_running_loop()
-            remaining = max(0, task_timeout.when() - loop.time()) if task_timeout and task_timeout.when() else None
-            if task_timeout:
-                task_timeout.reschedule(None)
-            try:
-                async with asyncio.timeout(clarification.WAIT_SECONDS):
-                    while True:
-                        if process.returncode is not None or not await ChatTask.filter(id=task.id, status='running').exists():
-                            raise RuntimeError('任务已停止')
-                        answers = await clarification.read_answer(task.id)
-                        if answers is not None:
-                            break
-                        await asyncio.sleep(0.5)
-                process.stdin.write((json.dumps({'call_id': call_id, 'answers': answers}, ensure_ascii=False) + '\n').encode())
-                await process.stdin.drain()
-            except TimeoutError:
-                raise RuntimeError('等待澄清回答超时，请重新发起任务') from None
-            finally:
-                await clarification.clear(task.id)
-                if task_timeout and remaining is not None:
-                    task_timeout.reschedule(loop.time() + remaining)
-        elif event.get('type') == 'question':
-            from .user_questions import create_question, wait_answer
-            if not isinstance(event.get('id'), str) or len(event['id']) > 128:
-                raise RuntimeError('澄清问题标识无效')
-            question = await create_question(task, user_id, event['id'], event.get('questions'))
-            loop = asyncio.get_running_loop()
-            remaining = max(0, task_timeout.when() - loop.time()) if task_timeout and task_timeout.when() else None
-            if task_timeout:
-                task_timeout.reschedule(None)
-            try:
-                await wait_answer(question.id, process, input_dir, task)
-            finally:
-                if task_timeout and remaining is not None:
-                    task_timeout.reschedule(loop.time() + remaining)
-        elif event.get('type') == 'question_ack':
-            from .user_questions import acknowledge_answer
-            await acknowledge_answer(task.id, event.get('id'))
-        elif event.get('type') == 'session' and isinstance(event.get('id'), str):
-            await ChatTask.filter(id=task.id).update(sdk_session_id=event['id'][:128])
-        elif event.get('type') == 'execution_trace' and task.runtime_context is not None:
-            trace = task.runtime_context.setdefault('execution_trace', [])
-            if len(trace) < 100 and isinstance(event.get('id'), str):
-                trace.append({key: event[key] for key in ['id', 'command', 'result', 'is_error'] if key in event})
-        elif event.get('type') == 'creator_validation' and task.runtime_context is not None:
-            task.runtime_context['format_validation'] = {
-                'format_valid': event.get('format_valid') is True,
-                'errors': [str(item)[:2000] for item in (event.get('errors') or [])[:20]],
-                'repair_attempts': min(2, max(0, int(event.get('repair_attempts', 0))))}
-            if diagnostics:
-                diagnostics.event('creator_validation', **task.runtime_context['format_validation'])
-        elif event.get('type') == 'result':
-            if task.runtime_context is not None:
-                task.runtime_context['metrics'] = event.get('metrics', {})
+async def _event_lines(reader, flush_response, next_flush):
+    """Flush a quiet stream's trailing text without cancelling its pending read."""
+    pending = None
+    try:
+        while True:
+            deadline = next_flush()
+            if deadline is not None and deadline <= time.monotonic():
+                await flush_response()
+                continue
+            if pending is None:
+                pending = asyncio.create_task(reader.readline())
+            if deadline is None:
+                line = await pending
+            else:
+                done, _ = await asyncio.wait({pending}, timeout=max(0, deadline - time.monotonic()))
+                if not done:
+                    await flush_response()
+                    continue
+                line = pending.result()
+            pending = None
+            if not line:
+                return
+            yield line
+    finally:
+        if pending is not None:
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
 
-            result = event.get('text') or response
-            if not isinstance(result, str) or len(result) > 500000:
-                raise RuntimeError('回复超过长度上限')
-        elif event.get('type') == 'summary':
-            text, until = event.get('text'), event.get('until')
-            if isinstance(text, str) and isinstance(until, int) and len(text) <= 12000:
-                async with in_transaction() as conn:
-                    current = await ChatConversation.filter(id=task.conversation_id).using_db(conn).select_for_update().first()
-                    if current and current.state == 0 and current.generation == task.generation and \
-                       await ChatTask.filter(id=task.id, status='running').using_db(conn).exists():
-                        await write_history_events(user_id, task.conversation_id, [
-                            {'type': 'summary', 'generation': task.generation, 'content': text}])
-                        current.summary_message_id = until
-                        await current.save(using_db=conn, update_fields=['summary_message_id'])
-                schedule_history(user_id, task.conversation_id)
+
+async def _read_events(process, task, assistant_id, skill_ids, user_id, input_dir=None, task_timeout=None, diagnostics=None):
+    result, response, flushed_response, last_flush = None, '', '', 0.0
+    fallback_count = 0
+    assistant_message = ChatMessage.filter(id=assistant_id)
+
+    async def flush_response():
+        nonlocal flushed_response, last_flush
+        if response == flushed_response:
+            return
+        snapshot = response
+        written = False
+        async with in_transaction() as conn:
+            current = await ChatConversation.filter(id=task.conversation_id).using_db(conn).select_for_update().first()
+            active = await ChatTask.filter(id=task.id, status__in=['running', 'waiting_input']).using_db(conn).select_for_update().first()
+            if current and not current.state and current.generation == task.generation and active:
+                await write_history_events(user_id, task.conversation_id, [
+                    {'type': 'message_content', 'generation': task.generation, 'message_id': assistant_id, 'content': snapshot}])
+                written = True
+        if written:
+            schedule_history(user_id, task.conversation_id)
+        # Discard dirty state after stop/clear as well, avoiding a zero-delay retry loop.
+        flushed_response = snapshot
+        last_flush = time.monotonic()
+
+    def next_flush():
+        return last_flush + _REPLY_FLUSH_INTERVAL if response != flushed_response else None
+
+    try:
+        async with aclosing(_event_lines(process.stdout, flush_response, next_flush)) as lines:
+            async for line in lines:
+                raw = line.decode('utf-8', errors='replace').strip()
+                if diagnostics:
+                    diagnostics.append('stdout.log', raw + '\n')
+                if not raw.startswith(_prefix):
+                    continue
+                try:
+                    event = json.loads(raw[len(_prefix):])
+                except (ValueError, TypeError):
+                    continue
+                if event.get('type') == 'error':
+                    message = str(event.get('message') or '沙箱未提供错误详情')
+                    if diagnostics:
+                        diagnostics.event('sandbox_error', message=message)
+                        message = diagnostics.redact(message)
+                    raise RuntimeError('沙箱执行失败：' + message[:2000])
+                if event.get('type') == 'delta':
+                    text = event.get('text')
+                    if isinstance(text, str):
+                        if len(response) + len(text) > 500000:
+                            raise RuntimeError('回复超过长度上限')
+                        response += text
+                        if not flushed_response or time.monotonic() - last_flush >= _REPLY_FLUSH_INTERVAL:
+                            await flush_response()
+                elif event.get('type') == 'skill_call' and event.get('skill_id') in skill_ids:
+                    call_id = event.get('call_id')
+                    if isinstance(call_id, str) and len(call_id) <= 64:
+                        await flush_response()
+                        owner = await User.get(id=user_id)
+                        _, _, invoked = await SkillCatalogService().published(event['skill_id'], online=True)
+                        record, _ = await ChatSkillCall.get_or_create(call_id=call_id, defaults={'task_id': task.id, 'skill_id': event['skill_id'], 'operator_login_name': owner.username, 'skill_name_snapshot': invoked.name})
+                        if record.task_id != task.id or record.skill_id != event['skill_id']:
+                            raise RuntimeError('技能调用标识冲突')
+                        process.stdin.write((json.dumps({'call_id': call_id}) + '\n').encode())
+                        await process.stdin.drain()
+                elif event.get('type') == 'clarification':
+                    from applications.chat.services import clarification
+                    call_id = event.get('call_id')
+                    if not isinstance(call_id, str) or len(call_id) != 32:
+                        raise RuntimeError('澄清请求标识无效')
+                    await flush_response()
+                    await clarification.publish(task.id, call_id, event.get('questions'))
+                    loop = asyncio.get_running_loop()
+                    remaining = max(0, task_timeout.when() - loop.time()) if task_timeout and task_timeout.when() else None
+                    if task_timeout:
+                        task_timeout.reschedule(None)
+                    try:
+                        await assistant_message.update(unread=True)
+                        async with asyncio.timeout(clarification.WAIT_SECONDS):
+                            while True:
+                                if process.returncode is not None or not await ChatTask.filter(id=task.id, status='running').exists():
+                                    raise RuntimeError('任务已停止')
+                                answers = await clarification.read_answer(task.id)
+                                if answers is not None:
+                                    break
+                                await asyncio.sleep(0.5)
+                        process.stdin.write((json.dumps({'call_id': call_id, 'answers': answers}, ensure_ascii=False) + '\n').encode())
+                        await process.stdin.drain()
+                    except TimeoutError:
+                        raise RuntimeError('等待澄清回答超时，请重新发起任务') from None
+                    finally:
+                        try:
+                            await clarification.clear(task.id)
+                        finally:
+                            if task_timeout and remaining is not None:
+                                task_timeout.reschedule(loop.time() + remaining)
+                            await assistant_message.update(unread=False)
+                elif event.get('type') == 'question':
+                    from .user_questions import create_question, wait_answer
+                    if not isinstance(event.get('id'), str) or len(event['id']) > 128:
+                        raise RuntimeError('澄清问题标识无效')
+                    await flush_response()
+                    question = await create_question(task, user_id, event['id'], event.get('questions'))
+                    loop = asyncio.get_running_loop()
+                    remaining = max(0, task_timeout.when() - loop.time()) if task_timeout and task_timeout.when() else None
+                    if task_timeout:
+                        task_timeout.reschedule(None)
+                    try:
+                        await wait_answer(question.id, process, input_dir, task)
+                    finally:
+                        if task_timeout and remaining is not None:
+                            task_timeout.reschedule(loop.time() + remaining)
+                        await assistant_message.update(unread=False)
+                elif event.get('type') == 'question_ack':
+                    from .user_questions import acknowledge_answer
+                    await acknowledge_answer(task.id, event.get('id'))
+                elif event.get('type') == 'session' and isinstance(event.get('id'), str):
+                    await ChatTask.filter(id=task.id).update(sdk_session_id=event['id'][:128])
+                elif event.get('type') == 'model_fallback':
+                    event.setdefault('route', 'direct')  # 兼容旧版仅支持切换到直连的事件
+                    fields = fallback_model_fields(event, fallback_count, secrets=diagnostics.secrets if diagnostics else ())
+                    if not fields:
+                        continue
+                    fallback_count = fields['fallback_count']
+                    if diagnostics:
+                        previous_route = diagnostics.summary.get('model_route')
+                        diagnostics.update(**fields, model_fallback_reason=fields['fallback_reason'],
+                                           model_fallback_from=previous_route)
+                        diagnostics.event('model_fallback', from_route=previous_route, route=fields['model_route'],
+                                          model=fields['actual_model'], reason=fields['fallback_reason'])
+                    await ChatTask.filter(id=task.id, status__in=['running', 'waiting_input']).update(**fields)
+                elif event.get('type') == 'execution_trace' and task.runtime_context is not None:
+                    trace = task.runtime_context.setdefault('execution_trace', [])
+                    if len(trace) < 100 and isinstance(event.get('id'), str):
+                        trace.append({key: event[key] for key in ['id', 'command', 'result', 'is_error'] if key in event})
+                elif event.get('type') == 'creator_validation' and task.runtime_context is not None:
+                    task.runtime_context['format_validation'] = {
+                        'format_valid': event.get('format_valid') is True,
+                        'errors': [str(item)[:2000] for item in (event.get('errors') or [])[:20]],
+                        'repair_attempts': min(2, max(0, int(event.get('repair_attempts', 0))))}
+                    if diagnostics:
+                        diagnostics.event('creator_validation', **task.runtime_context['format_validation'])
+                elif event.get('type') == 'result':
+                    if task.runtime_context is not None:
+                        task.runtime_context['metrics'] = event.get('metrics', {})
+
+                    result = event.get('text') or response
+                    if not isinstance(result, str) or len(result) > 500000:
+                        raise RuntimeError('回复超过长度上限')
+                elif event.get('type') == 'summary':
+                    text, until = event.get('text'), event.get('until')
+                    if isinstance(text, str) and isinstance(until, int) and len(text) <= 12000:
+                        async with in_transaction() as conn:
+                            current = await ChatConversation.filter(id=task.conversation_id).using_db(conn).select_for_update().first()
+                            if current and current.state == 0 and current.generation == task.generation and \
+                               await ChatTask.filter(id=task.id, status='running').using_db(conn).exists():
+                                await write_history_events(user_id, task.conversation_id, [
+                                    {'type': 'summary', 'generation': task.generation, 'content': text}])
+                                current.summary_message_id = until
+                                await current.save(using_db=conn, update_fields=['summary_message_id'])
+                        schedule_history(user_id, task.conversation_id)
+    except (Exception, asyncio.CancelledError):
+        # Preserve already received text on errors, without replacing the original cause.
+        try:
+            async with asyncio.timeout(1):
+                await flush_response()
+        except Exception as flush_error:
+            if diagnostics:
+                diagnostics.event('partial_response_flush_failed', error_type=type(flush_error).__name__)
+            LOGGER.warning('任务异常时正文刷新失败: task_id={}, type={}', getattr(task, 'id', None), type(flush_error).__name__)
+        raise
+    await flush_response()
     return result
 
 
@@ -550,6 +716,12 @@ async def execute_task(task_id):
             status='running', started_at=datetime.now(), heartbeat_at=datetime.now(), worker_host=socket.gethostname()):
         return
     await task.refresh_from_db()
+    async with model_load.track(task.model, f'chat:{task.assistant_message_id}'):
+        await _execute_claimed_task(task, expects_uploads)
+
+
+async def _execute_claimed_task(task, expects_uploads):
+    task_id = task.id
     process = watcher = None
     name = None
     temporary = None
@@ -571,34 +743,43 @@ async def execute_task(task_id):
         if expects_uploads and not task_upload_dir(task.id).is_dir():
             raise RuntimeError('附件已失效，请重新上传')
         request, packages = await build_request(task, conversation)
-        environment = sandbox_model_environment(task.model)
+        # 排队期间健康状态可能改变。沙箱启动时只读缓存，不额外触发模型请求。
+        order = direct_order(await health(refresh=False))
+        environment = await asyncio.to_thread(sandbox_model_environment, task.model, direct_order=order)
         diagnostics.set_secrets(environment)
-        diagnostics.update(model=environment.get('ANTHROPIC_MODEL'),
-                           output_token_limit=environment.get('CLAUDE_CODE_MAX_OUTPUT_TOKENS'),
-                           effort=environment.get('CLAUDE_CODE_EFFORT_LEVEL'),
+        fields = initial_model_fields(environment)
+        await ChatTask.filter(id=task.id, status='running').update(**fields)
+        diagnostics.update(model=environment.get('OPENAI_MODEL'), **fields,
+                           output_token_limit=environment.get('AGENT_MAX_OUTPUT_TOKENS', str(DEFAULT_MODEL_OUTPUT_TOKENS)),
                            execution_timeout_seconds=PROJECT_CONFIG.CHAT_SANDBOX_TIMEOUT_SECONDS)
         for variable, setting in (('PIP_INDEX_URL', PROJECT_CONFIG.CHAT_PIP_INDEX_URL),
                                   ('PIP_TRUSTED_HOST', PROJECT_CONFIG.CHAT_PIP_TRUSTED_HOST),
                                   ('NPM_CONFIG_REGISTRY', PROJECT_CONFIG.CHAT_NPM_REGISTRY)):
             if value := setting.strip():
                 environment[variable] = value
-        request['model'] = environment['ANTHROPIC_MODEL']
+        request['model'] = environment['OPENAI_MODEL']
         phase = 'prepare_sandbox'
         work_root = Path(PROJECT_CONFIG.OUTPUT_DATAGRAM_DIR).resolve() / 'chat_work'
         work_root.mkdir(parents=True, exist_ok=True)
         temporary = Path(tempfile.mkdtemp(prefix=f'task-{task.id}-', dir=work_root))
         input_dir, output_dir = temporary / 'input', temporary / 'output'
         input_dir.mkdir(); output_dir.mkdir()
+        runtime = Path(__file__).resolve().parents[3] / 'services' / 'sandbox_agents.py'
+        shutil.copyfile(runtime, input_dir / 'keenrobot_sandbox_agents.py')
         from .creator_service import stage_creator
         await asyncio.to_thread(stage_creator, task.runtime_context, input_dir)
         await ChatTask.filter(id=task.id, status='running').update(workspace_key=temporary.relative_to(Path(PROJECT_CONFIG.OUTPUT_DATAGRAM_DIR).resolve()).as_posix(), runtime_context=task.runtime_context)
         await asyncio.to_thread(stage_skill_packages, packages, input_dir)
         request['attachments'] = await stage_attachments(task, input_dir)
+        request['previous_artifacts'], history_mounts = await stage_previous_artifacts(task, input_dir)
         from applications.chat.services.page_context import request_snapshots
         snapshot_events = await asyncio.to_thread(history_store().read, conversation.user_id, conversation.id)
-        expected = request_snapshots(snapshot_events, task.generation).get(task.id, {}).get('attachments', [])
+        snapshots = request_snapshots(snapshot_events, task.generation)
+        expected = snapshots.get(task.id, {}).get('attachments', [])
         if Counter(entry['file_name'] for entry in request['attachments']) != Counter(expected):
             raise RuntimeError('附件已失效，请重新上传')
+        request['previous_attachments'], attachment_mounts = await stage_previous_attachments(task, input_dir, snapshots)
+        history_mounts.extend(attachment_mounts)
         (input_dir / 'request.json').write_text(json.dumps(request, ensure_ascii=False), encoding='utf-8')
         diagnostics.append('request.json', json.dumps(request, ensure_ascii=False, default=str))
         diagnostics.update(workspace_key=temporary.relative_to(Path(PROJECT_CONFIG.OUTPUT_DATAGRAM_DIR).resolve()).as_posix())
@@ -607,7 +788,7 @@ async def execute_task(task_id):
         if os.environ.get('DOCKER_SHARED_HOST_DIR'):
             sandbox = Path(shutil.copytree(sandbox, temporary / 'skill'))
         name = f'floating-chat-{task.id}'
-        command = sandbox_command(name, sandbox, input_dir, output_dir, environment)
+        command = sandbox_command(name, sandbox, input_dir, output_dir, environment, history_mounts) if history_mounts else sandbox_command(name, sandbox, input_dir, output_dir, environment)
         if not await ChatTask.filter(id=task.id, status='running').exists():
             raise RuntimeError('任务已取消')
         process = await asyncio.create_subprocess_exec(*command, stdout=asyncio.subprocess.PIPE,
@@ -628,9 +809,11 @@ async def execute_task(task_id):
                 diagnostics.event('docker_client_finished', returncode=returncode, result_received=answer is not None)
                 diagnostics.update(docker_exit_code=returncode, result_received=answer is not None)
         except TimeoutError:
-            raise RuntimeError('对话容器执行超时，请缩小任务范围后重试') from None
+            if not task_timeout.expired():
+                raise
+            raise RuntimeError(f'对话容器超过任务执行时限 {PROJECT_CONFIG.CHAT_SANDBOX_TIMEOUT_SECONDS} 秒') from None
         if returncode or answer is None:
-            raise RuntimeError(f'模型容器未正常完成：Docker退出码={returncode}，收到最终结果={answer is not None}；诊断任务ID={task_id}')
+            raise RuntimeError(f'对话沙箱已退出：Docker退出码={returncode}，收到最终结果={answer is not None}')
         phase = 'artifact_validation'
         excluded_paths = {'skill.zip'} if task.runtime_context else set()
         files = await asyncio.to_thread(_collect_artifact_files, output_dir, excluded_paths)
@@ -693,12 +876,27 @@ async def execute_task(task_id):
             diagnostics.update(status='interrupted')
         raise
     except Exception as exc:
+        detail = str(exc) or type(exc).__name__
+        context = [f'任务ID={task_id}', f'阶段={phase}']
         if diagnostics:
             diagnostics.exception(exc, phase)
             diagnostics.update(status='postprocess_failed' if succeeded else 'failed')
+            if phase == 'model_execution':
+                route = diagnostics.summary.get('model_route')
+                model = diagnostics.summary.get('actual_model') or diagnostics.summary.get('model')
+                if route and model:
+                    context.extend([f'链路={"CCR" if route == "ccr" else "直连"}', f'模型={model}'])
+                if reason := diagnostics.summary.get('model_fallback_reason'):
+                    labels = {('ccr', 'direct'): 'CCR 切换直连原因', ('direct', 'ccr'): '直连切换 CCR 原因'}
+                    label = labels.get((diagnostics.summary.get('model_fallback_from'), route), '切换模型原因')
+                    detail += f'；{label}：' + str(reason)[:600]
         LOGGER.warning('悬浮窗任务执行失败: task_id={}, type={}', task_id, type(exc).__name__)
         try:
-            await ChatTask.filter(id=task_id, status__in=['running', 'waiting_input']).update(status='failed', error=str(exc)[:300], finished_at=datetime.now())
+            error = '；'.join([*context, detail])
+            if diagnostics:
+                error = diagnostics.redact(error)
+            await ChatTask.filter(id=task_id, status__in=['running', 'waiting_input']).update(
+                status='failed', error=error[:3000], finished_at=datetime.now())
         except Exception as db_exc:
             if diagnostics:
                 diagnostics.exception(db_exc, 'save_failure_status')
