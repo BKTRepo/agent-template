@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import PlatformAccount from '../src/components/common/PlatformAccount.tsx'
-import { useAuthStore } from '../src/stores/authStore.ts'
+import { sessionIdleKey, useAuthStore } from '../src/stores/authStore.ts'
 import { currentUser } from '../src/api/auth.ts'
 import { useDeveloperStore } from '../src/stores/developerStore.ts'
 import { listDeveloperSkills,createDeveloperSkill,updateDeveloperSkill,deleteDeveloperSkill,publishDeveloperSkill,
@@ -77,6 +77,29 @@ test('平台身份由认证接口返回，当前账号会话可清除且入口�
   assert.match(renderToStaticMarkup(React.createElement(PlatformAccount)),/未登录/)
  })
 })
+test('重新登录从当前时间计空闲，补全用户资料和刷新都保留该时间', () => {
+  const old = String(Date.now() - 8 * 60 * 60 * 1000)
+  const key = `platform-idle:${session.username}`
+  localStorage.setItem(key, old)
+  localStorage.setItem('platform-idle:1', old)
+  try {
+    const auth = useAuthStore.getState()
+    assert.equal(sessionIdleKey({ ...session, userId: '1' }), 'platform-idle:1')
+    auth.startSession(session)
+    const current = useAuthStore.getState().session
+    assert.ok(current.signedInAt > Number(old))
+    assert.equal(localStorage.getItem(key), String(current.signedInAt))
+    auth.setSession({ ...current, userId: '1' })
+    useAuthStore.persist.rehydrate()
+    assert.equal(sessionIdleKey(useAuthStore.getState().session), key)
+    assert.equal(localStorage.getItem(key), String(current.signedInAt))
+  } finally {
+    useAuthStore.getState().clearSession()
+    localStorage.removeItem(key)
+    localStorage.removeItem('platform-idle:1')
+  }
+})
+
 test('401与非JSON响应提供明确错误，不当作空列表',async()=>{
  await mocked(async()=>Response.json({},{status:401}),async()=>{
   await assert.rejects(listDeveloperSkills(),/凭证已失效/)
@@ -121,6 +144,7 @@ test('已有挂载不重复上传，保留文件编号',async()=>{
  })
 })
 test('调试至少有对话或文件；旧粘贴字段不能代替真实输入',()=>{
+ assert.throws(()=>validateInput({...form,resourceIds:['mounted']},{conversation:'  \n　',documents:[]}),/至少提供一项/)
  assert.throws(()=>validateInput(form,{conversation:'',documentText:'旧内容',documents:[]}),/至少提供一项/)
  validateInput(form,{conversation:'生成登录用例',documents:[]})
  validateInput(form,{conversation:'',documents:[{id:'document'}]})

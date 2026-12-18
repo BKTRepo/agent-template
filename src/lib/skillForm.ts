@@ -1,5 +1,10 @@
-import type { ImplementationForm, ResourceCategoryOption, UploadedResource } from '@/types/developer'
+import type { DebugInput, ImplementationForm, ResourceCategoryOption, UploadedResource } from '@/types/developer'
 import { hasDuplicateKnowledge } from './knowledgeSelection'
+
+export function hasDebugInput(input: DebugInput | string) {
+  if (typeof input === 'string') return !!input.trim()
+  return !!input.conversation.trim() || input.documents.length > 0
+}
 
 const normalizedName = (value: string) => value.trim().normalize('NFKC').trim().toLowerCase()
 export const resourceExtensions = ['.py', '.js', '.sh', '.bash', '.ps1', '.zip', '.whl', '.gz', '.tgz', '.tar', '.md', '.txt', '.json', '.csv', '.pdf', '.doc', '.docx', '.xls', '.xlsx', '.png', '.jpg', '.jpeg', '.gif', '.svg', '.webp']

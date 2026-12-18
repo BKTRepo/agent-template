@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { ChevronLeft, Pencil, Plus, Search, Star, Trash2 } from 'lucide-react'
 import Dialog from '@/components/developer/Dialog'
-import { listChatConversations, renameChatConversation, type ChatConversation } from '@/api/assistant'
+import { compareChatConversationActivity, listChatConversations, renameChatConversation, type ChatConversation } from '@/api/assistant'
 
 export default function AssistantSessions({ sessions, activeId, onClose, onSelect, onNew, onFavorite, onDelete, onClearAll, onRenamed }: {
   sessions: ChatConversation[]; activeId: string; onClose: () => void; onSelect: (id: string) => void; onNew: () => void
@@ -20,11 +20,7 @@ export default function AssistantSessions({ sessions, activeId, onClose, onSelec
     }, 250)
     return () => { current = false; window.clearTimeout(timer) }
   }, [keyword, favoriteOnly, sessions])
-  const rows = (found ?? sessions).filter(item => !favoriteOnly || item.favorite).slice().sort((left, right) => {
-    const leftTime = Date.parse(left.updatedAt) || 0
-    const rightTime = Date.parse(right.updatedAt) || 0
-    return rightTime - leftTime
-  })
+  const rows = (found ?? sessions).filter(item => !favoriteOnly || item.favorite).sort(compareChatConversationActivity)
   async function confirm() {
     setBusy(true); setError('')
     try { if (deleting === 'all') await onClearAll(); else if (deleting) await onDelete(deleting); setDeleting(undefined) }
@@ -42,7 +38,7 @@ export default function AssistantSessions({ sessions, activeId, onClose, onSelec
     {error && <p role="alert" className="aip-error">{error}</p>}
     <div>{rows.map(session => <article key={session.id} className={session.id === activeId ? 'active' : ''}>
       <button className={session.favorite ? 'favorite' : ''} aria-label={session.favorite ? '取消收藏' : '收藏会话'} onClick={() => onFavorite(session)}><Star size={13} /></button>
-      <div><button className="aip-session-select" onClick={() => onSelect(session.id)}><b>{session.title}</b><p>{new Date(session.updatedAt).toLocaleString('zh-CN')}</p></button></div>
+      <div><button className="aip-session-select" onClick={() => onSelect(session.id)}><b>{session.title}</b><p>{session.activityAt ? <time dateTime={session.activityAt}>{new Date(session.activityAt).toLocaleString('zh-CN')}</time> : '—'}</p></button></div>
       {!!session.unreadCount && <i>{session.unreadCount}</i>}
       <button className="delete" aria-label={`删除会话 ${session.title}`} onClick={() => setDeleting(session.id)}><Trash2 size={13} /></button>
       <button className="aip-session-rename" title="重命名" aria-label={`重命名 ${session.title}`} onClick={() => { setRenaming(session); setTitle(session.title) }}><Pencil size={13} /></button>

@@ -287,17 +287,14 @@ export default function DeveloperPage() {
       patch(item.id, { backendSkillId, backendAccount })
       const readyUploads = await restoreSkillUploads(item, uploads)
       const result = await generateSkill({ ...item, backendSkillId, backendAccount }, readyUploads)
-      const next = patchForDebug(item, { ...result, backendSkillId, backendAccount })
+      const next = { ...item, ...result, backendSkillId, backendAccount }
+      patch(item.id, next)
       setNotice('技能定义已生成，可以运行调试。'); await openDebug(next)
     } catch (error) { if (error instanceof SkillApiError) showFormErrors(error.fields); setMessage((error as Error).message) } finally { setBusy(null) }
   }
   function requestBuild() {
     if (selectedId && formDirty.current) { setDebugSavePrompt(true); return }
     void build()
-  }
-  function patchForDebug(item: Implementation, changes: Partial<Implementation>) {
-    const next: Implementation = { ...item, ...changes, status: '调试中', debug: undefined, publication: undefined }
-    patch(item.id, next); return next
   }
   async function publish() {
     const item = useDeveloperStore.getState().implementations.find(row => row.id === selectedId)

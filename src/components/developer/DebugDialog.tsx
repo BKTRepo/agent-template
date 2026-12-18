@@ -6,7 +6,7 @@ import DebugResult from './DebugResult'
 import { validateInput } from '@/api/developer'
 import { debugDocumentLimit, downloadRealtimeDocuments, realtimeDebugEnabled, restoreRealtimeDebug, resumeRealtimeDebug, runRealtimeDebug } from '@/api/realtimeDebug'
 import type { DebugMonitorOptions } from '@/api/realtimeDebug'
-import { debugDocumentLimits, documentExtensions, mountedResourceLimit, validateResourceFiles } from '@/lib/skillForm'
+import { debugDocumentLimits, documentExtensions, hasDebugInput, mountedResourceLimit, validateResourceFiles } from '@/lib/skillForm'
 import { renderSkillMarkdown } from '@/api/skillArchive'
 import { skillDefinition } from '@/lib/skillDefinition'
 import type { DebugInput, Implementation } from '@/types/developer'
@@ -119,11 +119,13 @@ export default function DebugDialog({ item, onClose, onEdit, onPublish, onSaveDe
   }
   const running = result?.status === 'queued' || result?.status === 'running'
   const locked = !!busy || running
+  const missingInput = !hasDebugInput(input)
   return <><Dialog wide closeWhileBusy title={<>在线调试 · {item.name}<span className="status-tag orange">沙箱</span></>} busy={!!busy} onClose={onClose} footer={<>
+    {missingInput && !locked && <span className="helper-text" role="status">请填写对话内容或上传需求文档后再运行调试。</span>}
     <button className="button" onClick={onClose}>关闭</button>
     {onPublish && <button className="button" disabled={locked || !definition || !['调试中', '调试成功', '已生成'].includes(item.status) || result?.status !== 'passed' || result.buildId !== item.buildId || !result.versionRegistered || !result.isCurrentVersion || !!result.registrationError || !!result.monitorError || (realtimeDebugEnabled && (result.origin !== 'backend' || !result.artifact))} onClick={publish}>{busy === 'publish' ? '上线中…' : '上线'}</button>}
     {onEdit && <button className="button" disabled={locked} onClick={onEdit}>修改</button>}
-    <button className="button primary" disabled={locked || !definition} onClick={run}>{running || busy === 'run' || busy === 'restore' ? <><LoaderCircle size={16} className="spin" />{busy === 'restore' ? '查询中…' : result?.status === 'queued' ? '排队中…' : '运行中…'}</> : '运行调试'}</button>
+    <button className="button primary" disabled={locked || !definition || missingInput} onClick={run}>{running || busy === 'run' || busy === 'restore' ? <><LoaderCircle size={16} className="spin" />{busy === 'restore' ? '查询中…' : result?.status === 'queued' ? '排队中…' : '运行中…'}</> : '运行调试'}</button>
   </>}>
     <section className="form-field"><div className="field-heading"><span>Skill 定义（Markdown · 只读预览）</span>{onSaveDefinition && <button className="button small" disabled={locked || !definition} onClick={() => { setEditor(markdown); setOriginal(markdown); setDiscard(false); setError('') }}>编辑</button>}</div><pre className="markdown-preview">{markdown || '未读取到本次构建定义，请关闭后重新查询。'}</pre></section>
     <div className="form-field"><span>运行环境</span><p className="sandbox-settings">沙箱 · 隔离环境 · 执行后生成结果文档</p></div>

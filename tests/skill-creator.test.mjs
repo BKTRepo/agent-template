@@ -22,6 +22,7 @@ const success = data => Response.json({ status: 'success', data })
 test('Creator上下两张卡片只保留一个预览入口，时间任务编号位于下方按钮之后', () => {
   const row = { id: 'p1', name: '生成技能', files: [{ path: 'SKILL.md', size: 20 }, { path: 'scripts/run.py', size: 10 }], validation: { format_valid: true, contract_verified: false }, suggested_context: {}, imported_skill_id: 9 }
   const html = renderToStaticMarkup(React.createElement(CreatorOutput, { value: { packages: [row] }, answer: '原回复正文',
+    listOpen: false, onListOpenChange() {}, listContainer: null,
     actions: React.createElement('span', null, '复制 重新生成'), metadata: React.createElement('span', null, '11:39 任务 ID：141'),
     artifacts: [{ artifactId: '7', fileName: '_creator_validation.json' }, { artifactId: '8', fileName: 'SKILL.md' }] }))
   assert.equal((html.match(/查看产出物/g) || []).length, 1)

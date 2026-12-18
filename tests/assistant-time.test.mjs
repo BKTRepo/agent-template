@@ -3,8 +3,9 @@ import assert from 'node:assert/strict'
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { useAuthStore } from '../src/stores/authStore.ts'
-import { getChatTask, listChatTasks, listChatMessages, streamChatTask } from '../src/api/assistant.ts'
+import { getChatTask, keepLatestConversationActivity, listChatConversations, listChatTasks, listChatMessages, sendChatMessage, streamChatTask } from '../src/api/assistant.ts'
 import MessageTime from '../src/components/assistant/MessageTime.tsx'
+import AssistantSessions from '../src/components/assistant/AssistantSessions.tsx'
 
 const createdAt = '2026-12-08T10:00:00+08:00'
 const finishedAt = '2026-12-08T10:08:00+08:00'
@@ -63,5 +64,40 @@ test('实时、后台恢复和历史消息均保留服务端finished_at，用户
     const updates = []
     await streamChatTask(5, value => updates.push(value), new AbortController().signal)
     assert.equal(updates[0].finishedAt, finishedAt)
+  } finally { globalThis.fetch = original; useAuthStore.getState().setSession(null) }
+})
+
+test('历史会话使用服务端的消息活动时间，收藏和改标题不会重新排序', async () => {
+  const original = globalThis.fetch
+  useAuthStore.getState().setSession({ token: 'activity-test', username: 'tester', alias: '测试用户' })
+  const recent = { id: 'c2', title: '较新会话', created_time: finishedAt, updated_time: finishedAt }
+  const previous = { id: 'c1', title: '历史会话', created_time: createdAt, activity_time: createdAt }
+  let data
+  const activity = '2026-12-10T09:00:00+08:00'
+  globalThis.fetch = async (input, options) => {
+    if (input === '/chat/send') {
+      assert.equal(JSON.parse(options.body).content, '你好')
+      return Response.json({ status: 'success', data: { task_id: 5, message_id: 2, status: 'pending', activity_time: activity } })
+    }
+    return Response.json({ status: 'success', data })
+  }
+  try {
+    for (const [favorite, title] of [[true, '历史会话'], [false, '历史会话'], [false, '修改标题']]) {
+      data = [{ ...previous, title, favorite, updated_time: '2026-12-09T11:00:00+08:00' }, recent]
+      const { items } = await listChatConversations()
+      const markup = renderToStaticMarkup(React.createElement(AssistantSessions, { sessions: items, activeId: 'c1' }))
+      assert.deepEqual([...markup.matchAll(/datetime="([^"]*)"/gi)].map(match => match[1]), [finishedAt, createdAt])
+    }
+    data = [recent, previous]
+    const { items: [newer, oldSession] } = await listChatConversations()
+    const sent = await sendChatMessage(oldSession.id, '你好', null, [])
+    assert.equal(sent.activityAt, activity)
+    const sentSession = keepLatestConversationActivity(oldSession, { generation: oldSession.generation, activityAt: sent.activityAt })
+    const { items: staleRows } = await listChatConversations()
+    const delayed = keepLatestConversationActivity(staleRows[1], sentSession)
+    const markup = renderToStaticMarkup(React.createElement(AssistantSessions, { sessions: [newer, delayed], activeId: 'c1' }))
+    assert.deepEqual([...markup.matchAll(/datetime="([^"]*)"/gi)].map(match => match[1]), [activity, finishedAt])
+    const cleared = keepLatestConversationActivity({ ...oldSession, generation: oldSession.generation + 1 }, sentSession)
+    assert.equal(cleared.activityAt, createdAt)
   } finally { globalThis.fetch = original; useAuthStore.getState().setSession(null) }
 })

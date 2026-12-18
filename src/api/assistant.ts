@@ -9,13 +9,13 @@ interface ArtifactReferenceResponse { artifact_id: string; file_name: string; ar
 function artifactReferences(rows?: ArtifactReferenceResponse[]): ChatArtifactReference[] { return (rows ?? []).map(row => ({ artifactId: String(row.artifact_id), fileName: row.file_name, artifactType: row.artifact_type, createdAt: row.created_time })) }
 export type AssistantRole = 'user' | 'assistant'
 export interface AssistantMessage { id: string; serverId?: number; role: AssistantRole; text: string; unread?: boolean; createdAt?: string; finishedAt?: string | null; error?: string | null; attachments?: string[]; artifacts?: ChatArtifactReference[]; taskId?: number; durationMs?: number | null; status?: 'generating' | 'completed' | 'stopped' | 'failed'; feedback?: 'up' | 'down'; feedbackReason?: string; context?: object; questions?: UserQuestion[]; creatorResult?: CreatorResult | null; taskStatus?: ChatTask['status'] }
-export interface ChatConversation { id: string; title: string; favorite: boolean; generation: number; skills: number[]; knowledgeBases: number[]; model: string | null; systemSkills?: string[]; workflowContext?: object; unreadCount: number; createdAt: string; updatedAt: string }
+export interface ChatConversation { id: string; title: string; favorite: boolean; generation: number; skills: number[]; knowledgeBases: number[]; model: string | null; systemSkills?: string[]; workflowContext?: object; unreadCount: number; createdAt: string; updatedAt: string; activityAt: string }
 export interface ChatModel { name: string; displayName: string }
 export interface ChatModelHealth { model: string; status: 'healthy' | 'busy' | 'unavailable' | 'unconfigured' | 'checking'; latencyMs: number | null; checkedAt: string | null; stale: boolean; refreshing: boolean }
 export interface ClarificationQuestion { question: string; header: string; options: { label: string; description: string }[]; multiSelect: boolean }
 export interface Clarification { id: string; questions: ClarificationQuestion[] }
 export interface ChatTask { clarification?: Clarification | null; clarificationObservedAt?: string; clarificationAvailable?: boolean; taskId: number; status: 'pending' | 'running' | 'waiting_input' | 'cancelling' | 'recovering' | 'success' | 'failed' | 'cancelled'; messageId: number; content: string; model: string; error: string | null; finishedAt?: string | null; durationMs: number | null; artifacts: ChatArtifactReference[]; questions?: UserQuestion[]; creatorResult?: CreatorResult | null }
-export interface StartTask { taskId: number; messageId: number; status: ChatTask['status'] }
+export interface StartTask { taskId: number; messageId: number; status: ChatTask['status']; activityAt?: string }
 interface ApiResponse<T> { status: string; message?: string; detail?: string; data: T; total?: number }
 export class AssistantApiError extends Error { constructor(message: string, public statusCode?: number) { super(message) } }
 
@@ -31,7 +31,18 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<{ da
   if (!response.ok || result?.status !== 'success') throw new AssistantApiError(result?.message || result?.detail || '对话服务请求失败。', response.status)
   return { data: result.data, total: result.total }
 }
-function toConversation(row: { id: string | number; title: string; favorite?: boolean; generation?: number; skills?: number[]; knowledge_bases?: number[]; model?: string | null; system_skills?: string[]; workflow_context?: object; unread_count?: number; created_time?: string; updated_time?: string }): ChatConversation { return { id: String(row.id), title: row.title, favorite: !!row.favorite, generation: row.generation ?? 0, skills: row.skills ?? [], knowledgeBases: row.knowledge_bases ?? [], model: row.model ?? null, systemSkills: row.system_skills || [], workflowContext: row.workflow_context, unreadCount: row.unread_count ?? 0, createdAt: row.created_time ?? '', updatedAt: row.updated_time ?? '' } }
+function toConversation(row: { id: string | number; title: string; favorite?: boolean; generation?: number; skills?: number[]; knowledge_bases?: number[]; model?: string | null; system_skills?: string[]; workflow_context?: object; unread_count?: number; created_time?: string; updated_time?: string; activity_time?: string | null }): ChatConversation { return { id: String(row.id), title: row.title, favorite: !!row.favorite, generation: row.generation ?? 0, skills: row.skills ?? [], knowledgeBases: row.knowledge_bases ?? [], model: row.model ?? null, systemSkills: row.system_skills || [], workflowContext: row.workflow_context, unreadCount: row.unread_count ?? 0, createdAt: row.created_time ?? '', updatedAt: row.updated_time ?? '', activityAt: row.activity_time ?? row.created_time ?? '' } }
+
+export function compareChatConversationActivity(left: ChatConversation, right: ChatConversation) {
+  return (Date.parse(right.activityAt) || 0) - (Date.parse(left.activityAt) || 0) || right.id.localeCompare(left.id)
+}
+
+export function keepLatestConversationActivity(row: ChatConversation, previous?: Pick<ChatConversation, 'activityAt' | 'generation'>) {
+  if (previous && previous.generation === row.generation && Date.parse(previous.activityAt) > (Date.parse(row.activityAt) || 0)) {
+    return { ...row, activityAt: previous.activityAt }
+  }
+  return row
+}
 
 export async function listChatConversations(search = '', favorite?: boolean) { const result = await request<Parameters<typeof toConversation>[0][]>(`/chat/conversation/list?${query({ search, favorite, offset: 0, limit: 100 })}`); return { items: result.data.map(toConversation), total: result.total ?? result.data.length } }
 export async function createChatConversation(title = '新对话') { return toConversation((await request<Parameters<typeof toConversation>[0]>('/chat/conversation/create', { method: 'POST', body: JSON.stringify({ title }) })).data) }
@@ -48,18 +59,21 @@ export async function listChatModelHealth() {
   const result = await request<{ model: string; status: ChatModelHealth['status']; latency_ms: number | null; checked_at: string | null; stale: boolean; refreshing: boolean }[]>('/chat/models/health')
   return result.data.map(row => ({ model: row.model, status: row.status, latencyMs: row.latency_ms, checkedAt: row.checked_at, stale: row.stale, refreshing: row.refreshing }))
 }
-function toStartTask(row: { task_id: number; message_id: number; status: ChatTask['status'] }): StartTask { return { taskId: row.task_id, messageId: row.message_id, status: row.status } }
+interface StartTaskResponse { task_id: number; message_id: number; status: ChatTask['status']; activity_time?: string | null }
+function toStartTask(row: StartTaskResponse): StartTask {
+  return { taskId: row.task_id, messageId: row.message_id, status: row.status, activityAt: row.activity_time ?? undefined }
+}
 export async function sendChatMessage(conversationId: string, content: string, model: string | null, files: File[], context?: AssistantPageContext, sourceTaskId?: number) {
   if (!content.trim() && !files.length) throw new AssistantApiError('请输入需求或上传本次对话文件。')
-  if (!files.length) return toStartTask((await request<{ task_id: number; message_id: number; status: ChatTask['status'] }>('/chat/send', { method: 'POST', body: JSON.stringify({ conversation_id: conversationId, content: content.trim(), model, context, source_task_id: sourceTaskId }) })).data)
+  if (!files.length) return toStartTask((await request<StartTaskResponse>('/chat/send', { method: 'POST', body: JSON.stringify({ conversation_id: conversationId, content: content.trim(), model, context, source_task_id: sourceTaskId }) })).data)
   const form = new FormData(); form.append('conversation_id', conversationId); form.append('content', content.trim()); if (model) form.append('model', model); if (context) form.append('context', JSON.stringify(context)); if (sourceTaskId) form.append('source_task_id', String(sourceTaskId)); files.forEach(file => form.append('files', file, file.name))
-  return toStartTask((await request<{ task_id: number; message_id: number; status: ChatTask['status'] }>('/chat/send-with-files', { method: 'POST', body: form })).data)
+  return toStartTask((await request<StartTaskResponse>('/chat/send-with-files', { method: 'POST', body: form })).data)
 }
 function toTask(row: { clarification?: Clarification | null; clarification_observed_at?: string; clarification_available?: boolean; questions?: UserQuestion[]; creator_result?: CreatorResult | null; artifacts?: ArtifactReferenceResponse[]; task_id: number; status: ChatTask['status']; message_id: number; content: string; model: string; error: string | null; finished_at?: string | null; duration_ms: number | null }): ChatTask { return { clarification: row.clarification, clarificationObservedAt: row.clarification_observed_at, clarificationAvailable: row.clarification_available, taskId: row.task_id, status: row.status, messageId: row.message_id, content: row.content, model: row.model, error: row.error, finishedAt: row.finished_at, durationMs: row.duration_ms, artifacts: artifactReferences(row.artifacts), questions: row.questions, creatorResult: row.creator_result } }
 export async function answerChatClarification(taskId: number, requestId: string, answers: Record<string, string>) { await request('/chat/clarification', { method: 'POST', body: JSON.stringify({ task_id: taskId, request_id: requestId, answers }) }) }
 export async function getChatTask(taskId: number) { return toTask((await request<{ task_id: number; status: ChatTask['status']; message_id: number; content: string; model: string; error: string | null; finished_at?: string | null; duration_ms: number | null }>(`/chat/task?${query({ task_id: taskId })}`)).data) }
 export async function stopChatTask(taskId: number) { return toTask((await request<{ task_id: number; status: ChatTask['status']; message_id: number; content: string; model: string; error: string | null; finished_at?: string | null; duration_ms: number | null }>('/chat/stop', { method: 'POST', body: JSON.stringify({ task_id: taskId }) })).data) }
-export async function retryChatTask(taskId: number, files: File[] = []) { if (!files.length) return toStartTask((await request<{ task_id: number; message_id: number; status: ChatTask['status'] }>('/chat/retry', { method: 'POST', body: JSON.stringify({ task_id: taskId }) })).data); const form = new FormData(); form.append('task_id', String(taskId)); files.forEach(file => form.append('files', file, file.name)); return toStartTask((await request<{ task_id: number; message_id: number; status: ChatTask['status'] }>('/chat/retry-with-files', { method: 'POST', body: form })).data) }
+export async function retryChatTask(taskId: number, files: File[] = []) { if (!files.length) return toStartTask((await request<StartTaskResponse>('/chat/retry', { method: 'POST', body: JSON.stringify({ task_id: taskId }) })).data); const form = new FormData(); form.append('task_id', String(taskId)); files.forEach(file => form.append('files', file, file.name)); return toStartTask((await request<StartTaskResponse>('/chat/retry-with-files', { method: 'POST', body: form })).data) }
 export async function sendChatFeedback(messageId: number, rating: 'like' | 'dislike', reason?: string) { return (await request<{ id: number; rating: 'like' | 'dislike'; reason?: string | null }>('/chat/feedback', { method: 'POST', body: JSON.stringify({ message_id: messageId, rating, reason }) })).data }
 
 /** /chat/events 需携带 token，故使用 fetch 解码 SSE，而非 EventSource。 */

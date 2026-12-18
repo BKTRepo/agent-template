@@ -64,11 +64,14 @@ test('知识库挂载的阶段和大类双向限制，清空后恢复选项',()=
   assert.deepEqual(linkedMountOptions(classes,stages,{classId:'',testStageId:''}),{classes,stages})
 })
 
-test('三个入口测试阶段均为原生选择框，挂载筛选去掉全部前缀',()=>{
+test('加载 Skill 到对话台的四个筛选项统一使用可搜索下拉框',()=>{
   const picker=renderToStaticMarkup(React.createElement(AssistantResourcePicker,{kind:'skills',selected:[],busy:false,onSkill(){},onKnowledge(){},onClose(){}}))
-  assert.match(picker,/<select[^>]*aria-label="助手测试阶段"/)
-  assert.match(picker,/<select[^>]*aria-label="助手技能大类"/)
-  assert.match(picker,/assistant-picker-filters/)
+  for (const label of ['助手测试阶段', '助手技能大类', '助手所属应用', '助手维护人']) {
+    assert.match(picker, new RegExp(`<input[^>]*role="combobox"[^>]*aria-label="${label}"`))
+  }
+})
+
+test('技能中心和知识库挂载的测试阶段使用原生选择框，挂载筛选去掉全部前缀',()=>{
   const mount=renderToStaticMarkup(React.createElement(KnowledgeMountDialog,{kb:{id:'kb',name:'知识库'},onClose(){}}))
   assert.match(mount,/<select[^>]*aria-label="挂载目标测试阶段"/)
   assert.match(mount,/<option value=""[^>]*>技能大类<\/option>/)

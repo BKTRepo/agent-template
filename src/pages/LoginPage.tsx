@@ -20,7 +20,7 @@ export default function LoginPage() {
     const controller = new AbortController(); request.current = controller
     try {
       const session = await login(username, password, controller.signal)
-      if (!controller.signal.aborted) { setPassword(''); useAuthStore.getState().setSession(session) }
+      if (!controller.signal.aborted) { setPassword(''); useAuthStore.getState().startSession(session) }
     } catch (reason) { if (!controller.signal.aborted) setError((reason as Error).message) }
     finally { request.current = null; if (!controller.signal.aborted) setBusy(false) }
   }
