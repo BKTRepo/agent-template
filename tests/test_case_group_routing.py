@@ -47,7 +47,10 @@ class CaseRoutingTests(IsolatedAsyncioTestCase):
         ids = [item["id"] for item in json.loads(body["messages"][-1]["content"])]
         self.calls.append((request.url.host, body["model"], len(ids)))
         self.assertEqual(body["response_format"], {"type": "json_object"})
-        self.assertEqual(body["max_tokens"], 1234)
+        if grouping.PROJECT_CONFIG.CASE_GROUPING_MAX_TOKENS is None:
+            self.assertNotIn("max_tokens", body)
+        else:
+            self.assertEqual(body["max_tokens"], 1234)
         code = self.results.pop(0) if self.results else 200
         if code == 503:
             return httpx.Response(503, json={"error": {"message": "unavailable"}})
@@ -55,6 +58,15 @@ class CaseRoutingTests(IsolatedAsyncioTestCase):
         return httpx.Response(200, json={"id": "1", "model": body["model"], "object": "chat.completion",
             "created": 1, "choices": [{"index": 0, "message": {"role": "assistant", "content": content},
                                       "finish_reason": "length" if code == "cut" else "stop"}]})
+
+    async def test_default_omits_limit_on_direct_and_ccr(self):
+        fields = type(grouping.PROJECT_CONFIG).model_fields
+        self.assertEqual(fields["CASE_GROUPING_TIMEOUT_SECONDS"].default, 1800)
+        self.assertIsNone(fields["CASE_GROUPING_MAX_TOKENS"].default)
+        self.results = [503, 503]
+        with patch.object(grouping.PROJECT_CONFIG, "CASE_GROUPING_MAX_TOKENS", None):
+            await grouping._model_groups_complete(self.cases)
+        self.assertEqual(len(self.calls), 3)
 
     async def test_filtered_pool_direct_then_ccr(self):
         self.results = [503, 503]

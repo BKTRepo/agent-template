@@ -68,12 +68,14 @@ async def _group_completion(messages):
         LOGGER.warning("测试要点归纳请求失败 route={} model={} ms={} reason={}", route, name, duration_ms, reason)
 
     timeout = PROJECT_CONFIG.CASE_GROUPING_TIMEOUT_SECONDS
+    limit = PROJECT_CONFIG.CASE_GROUPING_MAX_TOKENS
+    output_options = {"max_tokens": limit} if limit is not None else {}
     async with model_load.track(model, reservation):
         config = await asyncio.to_thread(model_environment, model, direct_order=direct_order(samples))
         response, route, name = await routed_completion(
             config, read_timeout=timeout, on_attempt_failure=failed, messages=messages,
             response_format={"type": "json_object"}, temperature=0,
-            max_tokens=PROJECT_CONFIG.CASE_GROUPING_MAX_TOKENS, stream=False,
+            stream=False, **output_options,
         )
     choice = response.choices[0]
     LOGGER.info("测试要点归纳 route={} model={} finish_reason={}", route, name, choice.finish_reason)
