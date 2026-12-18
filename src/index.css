@@ -934,3 +934,33 @@ html body :is(.platform,.login-page,.assistant-float) textarea::placeholder { co
 .aip-message details.aip-task-failure summary span { display:block; margin-top:3px; }
 .aip-message details.aip-task-failure[open] summary span { display:none; }
 .aip-message details.aip-task-failure summary:focus-visible { outline:2px solid #4b8cf5; outline-offset:2px; }
+.aip-markdown { min-width:0; max-width:100%; overflow-wrap:anywhere; white-space:normal; }
+.aip-message .aip-markdown > :first-child { margin-top:0; }
+.aip-message .aip-markdown > :last-child { margin-bottom:0; }
+.aip-message .aip-markdown p { margin:8px 0; white-space:pre-wrap; }
+.aip-markdown h1,.aip-markdown h2,.aip-markdown h3,.aip-markdown h4,.aip-markdown h5,.aip-markdown h6 { margin:14px 0 8px; color:#12324f; font-weight:700; line-height:1.5; }
+.aip-markdown h1 { font-size:1.4em; }
+.aip-markdown h2 { font-size:1.25em; }
+.aip-markdown h3 { font-size:1.12em; }
+.aip-markdown h4,.aip-markdown h5,.aip-markdown h6 { font-size:1em; }
+.aip-markdown strong { font-weight:700; }
+.aip-markdown em { font-style:italic; }
+.aip-markdown ul,.aip-markdown ol { margin:8px 0; padding-left:24px; }
+.aip-markdown ul { list-style:disc; }
+.aip-markdown ol { list-style:decimal; }
+.aip-markdown li { margin:3px 0; }
+.aip-markdown li > p { margin:4px 0; }
+.aip-markdown .contains-task-list { list-style:none; }
+.aip-markdown .task-list-item input { margin-right:6px; }
+.aip-markdown a { color:#0b5bd3; text-decoration:underline; text-underline-offset:2px; }
+.aip-markdown blockquote { margin:10px 0; padding:2px 12px; border-left:3px solid #b8d5fb; color:#65758c; background:#f5f9ff; }
+.aip-markdown code { padding:2px 4px; border-radius:4px; color:#174c94; background:#edf3fa; font-family:Consolas,monospace; font-size:.92em; white-space:break-spaces; }
+.aip-markdown pre { max-width:100%; overflow:auto; margin:10px 0; padding:12px; border:1px solid #dce5ef; border-radius:7px; color:#dbe8fa; background:#13243b; white-space:pre; overflow-wrap:normal; }
+.aip-markdown pre code { padding:0; color:inherit; background:transparent; white-space:pre; overflow-wrap:normal; }
+.aip-markdown-table { max-width:100%; overflow-x:auto; margin:10px 0; border:1px solid #dce5ef; border-radius:6px; }
+.aip-markdown-table:focus-visible { outline:2px solid #4b8cf5; outline-offset:2px; }
+.aip-markdown table { width:100%; border-collapse:collapse; font-size:inherit; }
+.aip-markdown th,.aip-markdown td { min-width:90px; padding:7px 10px; border:1px solid #dce5ef; vertical-align:top; white-space:normal; }
+.aip-markdown th { color:#12324f; background:#eef5fd; font-weight:600; }
+.aip-markdown tr:nth-child(even) td { background:#fafcff; }
+.aip-markdown hr { margin:12px 0; border:0; border-top:1px solid #dce5ef; }
