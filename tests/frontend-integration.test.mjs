@@ -144,6 +144,7 @@ test('已有挂载不重复上传，保留文件编号',async()=>{
  })
 })
 test('调试至少有对话或文件；旧粘贴字段不能代替真实输入',()=>{
+ assert.throws(()=>validateInput({...form,resourceIds:['mounted']},{conversation:'  \n　',documents:[]}),/至少提供一项/)
  assert.throws(()=>validateInput(form,{conversation:'',documentText:'旧内容',documents:[]}),/至少提供一项/)
  validateInput(form,{conversation:'生成登录用例',documents:[]})
  validateInput(form,{conversation:'',documents:[{id:'document'}]})

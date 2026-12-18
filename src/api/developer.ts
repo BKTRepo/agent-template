@@ -1,7 +1,7 @@
 import type { DebugInput, Implementation } from '@/types/developer'
 import type { SkillUploads } from '@/types/developer'
 import { buildSkill, SkillApiError } from '@/api/skillClient'
-import { validateSkillForm } from '@/lib/skillForm'
+import { hasDebugInput, validateSkillForm } from '@/lib/skillForm'
 import { saveBlobs } from '@/lib/resourceStorage'
 
 // 生成使用真实后端；沙箱保留明确标记的模拟接口。
@@ -18,8 +18,7 @@ export async function generateSkill(item: Implementation, uploads: SkillUploads)
   return { revision: build.current_revision, skillVersionId: build.skill_version_id, buildId: build.build_id, buildOrigin: 'backend' as const, build, technicalName: build.name, version: build.version, backendVersion: build.version }
 }
 export function validateInput(_item: Implementation, input: DebugInput | string) {
-  const valid = typeof input === 'string' ? !!input.trim() : !!(input.conversation.trim() || input.documents.length)
-  if (!valid) throw new Error('请填写对话或上传需求文档，至少提供一项输入。')
+  if (!hasDebugInput(input)) throw new Error('请填写对话或上传需求文档，至少提供一项输入。')
 }
 export async function runSandbox(item: Implementation, input: DebugInput | string, timeout: number, scenario: string) {
   if (!item.buildId) throw new Error('请先生成 Skill。')

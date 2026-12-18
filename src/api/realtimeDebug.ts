@@ -1,7 +1,7 @@
 import { authFetch } from './authFetch'
 import { useAuthStore } from '@/stores/authStore'
 import { readBlob, saveBlobs } from '@/lib/resourceStorage'
-import { debugDocumentLimits, documentExtensions, mountedResourceLimit, skillResourceExtensions, validateResourceFiles } from '@/lib/skillForm'
+import { debugDocumentLimits, documentExtensions, hasDebugInput, mountedResourceLimit, skillResourceExtensions, validateResourceFiles } from '@/lib/skillForm'
 import { sha256Hex } from '@/lib/sha256'
 import { DeveloperCenterError, getDeveloperDebugLink, recordDeveloperDebugResult } from './developerCenter'
 import { skillResourceDownloadUrl } from './skillResourceDownload'
@@ -321,7 +321,7 @@ async function createDebugTask(item: Implementation, input: DebugInput, markdown
   }
   if (!markdown.trim()) throw new Error('Skill 定义不能为空。')
   if (!item.buildId) throw new Error('缺少本次实际构建编号，请先生成当前版本。')
-  if (!input.conversation.trim() && !input.documents.length) throw new Error('请填写对话或上传需求文档，至少提供一项输入。')
+  if (!hasDebugInput(input)) throw new Error('请填写对话或上传需求文档，至少提供一项输入。')
   if (input.documents.length > debugDocumentLimit) throw new Error(`调试接口最多上传 ${debugDocumentLimit} 份需求文档。`)
   const form = new FormData()
   form.append('skill_definition', markdown)
