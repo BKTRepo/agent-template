@@ -130,6 +130,7 @@ class ImportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(raw.count('<!-- platform-resources:start -->'),0)
         self.assertIn('Read [config](data/config.json).', raw)
         await skill.refresh_from_db()
+        self.assertEqual(skill.display_status, 'DRAFT')
         current_version = await SkillVersion.get(id=skill.current_version_id)
         self.assertEqual(current_version.change_source, 'platform')
         with zipfile.ZipFile(current_version.package_storage_key) as package:
@@ -143,11 +144,18 @@ class ImportTests(unittest.IsolatedAsyncioTestCase):
         await current_version.refresh_from_db()
         self.assertEqual(repeated_build['build_id'], current_version.build_id)
         self.assertEqual(current_version.package_file_count, expected_count)
+        await skill.refresh_from_db()
+        self.assertEqual(skill.display_status, 'DRAFT')
+        self.assertFalse(skill.last_debug_run_id)
         self.user.is_superuser = False
+        run = DeveloperDebugResult(run_id='pending-class-debug', skill_version_id=current_version.id, build_id=current_version.build_id)
         with patch('applications.zhaoyunlong.services.online_debug_run_service.OnlineDebugRunService.get_authorized_run', AsyncMock()), \
-             patch.object(self.service.crud.sandbox, 'get', AsyncMock(return_value={'status': 'PASSED'})):
-            debugged = await self.service.crud.record_debug_result(skill.id, self.user,
-                DeveloperDebugResult(run_id='pending-class-debug', skill_version_id=current_version.id, build_id=current_version.build_id))
+             patch.object(self.service.crud.sandbox, 'get', AsyncMock(side_effect=[{'status': 'QUEUED'}, {'status': 'PASSED'}])):
+            await self.service.crud.record_debug_result(skill.id, self.user, run)
+            await skill.refresh_from_db()
+            self.assertEqual(skill.display_status, 'DEBUGGING')
+            self.assertEqual(skill.last_debug_run_id, run.run_id)
+            debugged = await self.service.crud.record_debug_result(skill.id, self.user, run)
         self.assertEqual(debugged.display_status, 'DEBUG_SUCCESS')
         await DeveloperSkillClass.create(id=2, name='Other pending', publication_status='DRAFT', revision=2, published_revision=1)
         await self.service.crud.save(skill.id, self.user,

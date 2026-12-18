@@ -243,12 +243,9 @@ class SkillPackageService(LegacySkillPackageService):
                 await content.save(using_db=db, update_fields=['skill_markdown_path'])
                 saved.update_user_login_name = user_login_name(user)
                 await saved.save(using_db=db, update_fields=['build_id', 'package_storage_key', 'package_file_count', 'manifest_hash', 'update_user_login_name', 'updated_time'])
-                update_fields = ['update_user_login_name', 'updated_time']
-                if skill.display_status in ('DRAFT','DEBUGGING'):
-                    skill.display_status = 'DEBUGGING'
-                    update_fields.append('display_status')
+                # 打开调试窗口只准备构建，登记实际沙箱任务时才更新调试状态。
                 skill.update_user_login_name = user_login_name(user)
-                await skill.save(using_db=db, update_fields=update_fields)
+                await skill.save(using_db=db, update_fields=['update_user_login_name', 'updated_time'])
             return {**built, 'skill_version_id': saved.id, 'current_revision': saved.revision}
         except BaseException:
             if built:
