@@ -1,3 +1,7 @@
+import ReactMarkdown from 'react-markdown'
+import remarkGfm from 'remark-gfm'
+import type { Components } from 'react-markdown'
+
 /** 仅供正文展示使用；不要将处理后的文本写回消息或用于复制、保存。 */
 export function compactReplyText(text: string): string {
   const output: string[] = []
@@ -37,6 +41,13 @@ export function compactReplyText(text: string): string {
   return output.join('')
 }
 
+const markdownComponents: Components = {
+  table: ({ children }) => <div className="aip-markdown-table" role="region" aria-label="回答表格" tabIndex={0}><table>{children}</table></div>,
+  a: ({ href, children, title }) => <a href={href} title={title} target="_blank" rel="noopener noreferrer">{children}</a>,
+  // 回复中的图片只显示说明，避免模型生成的地址自动发起外部请求。
+  img: ({ alt }) => <span className="aip-markdown-image">{alt ? `[图片：${alt}]` : '[图片]'}</span>,
+}
+
 export default function ReplyText({ text }: { text: string }) {
-  return <p>{compactReplyText(text)}</p>
+  return <div className="aip-markdown"><ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownComponents}>{compactReplyText(text)}</ReactMarkdown></div>
 }

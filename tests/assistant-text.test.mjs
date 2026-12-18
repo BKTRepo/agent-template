@@ -43,6 +43,67 @@ test('缩进代码的空行及缩进保留，后续普通正文仍合并多余�
 test('仅渲染时处理，原消息不变，HTML仍以纯文本安全显示', () => {
   const message = Object.freeze({ text: '第一段\n\n\n\n<script>alert(1)</script>' })
   const html = renderToStaticMarkup(React.createElement(ReplyText, { text: message.text }))
-  assert.equal(html, '<p>第一段\n\n&lt;script&gt;alert(1)&lt;/script&gt;</p>')
+  assert.match(html, /<p>第一段<\/p>/)
+  assert.match(html, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/)
+  assert.doesNotMatch(html, /<script>/)
   assert.equal(message.text, '第一段\n\n\n\n<script>alert(1)</script>')
+})
+
+const render = text => renderToStaticMarkup(React.createElement(ReplyText, { text }))
+
+test('对话回复渲染 Markdown 标题、加粗、列表、引用和行内代码', () => {
+  const html = render('## CCR 对比\n\n**优点**\n\n- 统一入口\n- 模型切换\n\n1. 选择模型\n2. 提交需求\n\n> 需要核实\n\n调用 `model`。')
+  assert.match(html, /<h2>CCR 对比<\/h2>/)
+  assert.match(html, /<strong>优点<\/strong>/)
+  assert.match(html, /<ul>\s*<li>统一入口<\/li>/)
+  assert.match(html, /<ol>\s*<li>选择模型<\/li>/)
+  assert.match(html, /<blockquote>/)
+  assert.match(html, /<code>model<\/code>/)
+})
+
+test('截图中的 GFM 表格渲染为表头和单元格，并支持横向滚动容器', () => {
+  const html = render('**优点**\n\n| 维度 | 说明 |\n| --- | --- |\n| 统一入口 | 对接一个端点 |\n| 模型切换 | **自动路由** |')
+  assert.match(html, /class="aip-markdown-table"[^>]*tabindex="0"/)
+  assert.match(html, /<table><thead><tr><th>维度<\/th><th>说明<\/th>/)
+  assert.match(html, /<tbody><tr><td>统一入口<\/td><td>对接一个端点<\/td>/)
+  assert.match(html, /<td><strong>自动路由<\/strong><\/td>/)
+})
+
+test('Markdown 围栏代码保持代码缩进与空行，不将代码内 Markdown 或 HTML 当作格式执行', () => {
+  const code = 'if ready:\n\n\n    print("**原文**")\n    <script>alert(1)</script>\n'
+  const html = render('```python\n' + code + '```')
+  assert.match(html, /<pre><code class="language-python">/)
+  assert.match(html, /if ready:\n\n\n    print\(&quot;\*\*原文\*\*&quot;\)/)
+  assert.match(html, /&lt;script&gt;/)
+  assert.doesNotMatch(html, /<strong>|<script>/)
+})
+
+test('每个流式增量都可以渲染，表格和未闭合代码块在内容到齐后正确显示', () => {
+  const text = '## 对比\n\n| 维度 | 说明 |\n| --- | --- |\n| 统一入口 | 便于管理 |\n\n```js\n  const ready = true;\n\n\n'
+  for (let i = 0; i <= text.length; i++) assert.doesNotThrow(() => render(text.slice(0, i)))
+  assert.match(render(text), /<table>/)
+  assert.match(render(text), /<pre><code class="language-js">  const ready = true;\n\n\n<\/code><\/pre>/)
+  assert.match(render(text + '```\n\n**完成**'), /<strong>完成<\/strong>/)
+})
+
+test('链接过滤危险协议，外链安全打开，图片只展示说明', () => {
+  const html = render('[文档](https://example.com/docs)\n\n[危险](javascript:alert%281%29)\n\n![示例图片](https://example.com/image.png)\n\n<img src=x onerror=alert(1)>')
+  assert.match(html, /href="https:\/\/example.com\/docs"[^>]*target="_blank"[^>]*rel="noopener noreferrer"/)
+  assert.doesNotMatch(html, /href="javascript:|<img\b|<script\b/)
+  assert.match(html, /\[图片：示例图片\]/)
+  assert.match(html, /&lt;img/)
+})
+
+test('GFM 删除线和任务列表正常渲染', () => {
+  const html = render('~~旧版本~~\n\n- [x] 已完成\n- [ ] 待处理')
+  assert.match(html, /<del>旧版本<\/del>/)
+  assert.match(html, /type="checkbox" disabled="" checked=""/)
+  assert.match(html, /待处理/)
+})
+
+test('流式、完成和历史回答共用渲染组件，复制保留服务端原文', async () => {
+  const { readFileSync } = await import('node:fs')
+  const source = readFileSync('src/components/assistant/FloatingAssistant.tsx', 'utf8')
+  assert.ok((source.match(/<ReplyText text=\{message.text\}/g) ?? []).length >= 3)
+  assert.match(source, /copy\(message.text\)/)
 })
