@@ -86,15 +86,20 @@ class DeveloperSkillCrud:
     async def sync_debug_status(self, skill, version, link, result, db=None):
         """只同步当前版本、当前构建的任务，旧任务绝不能覆盖新版本状态。"""
         if (not result or skill.current_version_id != version.id or link.build_id != version.build_id
+                or skill.last_debug_run_id != link.run_id
                 or self.status_value(skill.display_status) in ('ONLINE', 'OFFLINE')):
             return skill
         target = self.debug_status(result)
         if target and self.status_value(skill.display_status) != target:
-            skill.display_status = target
-            if db:
-                await skill.save(using_db=db, update_fields=['display_status', 'updated_time'])
-            else:
-                await skill.save(update_fields=['display_status', 'updated_time'])
+            # 轮询返回时可能已经登记新任务、保存新版本或完成上线。
+            updated = datetime.now()
+            changed = await Skill.filter(
+                id=skill.id, current_version_id=version.id, last_debug_run_id=link.run_id,
+                display_status=skill.display_status, state=0,
+            ).using_db(db).update(display_status=target, updated_time=updated)
+            if changed:
+                skill.display_status = target
+                skill.updated_time = updated
         return skill
 
     async def metadata(self):
@@ -347,6 +352,38 @@ class DeveloperSkillCrud:
         expiry=result.get('expires_at')
         return bool(expiry and expiry<datetime.now(expiry.tzinfo))
 
+    async def latest_debug(self, skill, version, db=None):
+        """按登记顺序核对当前构建，只接受最近一次调试的结论。"""
+        if not version.build_id or version.skill_id != skill.id or skill.current_version_id != version.id:
+            return None, None
+        link = await SkillDebugRun.filter(
+            skill_id=skill.id, skill_version_id=version.id, create_user_login_name=skill.create_user_login_name,
+        ).using_db(db).order_by('-id').first()
+        if (not link or link.build_id != version.build_id
+                or (skill.last_debug_run_id and skill.last_debug_run_id != link.run_id)):
+            return None, None
+        return link, await self.sandbox.get(link.run_id, skill.id)
+
+    def debug_passed(self, skill, link, result):
+        if not link:
+            return False
+        if result is not None:
+            return self.debug_status(result) == 'DEBUG_SUCCESS'
+        # 只有临时记录已清理时，才使用技能表中与本次登记精确对应的通过状态。
+        return skill.last_debug_run_id == link.run_id and self.status_value(skill.display_status) == 'DEBUG_SUCCESS'
+
+    async def preserve_debug_outcomes(self, run_ids):
+        """弹窗关闭后可能无人轮询，清理前将最新任务的终态同步到技能。"""
+        skills = await Skill.filter(state=0, last_debug_run_id__in=run_ids,
+                                    display_status__in=['DEBUGGING', 'DEBUG_SUCCESS', 'DEBUG_FAILED'])
+        versions = {v.id: v for v in await SkillVersion.filter(id__in=[s.current_version_id for s in skills])}
+        for skill in skills:
+            version = versions.get(skill.current_version_id)
+            if version:
+                link, result = await self.latest_debug(skill, version)
+                if link and self.debug_status(result) in ('DEBUG_SUCCESS', 'DEBUG_FAILED'):
+                    await self.sync_debug_status(skill, version, link, result)
+
     async def publish(self,skill_id,user):
         async with in_transaction() as db:
             skill=await self.get(skill_id,user,db)
@@ -356,22 +393,15 @@ class DeveloperSkillCrud:
             version,_=await version_and_form(skill.current_version_id,db)
             if not version or not version.build_id:
                 raise DeveloperError('当前版本尚未生成有效构建，不能上线',409)
-            links=await SkillDebugRun.filter(skill_id=skill.id,skill_version_id=skill.current_version_id,
-                create_user_login_name=user_login_name(user)).using_db(db).order_by('-created_time')
-            accepted=None
-            for link in links:
-                if not version or link.build_id!=version.build_id: continue
-                result=await self.sandbox.get(link.run_id,skill.id)
-                if result and str(result.get('status','')).upper() in ('PASSED','COMPLETED','SUCCESS','SUCCEEDED') and not self.expired(result):
-                    accepted=(link,result); break
-            if not accepted:
-                raise DeveloperError('当前版本尚未取得沙箱调试通过结果，不能上线',409)
+            link, result = await self.latest_debug(skill, version, db)
+            if not self.debug_passed(skill, link, result):
+                raise DeveloperError('当前版本最近一次调试尚未通过，请调试成功后再上线',409)
             published = await SkillVersion.get_or_none(id=skill.published_version_id).using_db(db) if skill.published_version_id else None
             version.version = next_public_version(published.version if published else None)
             await version.save(using_db=db, update_fields=['version','updated_time'])
             skill.display_status='ONLINE'; skill.published_at=datetime.now(); skill.published_version_id=version.id
             skill.update_user_login_name=user_login_name(user)
-            skill.last_debug_run_id=accepted[0].run_id
+            skill.last_debug_run_id=link.run_id
             await skill.save(using_db=db, update_fields=[
                 'display_status', 'published_at', 'published_version_id',
                 'update_user_login_name', 'last_debug_run_id', 'updated_time',
@@ -405,6 +435,8 @@ class DeveloperSkillCrud:
                         skill_version_id=version.id,build_id=version.build_id,create_user_login_name=user_login_name(user),
                         conversation_input=data.conversation_input,request_document_count=data.request_document_count,
                         resource_manifest_hash=version.manifest_hash)
+                if old and (old.build_id != version.build_id or skill.last_debug_run_id != data.run_id):
+                    return skill
                 if skill.current_version_id==version.id:
                     skill.last_debug_run_id=data.run_id
                     skill.update_user_login_name=user_login_name(user)
@@ -429,6 +461,8 @@ class DeveloperSkillCrud:
         return {'run_id':link.run_id,'skill_id':skill_id,'skill_version_id':version.id,
                 'version':version.version,'build_id':link.build_id,
                 'is_current_version':skill.current_version_id==version.id,
+                'is_latest':skill.last_debug_run_id in (None, link.run_id),
+                'result_expired':self.debug_passed(skill, link, result) and (result is None or self.expired(result)),
                 'task':result}
 
     async def list(self,user,*,page=None,page_size=None,name='',class_id=None,status=None,application=''):
@@ -447,22 +481,17 @@ class DeveloperSkillCrud:
                 running=await query.filter(display_status='DEBUGGING')
                 versions={v.id:v for v in await SkillVersion.filter(id__in=[s.current_version_id for s in running])}
                 for skill in running:
-                    link=await SkillDebugRun.filter(skill_id=skill.id,skill_version_id=skill.current_version_id,
-                        create_user_login_name=user_login_name(user)).order_by('-created_time','-id').first()
                     version=versions.get(skill.current_version_id)
-                    if not link or not version or link.build_id!=version.build_id:
+                    if not version:
                         continue
                     try:
-                        result=await self.sandbox.get(link.run_id,skill.id)
+                        link, result = await self.latest_debug(skill, version)
                     except Exception as exc:
                         from configure import LOGGER
                         LOGGER.warning('筛选时查询调试状态暂不可用: {}',type(exc).__name__)
                         continue
-                    target=self.debug_status(result)
-                    if target and target!='DEBUGGING':
-                        from tortoise.timezone import now
-                        await Skill.filter(id=skill.id,current_version_id=version.id,display_status='DEBUGGING').update(
-                            display_status=target,updated_time=now())
+                    if link:
+                        await self.sync_debug_status(skill, version, link, result)
             query=query.filter(display_status=status)
         if page is None or page_size is None:
             return await query
@@ -489,16 +518,16 @@ class DeveloperSkillCrud:
                     'name':binding.display_name or file.original_name,'size':file.byte_size,'lastModified':0,'category':category,'savedCategory':category,
                     'downloadUrl':f'/skills/developer/download-resource-file?file_id={file.id}',
                     'usage':binding.usage_text or ''})
-        link=await SkillDebugRun.filter(skill_id=skill.id,skill_version_id=version.id,
-            create_user_login_name=user_login_name(user)).order_by('-created_time').first()
+        link, result = await self.latest_debug(skill, version)
         debug=None
-        if link:
-            result=await self.sandbox.get(link.run_id,skill.id)
-            if result:
-                await self.sync_debug_status(skill, version, link, result)
-                debug={'id':link.run_id,'runId':link.run_id,'buildId':link.build_id,'skillVersionId':version.id,
-                    'status':('passed' if str(result.get('status','')).upper() in ('PASSED','COMPLETED','SUCCESS','SUCCEEDED') else str(result.get('status','')).lower()),
-                    'output':result.get('error_message') or '调试状态来自沙箱服务。','origin':'backend'}
+        passed = self.debug_passed(skill, link, result)
+        if link and (result or passed):
+            await self.sync_debug_status(skill, version, link, result)
+            debug={'id':link.run_id,'runId':link.run_id,'buildId':link.build_id,'skillVersionId':version.id,
+                'status':('passed' if passed else str(result.get('status','')).lower()),
+                'resultExpired':passed and (result is None or self.expired(result)),
+                'output':'调试通过' if passed else result.get('error_message') or '调试状态来自沙箱服务。',
+                'origin':'backend'}
         page_status = STATUS_TEXT.get(self.status_value(skill.display_status), '草稿')
         if page_status not in ('已上线','已下线') and debug:
             page_status = {'passed':'调试成功','failed':'调试失败','queued':'调试中','running':'调试中'}.get(debug['status'], page_status)

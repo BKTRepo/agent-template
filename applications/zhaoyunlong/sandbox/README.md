@@ -67,26 +67,26 @@ cat /zdhgj/keenrobo/app/debug/diagnostics/0123456789abcdef0123456789abcdef.json
 
 ### 2. 查询一次调试任务
 
-`GET /realtime-test-case-gen/runs/{run_id}`
+`GET /realtime-test-case-gen/runs/get?run_id=...`
 
 前端在 `queued` 或 `running` 时每两秒调用一次。任务完成后只返回 `documents` 文件数组；单结果数组长度为 1。每个 `documents[].download_url` 都指向同一个下载接口，只是 `filename` 参数不同；失败时返回 `error_message`。
 
 ### 3. 查询技能最近一次调试任务
 
-`GET /realtime-test-case-gen/skills/{skill_id}/latest-run`
+`GET /realtime-test-case-gen/skills/latest-run?skill_id=26&skill_version_id=72&build_id=...`
 
-调试弹窗重新打开时调用。后端按 `skill_id` 返回最新创建的任务，包括仍在运行中的任务。
+调试弹窗传入技能、版本和构建编号，只恢复对应的最新任务。没有匹配的任务时返回 HTTP 404。单独联调沙箱时可以只传 `skill_id` 查询该技能下有权访问的最新任务。
 
 ### 4. 下载调试结果文件
 
-`GET /realtime-test-case-gen/runs/{run_id}/document`
+`GET /realtime-test-case-gen/runs/document?run_id=...`
 
 仅 `completed` 状态可下载。未传 `filename` 时返回结果数组中的第一个文件；任务未完成、结果过期、文件不存在或无权访问时不会返回文件。
 
 当 Skill 生成多个结果时，前端遍历 `documents` 数组，并使用每条记录的 `download_url` 下载对应文件。例如：
 
 ```text
-GET /realtime-test-case-gen/runs/{run_id}/document?filename=登录功能.xlsx
+GET /realtime-test-case-gen/runs/document?run_id=...&filename=登录功能.xlsx
 ```
 
 ## 本地联调
