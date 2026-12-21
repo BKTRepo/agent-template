@@ -1,6 +1,6 @@
 **错误响应路径反射问题修复说明**
 
-依据 2026 年 12 月 21 日测试报告截图，修复统一异常处理中的请求路径反射。此次在本地后端开发分支完成修改，没有连接报告中的测试服务器，没有使用截图中的登录凭据，也没有修改前端业务代码。
+依据 2026 年 12 月 21 日测试报告截图，修复统一异常处理中的请求路径反射。此次在本地后端开发分支完成修改，没有连接报告中的测试服务器，没有使用截图中的登录凭据，也没有修改前端业务代码。修复仅保存在 `zdhgj-znfw-uat-漏洞修复-backend` 分支，不合入原 UAT。
 
 **报告现象与原因**
 
@@ -20,19 +20,28 @@
 
 **报告路径覆盖**
 
-| 方法 | 正常接口基路径 | 本地回归方式 |
-| --- | --- | --- |
-| GET | /skills/catalog/get-applications | 拼接不存在的路径及编码标记 |
-| GET | /skills/catalog/get-metadata | 同上 |
-| GET | /skills/catalog/list-skills | 同上，并携带查询参数 |
-| GET | /skills/classes/get-metadata | 同上 |
-| GET | /skills/classes/list | 同上 |
-| GET | /skills/developer/get-form-metadata | 同上 |
-| GET | /skills/developer/get-knowledge-update-summary | 同上 |
-| GET | /skills/developer/list-skills | 同上 |
-| POST | /base/auth/userinfo | 拼接不存在的路径及编码标记，提交空 JSON |
+| 报告序号 | 报告编号 | 方法 | 正常接口基路径 | 验证结果 |
+| --- | --- | --- | --- | --- |
+| 1 | LJ_leaks_0 | GET | /api/assets/list | 本地 ASGI 回归通过 |
+| 2 | LJ_leaks_1 | GET | /api/assets/overview | 本地 ASGI 回归通过 |
+| 3 | LJ_leaks_2 | GET | /chat/conversation/list | 本地 ASGI 回归通过 |
+| 4 | LJ_leaks_3 | GET | /knowledge-bases/get-form-metadata | 本地 ASGI 回归通过 |
+| 5 | LJ_leaks_4 | GET | /overview/cumulative-summary | 本地 ASGI 回归通过 |
+| 6 | LJ_leaks_5 | GET | /overview/period-summary | 本地 ASGI 回归通过 |
+| 7 | LJ_leaks_6 | GET | /skills/catalog/get-applications | 本地 ASGI 回归通过 |
+| 8 | LJ_leaks_7 | GET | /skills/catalog/get-metadata | 本地 ASGI 回归通过 |
+| 9 | LJ_leaks_8 | GET | /skills/catalog/list-skills，class_id=1 | 本地 ASGI 回归通过 |
+| 10 | LJ_leaks_9 | GET | /skills/catalog/list-skills，class_id=2 | 本地 ASGI 回归通过 |
+| 11 | LJ_leaks_10 | GET | /skills/catalog/list-skills，截图仅见相邻响应，未补造缺失查询参数 | 本地 ASGI 回归通过 |
+| 12 | LJ_leaks_11 | GET | /skills/catalog/list-skills，class_id=6 | 本地 ASGI 回归通过 |
+| 13 | LJ_leaks_12 | GET | /skills/classes/get-metadata | 本地 ASGI 回归通过 |
+| 14 | LJ_leaks_13 | GET | /skills/classes/list | 本地 ASGI 回归通过 |
+| 15 | LJ_leaks_14 | GET | /skills/developer/get-form-metadata | 本地 ASGI 回归通过 |
+| 16 | LJ_leaks_15 | GET | /skills/developer/get-knowledge-update-summary | 本地 ASGI 回归通过 |
+| 17 | LJ_leaks_16 | GET | /skills/developer/list-skills | 本地 ASGI 回归通过 |
+| 18 | LJ_leaks_17 | POST | /base/auth/userinfo | 本地 ASGI 回归通过 |
 
-上述扫描请求共同落入统一 404 处理，不需要逐个修改业务接口。
+补齐前六项截图后，报告共 18 项，对应 15 类接口基路径。所有已显示请求均追加不存在的路径，并由统一 404 处理器反射请求路径，属于同一根因，不需要逐个修改业务接口。第 11 项按前后相邻编号及响应对应，截图未展示完整查询参数，测试没有补造该参数。
 
 **本地验证**
 
@@ -42,13 +51,13 @@
 .venv/Scripts/python.exe -m unittest tests.test_error_response_security tests.test_cs_account_allowlist -v
 ```
 
-修复前新增安全测试按预期失败，捕获 HTTP 200 与预期 404/500 不一致。修复后 8 项安全测试及 5 项已有账号白名单/鉴权测试通过，合计 13 项。
+首次修复前，安全测试按预期失败，捕获 HTTP 200 与预期 404/500 不一致。补齐全部截图后，按报告编号建立 18 项独立用例，连同 6 项编码、异常及正常请求补充验证、5 项已有账号白名单/鉴权测试，合计 29 项全部通过。测试名称包含报告序号与 LJ_leaks 编号，可逐条核查日志。
 
 安全测试使用正式的 `register_exceptions` 注册函数，以及项目鉴权中间件和请求追踪中间件。对鉴权身份查询使用本地 Mock，不携带真实凭据、不连接业务数据库；已有白名单测试使用内存 SQLite。正常业务分支通过受控路由及真实认证相关测试验证，未进行全部业务接口端到端回归。
 
-验证包括报告中九类接口路径、普通不存在路径、单层及双层 URL 编码、带 HTML 标记的错误 detail、通用异常堆栈不外泄、正常查询和用户信息请求，以及缺少登录凭据时仍被拦截。错误响应的 JSON 类型、状态码、安全头和追踪头均有断言。
+验证包括报告中全部 18 个编号对应的路径与已显示查询条件、普通不存在路径、单层及双层 URL 编码、带 HTML 标记的错误 detail、通用异常堆栈不外泄、正常查询和用户信息请求，以及缺少登录凭据时仍被拦截。错误响应的 JSON 类型、状态码、安全头和追踪头均有断言。
 
-完整测试日志保存在工作区 `output/uat-sync-20261221/error-security-before.log` 和 `error-security-after.log`。
+完整测试日志保存在工作区 `output/uat-sync-20261221/error-security-before.log` 和 `error-security-after.log`。全部 18 项逐项回归日志为同目录 `error-security-all18.log`。
 
 **上线复测口径**
 

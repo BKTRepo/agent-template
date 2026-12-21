@@ -16,6 +16,30 @@ from core.responses import SuccessResponse
 from enums import Code
 
 
+# Report entries are counted separately even when they share the same API path.
+# Entry 11 has a visible response but no readable query string in the screenshots.
+REPORT_CASES = (
+    (1, 'GET', '/api/assets/list', {'page': '1', 'search': '', 'sort': 'desc'}),
+    (2, 'GET', '/api/assets/overview', {}),
+    (3, 'GET', '/chat/conversation/list', {'offset': '0', 'limit': '100'}),
+    (4, 'GET', '/knowledge-bases/get-form-metadata', {}),
+    (5, 'GET', '/overview/cumulative-summary', {}),
+    (6, 'GET', '/overview/period-summary', {'start_date': '2026-12-01', 'end_date': '2026-12-21'}),
+    (7, 'GET', '/skills/catalog/get-applications', {}),
+    (8, 'GET', '/skills/catalog/get-metadata', {}),
+    (9, 'GET', '/skills/catalog/list-skills', {'page': '1', 'page_size': '10', 'online_only': 'true', 'class_id': '1'}),
+    (10, 'GET', '/skills/catalog/list-skills', {'page': '1', 'page_size': '10', 'online_only': 'true', 'class_id': '2'}),
+    (11, 'GET', '/skills/catalog/list-skills', {}),
+    (12, 'GET', '/skills/catalog/list-skills', {'page': '1', 'page_size': '10', 'online_only': 'true', 'class_id': '6'}),
+    (13, 'GET', '/skills/classes/get-metadata', {}),
+    (14, 'GET', '/skills/classes/list', {'page': '1', 'page_size': '10'}),
+    (15, 'GET', '/skills/developer/get-form-metadata', {}),
+    (16, 'GET', '/skills/developer/get-knowledge-update-summary', {}),
+    (17, 'GET', '/skills/developer/list-skills', {'page': '1', 'page_size': '10'}),
+    (18, 'POST', '/base/auth/userinfo', {}),
+)
+
+
 class ErrorResponseSecurityTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         app = FastAPI()
@@ -56,33 +80,6 @@ class ErrorResponseSecurityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.json()['status'], 'failure')
         self.assertIsNone(response.json()['data'])
         self.assertIsNone(response.json()['total'])
-
-    async def test_reported_get_routes_do_not_reflect_encoded_path(self):
-        routes = (
-            '/skills/catalog/get-applications',
-            '/skills/catalog/get-metadata',
-            '/skills/catalog/list-skills',
-            '/skills/classes/get-metadata',
-            '/skills/classes/list',
-            '/skills/developer/get-form-metadata',
-            '/skills/developer/get-knowledge-update-summary',
-            '/skills/developer/list-skills',
-        )
-        marker = '<scan-marker>'
-        for route in routes:
-            with self.subTest(route=route):
-                response = await self.client.get(route + '/scan-path/' + quote(marker, safe=''))
-                self.assert_private_error(response, 404)
-                self.assertEqual(response.json()['code'], Code.CODE404.value)
-                self.assertEqual(response.json()['message'], '请求的资源不存在')
-                self.assertNotIn('scan-marker', response.text)
-                self.assertNotIn(route, response.text)
-
-    async def test_reported_post_route_does_not_reflect_encoded_path(self):
-        response = await self.client.post('/base/auth/userinfo/scan-path/%3Cscan-marker%3E', json={})
-        self.assert_private_error(response, 404)
-        self.assertNotIn('scan-marker', response.text)
-        self.assertNotIn('/base/auth/userinfo', response.text)
 
     async def test_encoded_and_double_encoded_variants_use_identical_response(self):
         markers = ('%3Cscan-marker%3E', '%253Cscan-marker%253E',
@@ -133,6 +130,27 @@ class ErrorResponseSecurityTests(unittest.IsolatedAsyncioTestCase):
                                          headers={'token': ''})
         self.assertEqual(response.json()['code'], Code.CODE401.value)
         self.auth.assert_not_awaited()
+
+
+def report_case_test(number, method, route, params):
+    async def check(self):
+        marker = f'report-{number:02d}-marker'
+        path = route + '/scan-path/' + quote(f'<{marker}>', safe='')
+        options = {'params': params}
+        if method == 'POST':
+            options['json'] = {}
+        response = await self.client.request(method, path, **options)
+        self.assert_private_error(response, 404)
+        self.assertEqual(response.json()['code'], Code.CODE404.value)
+        self.assertEqual(response.json()['message'], '请求的资源不存在')
+        self.assertNotIn(marker, response.text)
+        self.assertNotIn(route, response.text)
+    return check
+
+
+for number, method, route, params in REPORT_CASES:
+    setattr(ErrorResponseSecurityTests, f'test_report_{number:02d}_LJ_leaks_{number - 1}',
+            report_case_test(number, method, route, params))
 
 
 if __name__ == '__main__':
