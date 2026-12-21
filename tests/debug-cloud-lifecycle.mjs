@@ -112,12 +112,10 @@ try {
   await scenario('F09',async()=>{
     const before=report.requests.length
     const restored=await restoreRealtimeDebug(item)
-    assert.equal(restored.isCurrentVersion,false)
-    assert.equal(restored.skillVersionId,config.versionId)
-    assert.equal(restored.buildId,config.buildId)
+    assert.equal(restored,undefined)
     assert.ok(report.requests.slice(before).some(row=>row.path.endsWith('/latest-run')))
     assert.ok(!report.requests.slice(before).some(row=>row.method==='POST'))
-    return '保存新版后恢复旧任务：实际GET关联接口确认旧版本，未给当前新版补登记'
+    return '保存新版后不恢复旧任务，也不为新版补登记'
   })
 } catch(error) {
   report.error={message:error.message}

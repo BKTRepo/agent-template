@@ -115,6 +115,8 @@ test('在线测试重新打开查询最新任务并恢复其结果文件，不�
   await mocked(async url => {
     if (url.pathname.endsWith('latest-run')) {
       assert.equal(url.searchParams.get('skill_id'), '101')
+      assert.equal(url.searchParams.get('skill_version_id'), '30')
+      assert.equal(url.searchParams.get('build_id'), 'published-build')
       return Response.json({ run_id: latest, skill_id: 101, status: 'completed', documents: [
         { filename: `${latest}.xlsx`, download_url: `/realtime-test-case-gen/runs/document?run_id=${latest}&filename=${latest}.xlsx` },
       ] })

@@ -14,6 +14,13 @@ export const debugDocumentLimit = 10
 export const debugPollInterval = 5000
 type DocumentUpload = { id: string; file: File }
 type DebugRun = NonNullable<Implementation['debug']>
+
+export function canPublishDebug(item: Implementation, debug: Implementation['debug']): boolean {
+  return !!(!item.catalog && item.buildOrigin === 'backend' && item.status === '调试成功'
+    && debug?.origin === 'backend' && debug.status === 'passed' && debug.runId
+    && item.buildId && debug.buildId === item.buildId && item.skillVersionId && debug.skillVersionId === item.skillVersionId
+    && debug.versionRegistered && debug.isCurrentVersion && !debug.registrationError && !debug.monitorError)
+}
 export interface DebugMonitorOptions {
   onProgress?: (result: DebugRun) => void | Promise<void>
   pollIntervalMs?: number
@@ -32,7 +39,8 @@ function receiptKey(item: Implementation) {
 function receipt(item: Implementation): PendingReceipt | undefined {
   try {
     const value = JSON.parse(localStorage.getItem(receiptKey(item)) || 'null')
-    if (value?.skillId === (item.backendSkillId || item.id) && typeof value.runId === 'string' && value.runId && typeof value.buildId === 'string' && value.buildId) return value
+    if (value?.skillId === (item.backendSkillId || item.id) && typeof value.runId === 'string' && value.runId
+      && value.buildId && value.buildId === item.buildId && value.skillVersionId === item.skillVersionId) return value
   } catch { /* 存储不可用时仍尝试后端登记，不将浏览器缓存当成业务数据源。 */ }
 }
 function saveReceipt(item: Implementation, debug: DebugRun) {
@@ -181,14 +189,21 @@ async function taskResponse(response: Response, skillId: string): Promise<Realti
     started_at: value.started_at ?? null, finished_at: value.finished_at ?? null, error_message: value.error_message ?? null, documents }
 }
 
+class MissingDebugRun extends Error {}
+
 export async function getRealtimeRun(skillId: string, runId: string, signal?: AbortSignal) {
   const response = await authFetch(`${base}/runs/get?${new URLSearchParams({ run_id: runId })}`, { headers: authHeaders(), signal, cache: 'no-store' })
+  if (response.status === 404) throw new MissingDebugRun('调试任务已清理或无权访问。')
   const task = await taskResponse(response, skillId)
   if (task.run_id !== runId) throw new Error('调试接口返回了其他任务编号，已停止处理。')
   return task
 }
-export async function getLatestRealtimeRun(skillId: string, signal?: AbortSignal) {
-  const response = await authFetch(`${base}/skills/latest-run?${new URLSearchParams({ skill_id: skillId })}`, { headers: authHeaders(), signal, cache: 'no-store' })
+export async function getLatestRealtimeRun(item: Implementation, signal?: AbortSignal) {
+  const skillId = item.backendSkillId || item.id
+  const params = new URLSearchParams({ skill_id: skillId })
+  if (item.skillVersionId) params.set('skill_version_id', String(item.skillVersionId))
+  if (item.buildId) params.set('build_id', item.buildId)
+  const response = await authFetch(`${base}/skills/latest-run?${params}`, { headers: authHeaders(), signal, cache: 'no-store' })
   if (response.status === 404) return null
   return taskResponse(response, skillId)
 }
@@ -207,7 +222,8 @@ async function verifyLink(item: Implementation, debug: DebugRun): Promise<DebugR
     || (debug.skillVersionId && link.skill_version_id !== debug.skillVersionId)) throw new Error('任务的技能版本关联不一致，已停止处理。')
   removeReceipt(item, debug.runId!)
   return { ...debug, buildId: link.build_id, skillVersionId: link.skill_version_id,
-    versionRegistered: true, isCurrentVersion: link.is_current_version, registrationError: undefined }
+    versionRegistered: true, isCurrentVersion: link.is_current_version && link.is_latest !== false,
+    resultExpired: link.result_expired === true, registrationError: undefined }
 }
 
 async function monitor(item: Implementation, first: RealtimeTask, initial: DebugRun, signal?: AbortSignal, options: DebugMonitorOptions = {}): Promise<DebugRun> {
@@ -229,7 +245,11 @@ async function monitor(item: Implementation, first: RealtimeTask, initial: Debug
         try { debug = await verifyLink(item, debug) }
         catch (error) { debug = { ...debug, monitorError: `暂时无法核对任务版本：${(error as Error).message}` } }
       }
-      if (task.status === 'completed' && !debug.artifacts?.length) {
+      if (!item.catalog && debug.isCurrentVersion === false && debug.versionRegistered) {
+        await options.onProgress?.(debug)
+        return debug
+      }
+      if (task.status === 'completed' && !debug.resultExpired && !debug.artifacts?.length) {
         try {
           const artifacts = await downloadRealtimeDocuments(task.run_id, item.name, task.documents, signal)
           debug = { ...debug, artifacts, artifact: artifacts[0], documentError: undefined }
@@ -256,21 +276,42 @@ async function monitor(item: Implementation, first: RealtimeTask, initial: Debug
 export async function restoreRealtimeDebug(item: Implementation, signal?: AbortSignal, options: DebugMonitorOptions = {}): Promise<DebugRun | undefined> {
   const skillId = item.backendSkillId || item.id
   const pending = item.catalog ? undefined : receipt(item)
-  let task = await getLatestRealtimeRun(skillId, signal)
-  if (pending && (!task || pending.runId !== task.run_id)) task = await getRealtimeRun(skillId, pending.runId, signal)
-  if (!task) return undefined
-  let debug: DebugRun = { id: task.run_id, runId: task.run_id, buildId: '', input: '', status: 'idle', output: '', origin: 'backend', isCurrentVersion: false }
+  let task = await getLatestRealtimeRun(item, signal)
+  if (pending && pending.runId !== task?.run_id) {
+    try {
+      task = await getRealtimeRun(skillId, pending.runId, signal)
+    } catch (error) {
+      if (!(error instanceof MissingDebugRun)) throw error
+      // 后台已清理任务时，过期收据不能阻塞下一次调试。
+      removeReceipt(item, pending.runId)
+    }
+  }
+  if ((!task || (!pending && item.debug?.resultExpired && task.run_id !== item.debug.runId))
+      && item.debug && canPublishDebug(item, item.debug)) {
+    // 临时任务已清理时，只恢复开发者详情与版本关联共同确认的通过记录。
+    const saved = await verifyLink(item, item.debug)
+    aborted(signal)
+    if (saved.resultExpired && canPublishDebug(item, saved)) {
+      const passed = { ...saved, documents: [], artifact: undefined, artifacts: undefined, documentError: undefined }
+      await options.onProgress?.(passed)
+      return passed
+    }
+  }
+  if (!task) return
+  let debug: DebugRun = { id: task.run_id, runId: task.run_id, buildId: '', input: '', status: 'idle', output: '', origin: 'backend' }
   // Published tests restore the authorized latest task without registering it as a developer-version pass.
   if (item.catalog) return monitor(item, task, debug, signal, options)
-  try { debug = await verifyLink(item, debug) }
-  catch (error) {
+  try {
+    debug = await verifyLink(item, debug)
+    // 兼容未支持版本筛选的旧后端，旧结果不进入轮询或文件下载。
+    if (!debug.isCurrentVersion || debug.skillVersionId !== item.skillVersionId || debug.buildId !== item.buildId) return
+  } catch (error) {
     if (!(error instanceof DeveloperCenterError) || error.statusCode !== 404) throw error
     if (pending?.runId === task.run_id) {
       debug = { ...debug, buildId: pending.buildId, skillVersionId: pending.skillVersionId,
         conversationInput: pending.conversation, requestDocumentCount: pending.documentCount }
     } else {
-      // latest-run没有版本信息；没有原始收据时绝不能拿当前版本替历史任务补登记。
-      debug.registrationError = '该任务尚未关联技能版本，不能作为当前版本调试通过的依据。请重新调试当前版本。'
+      return
     }
   }
   aborted(signal)

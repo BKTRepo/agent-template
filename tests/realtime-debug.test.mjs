@@ -2,7 +2,8 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { runRealtimeDebug, restoreRealtimeDebug, resumeRealtimeDebug, downloadRealtimeDocument, downloadRealtimeDocuments, mountedDebugFiles, debugPollInterval } from '../src/api/realtimeDebug.ts'
-import { recordDeveloperDebugResult } from '../src/api/developerCenter.ts'
+import { recordDeveloperDebugResult, toImplementation } from '../src/api/developerCenter.ts'
+import { canPublishDebug } from '../src/api/realtimeDebug.ts'
 import { saveBlobs, readBlob } from './fixtures/resourceStorage.mjs'
 import { useAuthStore } from '../src/stores/authStore.ts'
 
@@ -19,7 +20,8 @@ function fixture(changes={}) {
   const documents=()=>state.status==='completed'?[{filename:'测试.xlsx',format:'xlsx',size_bytes:bytes.length,test_case_count:18,
     download_url:`/realtime-test-case-gen/runs/document?${new URLSearchParams({run_id:runId,filename:'测试.xlsx'})}`,expires_at:'2099-12-31T23:59:59+08:00'}]:[]
   const task=()=>({run_id:runId,skill_id:item.id,debugger:'系统管理员',status:state.status,started_at:null,finished_at:null,error_message:state.status==='failed'?'模型429：额度不足':null,documents:documents()})
-  const link=()=>({run_id:runId,skill_id:item.id,build_id:state.buildId,skill_version_id:state.versionId,is_current_version:state.current,version:'1.0.0',task:null})
+  const link=()=>({run_id:runId,skill_id:item.id,build_id:state.buildId,skill_version_id:state.versionId,is_current_version:state.current,
+    is_latest:state.latest,result_expired:state.expired,version:'1.0.0',task:null})
   const row=()=>({id:item.id,name:item.name,class_id:'class',application_ids:['*'],description:'描述',instructions:'指令',
     resource_ids:[],uploaded_resources:[],knowledge_bases:[],version:'1.0.0',current_revision:1,skill_version_id:1,status:'调试中',
     creator_id:'1',creator_name:'测试',updated_at:'2026-10-26',build_id:state.buildId})
@@ -162,7 +164,7 @@ test('状态查询断网保留任务，继续查询不会重启沙箱',async()=>
   })
 })
 
-test('登记失败后刷新，用原始收据补登记旧版，绝不绑定修改后的新版',async()=>{
+test('新版忽略旧收据，原版本仍可用收据补登记',async()=>{
   const f=fixture({failRegister:1}),controller=new AbortController()
   await use(f,async()=>{
     await assert.rejects(runRealtimeDebug(f.item,input,'# Skill',[],controller.signal,
@@ -170,18 +172,96 @@ test('登记失败后刷新，用原始收据补登记旧版，绝不绑定修�
     assert.equal(f.state.registered,false)
     f.state.current=false;f.state.status='completed'
     const restored=await restoreRealtimeDebug({...f.item,buildId:'build-2',skillVersionId:2},undefined,options)
-    assert.equal(restored.buildId,'build-1');assert.equal(restored.skillVersionId,1);assert.equal(restored.isCurrentVersion,false)
+    assert.equal(restored,undefined)
+    assert.equal(f.state.registered,false)
+    f.state.current=true
+    const recovered=await restoreRealtimeDebug(f.item,undefined,options)
+    assert.equal(recovered.buildId,'build-1');assert.equal(recovered.skillVersionId,1)
     assert.equal(f.calls.filter(c=>c.path==='/realtime-test-case-gen/runs').length,1)
     assert.equal(JSON.parse(f.calls.filter(c=>c.method==='POST' && c.path.endsWith('/register-debug-run')).at(-1).options.body).build_id,'build-1')
   })
 })
 
-test('latest-run没有版本关联时，只能查看，不能用当前版本替它补登记',async()=>{
+test('latest-run没有版本关联和原始收据时，不展示、不下载、不补登记',async()=>{
   const f=fixture({status:'completed'})
   await use(f,async()=>{
     const restored=await restoreRealtimeDebug(f.item,undefined,options)
-    assert.equal(restored.isCurrentVersion,false);assert.equal(restored.buildId,'');assert.match(restored.registrationError,/不能作为当前版本/)
-    assert.ok(!f.calls.some(c=>c.method==='POST'))
+    assert.equal(restored,undefined)
+    assert.ok(!f.calls.some(c=>c.method==='POST' || c.path.includes('/document')))
+  })
+})
+
+test('后端返回旧版失败、执行中或旧构建成功时，弹窗不展示、不轮询、不下载',async()=>{
+  for (const changes of [{status:'failed',current:false},{status:'running',versionId:37},{status:'completed',buildId:'previous'}]) {
+    const f=fixture({registered:true,...changes})
+    await use(f,async()=>{
+      const progress=[]
+      const restored=await restoreRealtimeDebug(f.item,undefined,{...options,onProgress:r=>progress.push(r)})
+      assert.equal(restored,undefined)
+      assert.deepEqual(progress,[])
+      assert.equal(f.calls.length,2)
+    })
+  }
+})
+
+test('未登记任务过期后清除本地收据，不阻塞下次调试',async()=>{
+  const f=fixture({failRegister:1}),controller=new AbortController()
+  await use(f,async()=>{
+    await assert.rejects(runRealtimeDebug(f.item,input,'# Skill',[],controller.signal,
+      {...options,onProgress:()=>controller.abort()}),{name:'AbortError'})
+    const original=globalThis.fetch
+    globalThis.fetch=async path=>new Response(null,{status:404})
+    assert.equal(await restoreRealtimeDebug(f.item,undefined,options),undefined)
+    globalThis.fetch=original
+    f.state.status='completed'
+    const next=await runRealtimeDebug(f.item,input,'# Skill',[],undefined,options)
+    assert.equal(next.status,'passed')
+    assert.equal(f.calls.filter(c=>c.path==='/realtime-test-case-gen/runs').length,2)
+  })
+})
+
+test('调试记录已清理时恢复当前构建的通过结论，下载文件不影响上线',async()=>{
+  const f=fixture({registered:true,expired:true,latest:true})
+  const original=f.handler
+  f.handler=(path,opt)=>path.includes('/latest-run')?new Response(null,{status:404}):original(path,opt)
+  const item=toImplementation({id:f.item.id,resource_ids:[],status:'调试成功',build_origin:'backend',
+    build_id:'build-1',skill_version_id:1,debug:{id:f.runId,runId:f.runId,buildId:'build-1',
+      skillVersionId:1,origin:'backend',status:'passed',resultExpired:true}})
+  await use(f,async()=>{
+    const seen=[]
+    const result=await restoreRealtimeDebug(item,undefined,{...options,onProgress:r=>seen.push(r)})
+    assert.equal(seen.length,1)
+    assert.equal(result.resultExpired,true)
+    assert.equal(result.artifact,undefined)
+    assert.ok(canPublishDebug(item,result))
+    assert.ok(!f.calls.some(c=>c.method==='POST'||c.path.includes('/document')))
+    f.state.latest=false
+    assert.equal(await restoreRealtimeDebug(item,undefined,options),undefined)
+    for(const fields of [{buildId:'other'},{skillVersionId:2},{origin:'mock'},{status:'failed'},
+      {status:'running'},{registrationError:'failed'},{monitorError:'unknown'},{isCurrentVersion:false}]) {
+      assert.equal(canPublishDebug(item,{...result,...fields}),false)
+    }
+    assert.equal(canPublishDebug({...item,catalog:true},result),false)
+    assert.equal(canPublishDebug(item,undefined),false)
+  })
+})
+
+test('过期但尚未清理的调试通过记录不再触发下载',async()=>{
+  const f=fixture({status:'completed',registered:true,expired:true,latest:true})
+  await use(f,async()=>{
+    const result=await restoreRealtimeDebug(f.item,undefined,options)
+    assert.equal(result.resultExpired,true)
+    assert.ok(canPublishDebug({...f.item,status:'调试成功',buildOrigin:'backend'},result))
+    assert.ok(!f.calls.some(c=>c.path.includes('/document')))
+  })
+})
+
+test('当前版本恢复真实失败原因',async()=>{
+  const f=fixture({status:'failed',registered:true})
+  await use(f,async()=>{
+    const restored=await restoreRealtimeDebug(f.item,undefined,options)
+    assert.equal(restored.status,'failed')
+    assert.match(restored.output,/429/)
   })
 })
 
@@ -193,6 +273,8 @@ test('latest-run返回404时表示没有任务，不查询版本关联或新建�
     const url=new URL(path,'http://test')
     assert.equal(url.pathname,'/realtime-test-case-gen/skills/latest-run')
     assert.equal(url.searchParams.get('skill_id'),f.item.id)
+    assert.equal(url.searchParams.get('skill_version_id'),'1')
+    assert.equal(url.searchParams.get('build_id'),'build-1')
     return new Response(null,{status:404})
   }
   await use(f,async()=>{

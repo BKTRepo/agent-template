@@ -14,7 +14,7 @@ export interface ServerSkill {
   definition_origin?: 'platform' | 'import'; technical_name: string; uploaded_resources: Implementation['uploadedResources']; knowledge_bases: Implementation['knowledgeBases']
   current_revision: number; skill_version_id: number; skill_markdown?: string; version: string | null; status: Implementation['status']; creator_id?: string; creator_login_name?: string; creator_name: string; updated_at: string
   backend_skill_id?: string | number; build_id?: string; build_origin?: 'backend'
-  debug?: { id: string; runId: string; buildId?: string; skillVersionId?: number; status: 'queued' | 'running' | 'passed' | 'failed' | 'timeout'; output: string; origin: 'backend' }
+  debug?: { id: string; runId: string; buildId?: string; skillVersionId?: number; resultExpired?: boolean; status: 'queued' | 'running' | 'passed' | 'failed' | 'timeout'; output: string; origin: 'backend' }
 }
 export interface DeveloperCatalogOption { id: string; name: string; test_stage_id?: number | null; test_stage_name?: string | null; test_stage_code?: string | null }
 export const developerSkillStatuses: DeveloperCatalogOption[] = [
@@ -38,7 +38,7 @@ export interface DeveloperSkillPage {
 }
 export interface DeveloperDebugLink {
   run_id: string; skill_id: number; skill_version_id: number; version: string
-  build_id: string; is_current_version: boolean; task: Record<string, unknown> | null
+  build_id: string; is_current_version: boolean; is_latest?: boolean; result_expired?: boolean; task: Record<string, unknown> | null
 }
 
 export function toImplementation(row: ServerSkill): Implementation {
