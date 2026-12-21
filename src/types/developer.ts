@@ -16,6 +16,7 @@ export interface RealtimeTask {
   started_at: string | null
   finished_at: string | null
   error_message: string | null
+  result_expired?: boolean
   documents: RealtimeDocument[]
 }
 export interface DebugArtifact { key: string; name: string; count?: number; size?: number; format?: 'Markdown' | 'Excel' | 'Word' | 'PDF' | 'TXT' | 'JSON' | 'CSV' }

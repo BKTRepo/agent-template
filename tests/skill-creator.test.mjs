@@ -268,14 +268,15 @@ test('格式未通过仍可查看下载，具体错误可见且导入禁用', ()
   assert.doesNotMatch(dialog, /格式校验通过/)
 })
 
-test('运行异常的产物显示真实错误及日志保留提示', () => {
+test('运行异常的产物显示用户提示并隐藏旧日志', () => {
   const row = { id: 'failed-package', name: '保留技能', files: [], suggested_context: {},
     validation: { format_valid: false, contract_verified: false, runtime_error: '沙箱退出码 137', errors: ['ZIP损坏'] } }
   const card = renderToStaticMarkup(React.createElement(CreatorResultCards, { value: { packages: [row] } }))
   assert.match(card, /运行异常，已保留产物/)
   const dialog = renderToStaticMarkup(React.createElement(CreatorPackageDialog, { value: row, importing: false, onClose() {} }))
-  assert.match(dialog, /沙箱退出码 137/)
-  assert.match(dialog, /运行日志可在对话中下载/)
+  assert.doesNotMatch(dialog, /沙箱退出码 137/)
+  assert.match(dialog, /生成失败，请稍后重试/)
+  assert.match(dialog, /已保留现有文件/)
 })
 
 test('AI建议按真实候选预填，测试阶段随大类发布配置核对', () => {

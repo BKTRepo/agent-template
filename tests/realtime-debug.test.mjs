@@ -19,7 +19,7 @@ function fixture(changes={}) {
   const runId='run/'+item.id, calls=[]
   const documents=()=>state.status==='completed'?[{filename:'测试.xlsx',format:'xlsx',size_bytes:bytes.length,test_case_count:18,
     download_url:`/realtime-test-case-gen/runs/document?${new URLSearchParams({run_id:runId,filename:'测试.xlsx'})}`,expires_at:'2099-12-31T23:59:59+08:00'}]:[]
-  const task=()=>({run_id:runId,skill_id:item.id,debugger:'系统管理员',status:state.status,started_at:null,finished_at:null,error_message:state.status==='failed'?'模型429：额度不足':null,documents:documents()})
+  const task=()=>({run_id:runId,skill_id:item.id,debugger:'系统管理员',status:state.status,started_at:null,finished_at:null,error_message:state.status==='failed'?'大模型调用已达限额，请稍后重试。':null,documents:documents()})
   const link=()=>({run_id:runId,skill_id:item.id,build_id:state.buildId,skill_version_id:state.versionId,is_current_version:state.current,
     is_latest:state.latest,result_expired:state.expired,version:'1.0.0',task:null})
   const row=()=>({id:item.id,name:item.name,class_id:'class',application_ids:['*'],description:'描述',instructions:'指令',
@@ -123,7 +123,7 @@ test('真实failed任务显示error_message，不转成通过且不请求下载'
   const f=fixture({status:'failed'})
   await use(f,async()=>{
     const result=await runRealtimeDebug(f.item,input,'# Skill',[],undefined,options)
-    assert.equal(result.status,'failed');assert.match(result.output,/429/)
+    assert.equal(result.status,'failed');assert.equal(result.output,'大模型调用已达限额，请稍后重试。')
     assert.ok(!f.calls.some(c=>c.path.includes('/document')))
   })
 })
@@ -261,7 +261,7 @@ test('当前版本恢复真实失败原因',async()=>{
   await use(f,async()=>{
     const restored=await restoreRealtimeDebug(f.item,undefined,options)
     assert.equal(restored.status,'failed')
-    assert.match(restored.output,/429/)
+    assert.equal(restored.output,'大模型调用已达限额，请稍后重试。')
   })
 })
 

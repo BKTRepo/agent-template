@@ -1,5 +1,5 @@
 import { modelOption } from '@/lib/assistantModelHealth'
-import { ConversationIdentifier, FailureReason, TaskIdentifier } from './ReplyDiagnostics'
+import { ConversationIdentifier, FailureReason, TaskIdentifier, taskFailureHint } from './ReplyDiagnostics'
 import { applyTaskReply, mergeConversationHistory, mergePolledTasks, wouldReopenSuccessfulTask } from '@/lib/assistantReply'
 import MessageTime from './MessageTime'
 import ReplyText from './ReplyText'
@@ -545,7 +545,7 @@ export default function FloatingAssistant({ contextLabel = '当前页面', conte
       <label><input type="checkbox" checked={geometry.degrade} onChange={event => setGeometry(value => ({ ...value, degrade: event.target.checked }))} />弹窗场景自动收起</label>
       <button className="button" onClick={resetGeometry}>恢复默认位置与尺寸</button></Dialog>}
     {taskListOpen && <Dialog className="assistant-owned-dialog" title="后台任务" onClose={() => setTaskListOpen(false)} footer={<button className="button" onClick={() => setTaskListOpen(false)}>关闭</button>}>
-      <div className="assistant-skill-results">{taskRows.map(row => <article key={row.taskId}><div><h3>{sessions.find(item => item.id === row.conversationId)?.title || '会话任务'}</h3><p>任务 {row.taskId} · {{ pending: '等待调度', waiting_input: '等待回答', running: '模型执行中', cancelling: '正在停止', recovering: '恢复中', success: '已完成', failed: '失败', cancelled: '已停止' }[row.status]}</p>{row.error && <p>{row.error}</p>}</div>
+      <div className="assistant-skill-results">{taskRows.map(row => <article key={row.taskId}><div><h3>{sessions.find(item => item.id === row.conversationId)?.title || '会话任务'}</h3><p>任务 {row.taskId} · {{ pending: '等待调度', waiting_input: '等待回答', running: '模型执行中', cancelling: '正在停止', recovering: '恢复中', success: '已完成', failed: '失败', cancelled: '已停止' }[row.status]}</p>{row.status === 'failed' && <p>{taskFailureHint(row.error)}</p>}</div>
         <button className="button small" onClick={() => { setTaskListOpen(false); setOpen(true); void loadConversation(row.conversationId) }}>查看</button></article>)}{!taskRows.length && <p>暂无后台任务</p>}</div></Dialog>}
     {confirmClear && <Dialog className="assistant-owned-dialog" title="清空当前会话" onClose={() => setConfirmClear(false)} footer={<><button className="button" onClick={() => setConfirmClear(false)}>取消</button><button className="button primary" onClick={() => { setConfirmClear(false); void clearSession() }}>确认清空</button></>}><p>将清空当前会话及临时产出物，正式资产不受影响。</p></Dialog>}
     {selectedArtifact && <ArtifactWorkbench key={selectedArtifact.artifactId} artifactId={selectedArtifact.artifactId}

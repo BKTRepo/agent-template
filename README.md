@@ -46,7 +46,8 @@
 - 取得编号后调用 `POST /skills/developer/register-debug-run`，在请求体登记实际构建和技能版本。
 - 每 5 秒调用 `GET /realtime-test-case-gen/runs/get?run_id=...`，展示后台任务状态和失败原因。
 - 关闭窗口停止前端查询，后台任务继续执行。开发者中心和技能中心重新打开时调用 `GET /realtime-test-case-gen/skills/latest-run?skill_id=26&skill_version_id=72&build_id=...`。只恢复当前版本和构建的任务，404 表示没有可恢复的结果。开发者中心还会核对版本关联，登记中断时只用同版本、同构建的原始收据补登记。
-- 调试通过后通过 `GET /realtime-test-case-gen/runs/document?run_id=...&filename=...` 下载文件。临时记录清理后，开发者技能详情的 `debug.resultExpired` 和版本关联接口的 `result_expired`、`is_latest` 用于恢复通过结论。文件过期时隐藏下载和重试按钮。
+- 在线调试由后台统一重试，等待期间任务保持 `running`。页面沿用原任务编号查询，不重复提交。失败后只展示接口返回的简短原因，详细诊断保存在任务表中。
+- 在线调试保留成功和失败记录。成功时通过 `GET /realtime-test-case-gen/runs/document?run_id=...&filename=...` 下载文件。任务接口返回 `result_expired: true` 时显示文件已过期，跳过下载并隐藏重试按钮。开发者中心继续核验当前版本和构建的最新调试结论。
 - 版本登记失败时，仅短暂保存原任务/构建/版本及输入文字、文档数量的收据用于重试，后端确认成功后删除；不保存调试输入文档原件，不以该收据填充业务列表。
 - 本机`.env.local`分别配置平台代理与同事调试服务地址/Token，不把代理Token打包到前端。不修改同事的代码或任务表。
 
