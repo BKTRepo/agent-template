@@ -203,16 +203,25 @@ class OnlineDebugRunService:
         return await cls.authorize_record(await cls.get_run(run_id), owner_id, is_superuser)
 
     @classmethod
-    async def get_authorized_latest(cls, skill_id, owner_id, is_superuser):
-        query = OnlineDebugRunModel.filter(skill_id=skill_id)
-        if is_superuser:
-            return await cls.get_latest_run(skill_id)
+    async def get_authorized_latest(cls, skill_id, owner_id, is_superuser, *,
+                                    skill_version_id: int | None = None, build_id: str | None = None):
         from tortoise.expressions import Q, Subquery
         from applications.user.models.user_model import User
         from applications.wrq.agent.models.agent_model import SkillDebugRun
-        owner = await User.get(id=owner_id)
-        legacy = SkillDebugRun.filter(create_user_login_name=owner.username).values('run_id')
-        query = query.filter(Q(owner_id=owner_id) | (Q(owner_id__isnull=True) & Q(run_id__in=Subquery(legacy))))
+
+        query = OnlineDebugRunModel.filter(skill_id=skill_id)
+        links = SkillDebugRun.filter(skill_id=skill_id)
+        # 先限定版本再取最新任务，避免其他版本的记录遮住当前任务。
+        if skill_version_id is not None or build_id is not None:
+            if skill_version_id is not None:
+                links = links.filter(skill_version_id=skill_version_id)
+            if build_id is not None:
+                links = links.filter(build_id=build_id)
+            query = query.filter(run_id__in=Subquery(links.values('run_id')))
+        if not is_superuser:
+            owner = await User.get(id=owner_id)
+            legacy = links.filter(create_user_login_name=owner.username).values('run_id')
+            query = query.filter(Q(owner_id=owner_id) | (Q(owner_id__isnull=True) & Q(run_id__in=Subquery(legacy))))
         record = await query.order_by('-id').first()
         if record is None:
             raise OnlineDebugRunNotFoundError('该技能暂无可访问的调试任务')

@@ -82,16 +82,19 @@ async def get_online_debug_run(
 @realtime_test_case_router.get(
     "/skills/latest-run",
     summary="查询技能最近一次在线调试任务",
-    description="弹窗重新打开时，根据 skill_id 找回该技能最近一次调试的状态和结果。",
+    description="按技能、版本和构建恢复有权访问的最新任务。指定范围内没有任务时返回 404。",
 )
 async def get_latest_online_debug_run(
     skill_id: int = Query(..., gt=0),
     current_user: User = DependAuth,
+    skill_version_id: int | None = Query(None, gt=0),
+    build_id: str | None = Query(None, min_length=1, max_length=64),
 ) -> dict[str, Any]:
     """【查询技能最新任务接口】用于恢复已关闭调试弹窗的展示状态。"""
     try:
         record = await OnlineDebugRunService.get_authorized_latest(
             skill_id, int(current_user.id), bool(current_user.is_superuser),
+            skill_version_id=skill_version_id, build_id=build_id,
         )
         return await OnlineDebugRunService.as_response(record)
     except OnlineDebugRunNotFoundError as exc:

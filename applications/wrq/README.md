@@ -69,10 +69,15 @@ Content-Type: application/json
 `queued/running` 可以登记；重复登记相同关联幂等，改绑其他版本返回409。
 旧的 `/debug-result` 保留为兼容入口；前端传入 `passed` 不作为成功证明。
 
-恢复窗口时，前端继续用同事的 `latest-run` 找任务，再通过
-`GET /skills/developer/{skill_id}/debug-runs/{run_id}` 核对 `is_current_version`。
-未登记或属于旧版本，不能认定当前版本测试通过。登记失败时用原run_id重试，不能重新启动任务。
-前端创建、轮询、找回和下载的四个同事接口保持原协议；本次未改同事服务及前端流程。
+恢复窗口时，前端调用 `GET /realtime-test-case-gen/skills/latest-run?skill_id=26&skill_version_id=72&build_id=...`，
+再通过 `GET /skills/developer/get-debug-run?skill_id=26&run_id=...` 核对版本与构建。
+旧版本的任务不会显示在当前窗口。登记中断时只有同版本、同构建的原始收据可以用原 run_id 重试登记。
+
+## 调试通过与上线
+
+上线只核验当前版本、当前构建最近登记的一次调试。临时结果仍存在时使用沙箱实际状态，文件过期只影响下载。清理任务删除临时记录前会同步最终状态。清理后需要技能状态为 `DEBUG_SUCCESS`，且 `last_debug_run_id` 与创建者、技能、版本、构建对应的最新登记一致。缺少这些依据时需要重新调试。
+
+重新调试会立即替换上次资格。保存技能修改或更改挂载资源会产生新版本并清空调试编号。已下线技能仍需修改并重新通过调试。
 
 ## 数据一致性
 

@@ -43,10 +43,14 @@
 查询和下载统一校验实际任务发起人，管理员沿用原下载管理权限。历史任务使用可信元数据或精确任务登记关系确认归属，不依据显示姓名猜测。
 
 - `GET /realtime-test-case-gen/runs/get?run_id=...`
-- `GET /realtime-test-case-gen/skills/latest-run?skill_id=...`
+- `GET /realtime-test-case-gen/skills/latest-run?skill_id=26&skill_version_id=72&build_id=...`
 - `GET /realtime-test-case-gen/runs/document?run_id=...&filename=...`
 
 最近任务接口对普通用户只返回本人任务；技能中心在线测试同样记录实际发起人。登记调试结果也校验任务权限。
+
+开发者中心传当前编辑版本，技能中心传发布版本。后端按提供的版本和构建筛选已登记的任务，再按任务编号降序取一条。没有匹配时返回 HTTP 404，弹窗清空结果。仅传 `skill_id` 的旧调用保留原有查询行为。
+
+每天北京时间凌晨 3 点清理到期的成功和失败记录。没有 `expires_at` 的失败任务按结束时间计算保留期，缺失时用开始时间，两者都缺失时从首次发现起算。保留期由 `ZHAOYUNLONG_DEBUG_RESULT_RETENTION_SECONDS` 控制，默认 24 小时。清理保留技能版本关联与上线记录。
 
 ## 资产和总览口径
 
