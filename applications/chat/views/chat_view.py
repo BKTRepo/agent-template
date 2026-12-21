@@ -26,6 +26,7 @@ from applications.chat.services.attachments import save_uploads, task_upload_dir
 from applications.chat.services.history_files import history_store, schedule_history, sync_history, write_history_events
 from applications.chat.services.execution import start_task
 from applications.chat.services.model_health import health, manual_model_error, model_load, select_model
+from services.generation_errors import public_chat_error
 from services.model_gateway import configured_model_registry, model_environment, model_ids
 from applications.user.models.user_model import User
 from core.responses import SuccessResponse
@@ -33,6 +34,10 @@ from services import DependAuth
 from applications.conversation.services.artifact_source import artifact_reference
 
 chat_router = APIRouter()
+
+
+def _task_error(task: ChatTask | None) -> str | None:
+    return public_chat_error(task.error) if task and task.status == 'failed' else None
 
 
 @chat_router.post("/conversation/create", summary="悬浮窗-创建会话")
@@ -113,7 +118,7 @@ async def list_messages(conversation_id: str, before_id: int | None = Query(None
                 'creator_result': await creator_results(task.id) if task and task.task_type != 'chat' and task.status in ('success', 'failed', 'recovering') and row['role'] == 'assistant' else None,
                 **row, 'artifacts': artifacts.get(row['id'], []), 'task_id': task.id if task else None,
                 'task_status': task.status if task else None,
-                'error': task.error if task and row['role'] == 'assistant' and task.status == 'failed' else None,
+                'error': _task_error(task) if row['role'] == 'assistant' else None,
                 'finished_at': task.finished_at if task and row['role'] == 'assistant' else None,
                 'feedback': vote.rating if vote else None,
                 'feedback_reason': vote.reason if vote else None, 'context': snapshot.get('context'),
@@ -434,7 +439,7 @@ async def task_data(task, contents=None):
             'creator_result': await creator_results(task.id) if task.task_type != 'chat' and task.status in ('success', 'failed', 'recovering') else None,
             'task_type': task.task_type, 'task_id': task.id, 'status': task.status, 'message_id': task.assistant_message_id,
             'content': contents.get(message.id, '') if message else '', 'model': task.model,
-            'error': task.error, 'duration_ms': duration, 'finished_at': task.finished_at,
+            'error': _task_error(task), 'duration_ms': duration, 'finished_at': task.finished_at,
             'clarification': clarification, 'clarification_observed_at': clarification_observed_at,
             'clarification_available': clarification_available,
             'artifacts': [artifact_reference(item) for item in

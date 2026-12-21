@@ -91,8 +91,9 @@ class CreatorWorkflowTests(unittest.IsolatedAsyncioTestCase):
         invalid = RAW.decode().replace('compatibility: Python 3', 'compatibility: [Python, Docker]')
         result = await self.edit_creator_file(row, 'SKILL.md', invalid)
         self.assertFalse(result['package']['validation']['format_valid'])
-        self.assertEqual(result['package']['validation']['runtime_error'], 'original sandbox failure')
+        self.assertEqual(result['package']['validation']['runtime_error'], '生成失败，请稍后重试。如多次失败，请联系管理员。')
         await row.refresh_from_db()
+        self.assertEqual(row.validation_result['runtime_error'], 'original sandbox failure')
         self.assertEqual(read_archive(creator_files.package_bytes(row))['SKILL.md'].decode(), invalid)
         with self.assertRaises(HTTPException) as exc:
             await creator.import_package(CreatorImport(package_id=row.id, name='Invalid skill',

@@ -187,7 +187,8 @@ def model_candidates(model, config, *, has_ccr_client=False):
 
 
 @asynccontextmanager
-async def _routed_clients(model, config, primary_client, on_fallback, on_attempt_failure, read_timeout):
+async def _routed_clients(model, config, primary_client, on_fallback, on_attempt_failure, read_timeout,
+                          model_factory=None):
     config = os.environ if config is None else config
     routes = model_candidates(model, config, has_ccr_client=primary_client is not None)
     async with AsyncExitStack() as stack:
@@ -197,14 +198,17 @@ async def _routed_clients(model, config, primary_client, on_fallback, on_attempt
             if clients.get(route) is None:
                 clients[route] = await stack.enter_async_context(
                     openai_client(config, direct=route == 'direct', read_timeout=read_timeout))
-            candidates.append((route, OpenAIChatCompletionsModel(model=name, openai_client=clients[route])))
+            factory = model_factory or OpenAIChatCompletionsModel
+            candidates.append((route, factory(model=name, openai_client=clients[route])))
         yield RoutedChatModel(candidates, on_fallback, on_attempt_failure), clients
 
 
 @asynccontextmanager
-async def model_session(model, *, config=None, primary_client=None, on_fallback=None, on_attempt_failure=None, read_timeout=None):
+async def model_session(model, *, config=None, primary_client=None, on_fallback=None, on_attempt_failure=None,
+                        read_timeout=None, model_factory=None):
     set_tracing_disabled(True)
-    async with _routed_clients(model, config, primary_client, on_fallback, on_attempt_failure, read_timeout) as (router, _):
+    async with _routed_clients(model, config, primary_client, on_fallback, on_attempt_failure, read_timeout,
+                               model_factory) as (router, _):
         yield router
 
 

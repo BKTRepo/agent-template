@@ -5,7 +5,7 @@ import json
 import os
 import sys
 import time
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, aclosing
 from pathlib import Path
 from typing import Any
 
@@ -17,7 +17,6 @@ MODEL_FAILURE_PREFIX = "SKILL_SANDBOX_MODEL_FAILURE="
 MODEL_FALLBACK_PREFIX = "SKILL_SANDBOX_MODEL_FALLBACK="
 MAX_DISPLAY_CHARS = 512
 MAX_ERROR_DETAIL_CHARS = 4_000
-MAX_REPAIRS = 2
 
 
 class DebugExecutionError(RuntimeError):
@@ -70,15 +69,60 @@ Skill 定义中引用的附件相对路径以 /input/resources 为根目录。
 工具的工作目录为 /tmp。请使用 /output 下的绝对路径保存最终文件，确认文件存在且非空后，再用简短中文说明生成了哪些结果文件。"""
 
 
+class CheckedStream:
+    """SDK 会把正常 EOF 合成为 completed，先在原始分片层检查模型结束标记。"""
+
+    def __init__(self, stream):
+        self.stream = stream
+
+    def __getattr__(self, name):
+        return getattr(self.stream, name)
+
+    async def __aiter__(self):
+        finish = None
+        async for chunk in self.stream:
+            if chunk.choices and chunk.choices[0].finish_reason:
+                finish = chunk.choices[0].finish_reason
+            yield chunk
+        if finish == 'length':
+            raise DebugExecutionError('模型输出 token 数超限，响应被截断')
+        if finish not in ('stop', 'tool_calls', 'function_call'):
+            raise DebugExecutionError(f'模型流式输出未正常结束，finish_reason={finish}')
+
+
+def validate_model_output(output):
+    """在 SDK 派发工具和写入对话历史前拦截残缺参数，不记录参数原文。"""
+    def reject_nonfinite(_):
+        raise ValueError
+
+    valid = False
+    for item in output:
+        if item.type == 'function_call':
+            try:
+                args = json.loads(item.arguments, parse_constant=reject_nonfinite)
+                if not isinstance(args, dict):
+                    raise ValueError
+                valid = True
+            except (TypeError, ValueError, RecursionError):
+                raise DebugExecutionError('模型返回的工具调用参数不是有效的 JSON 对象') from None
+        elif item.type == 'message' and any(getattr(part, 'text', '').strip() for part in item.content):
+            valid = True
+    if not valid:
+        raise DebugExecutionError('模型响应为空或流式输出未完成')
+
+
 async def call_agent(prompt: str, *, on_attempt_failure=None, on_fallback=None,
-                     inspect_output=None) -> tuple[str, dict[str, Any]]:
+                     inspect_output=None, retries=None, refresh_routes=None) -> tuple[str, dict[str, Any]]:
     """运行 Agent 并保留实际知识检索的凭证。"""
-    from agents import Agent, Runner, function_tool
+    from agents import Agent, Model, OpenAIChatCompletionsModel, Runner, function_tool
     from agents.mcp import MCPServerStdio
     from agents.tool_context import ToolContext
     from keenrobot_sandbox_agents import (
-        error_detail, model_session, model_settings, positive_setting, workspace_tools,
+        error_detail, model_candidates, model_session, model_settings, positive_setting, workspace_tools,
     )
+    if retries is None:
+        from keenrobot_debug_retry import DebugRetries
+        retries = DebugRetries()
 
     model = os.environ.get('OPENAI_MODEL', '').strip()
     if not model:
@@ -90,6 +134,90 @@ async def call_agent(prompt: str, *, on_attempt_failure=None, on_fallback=None,
     phase = '初始化模型'
     text_chars = 0
     tool_seen = False
+    failed = {}
+    config = dict(os.environ)
+    direct_enabled = bool(config.get('AGENT_FALLBACK_BASE_URL') or config.get('AGENT_FALLBACK_MODELS')
+                          or config.get('AGENT_FALLBACK_MODEL'))
+    sessions = AsyncExitStack()
+
+    class DebugCompletions(OpenAIChatCompletionsModel):
+        async def _fetch_response(self, *args, **kwargs):
+            response = await super()._fetch_response(*args, **kwargs)
+            if isinstance(response, tuple):
+                meta, stream = response
+                return meta, CheckedStream(stream)
+            return response
+
+    def record_failure(link, name, duration, error):
+        failed[link, name] = retries.used + 1
+        if on_attempt_failure:
+            on_attempt_failure(link, name, duration, error)
+
+    async def open_route(settings):
+        return await sessions.enter_async_context(model_session(
+            settings['OPENAI_MODEL'], config=settings, on_attempt_failure=record_failure,
+            on_fallback=on_fallback, model_factory=DebugCompletions))
+
+    async def retry(reason):
+        nonlocal route
+        from keenrobot_debug_retry import reorder_candidates
+        previous = (route.route, route.active_model_name)
+        failed[previous] = retries.used + 1
+        while await retries.wait(reason):
+            plan = await refresh_routes(retries.used, list(failed)) if refresh_routes else {}
+            if plan.get('unavailable'):
+                reason = '当前没有可用的健康模型'
+                if retries.exhausted:
+                    raise DebugExecutionError(reason)
+                continue
+            if plan:
+                config['OPENAI_MODEL'] = plan['OPENAI_MODEL']
+                config['CHAT_MODEL_ROUTE_PRIORITY'] = plan['CHAT_MODEL_ROUTE_PRIORITY']
+                config['AGENT_FALLBACK_MODELS'] = plan['AGENT_FALLBACK_MODELS'] if direct_enabled else '[]'
+                config.pop('AGENT_FALLBACK_MODEL', None)
+            candidates = model_candidates(config['OPENAI_MODEL'], config)
+            await sessions.aclose()
+            route = await open_route(reorder_candidates(config, candidates, failed))
+            if on_fallback and (route.route, route.active_model_name) != previous:
+                on_fallback(route.route, route.active_model_name, f'第 {retries.used} 次重试重新选模')
+            return True
+        return False
+
+    class DebugModel(Model):
+        """只重发当前模型请求，保留此前已经执行的工具结果。"""
+
+        async def get_response(self, *args, **kwargs):
+            while True:
+                try:
+                    response = await route.get_response(*args, **kwargs)
+                    validate_model_output(response.output)
+                    return response
+                except Exception as exc:
+                    if not await retry(error_detail(exc)):
+                        raise
+
+        async def stream_response(self, *args, **kwargs):
+            nonlocal text_chars, tool_seen
+            while True:
+                try:
+                    completed = None
+                    async with aclosing(route.stream_response(*args, **kwargs)) as stream:
+                        async for event in stream:
+                            if event.type == 'response.output_text.delta' and event.delta:
+                                text_chars += len(event.delta)
+                            elif event.type == 'response.output_item.added' and event.item.type == 'function_call':
+                                tool_seen = True
+                            elif event.type == 'response.completed':
+                                completed = event
+                    if completed is None:
+                        raise DebugExecutionError('模型流式响应中断')
+                    validate_model_output(completed.response.output)
+                    break
+                except Exception as exc:
+                    if not await retry(error_detail(exc)):
+                        raise
+            # 在线调试只展示任务状态。半截事件不传给 Runner，以免污染下一轮工具历史。
+            yield completed
 
     def execution_context():
         if route is None:
@@ -105,8 +233,8 @@ async def call_agent(prompt: str, *, on_attempt_failure=None, on_fallback=None,
     try:
         max_turns = positive_setting('AGENT_MAX_TURNS', 100)
         async with AsyncExitStack() as stack:
-            route = await stack.enter_async_context(model_session(
-                model, on_attempt_failure=on_attempt_failure, on_fallback=on_fallback))
+            await stack.enter_async_context(sessions)
+            route = await open_route(config)
             tools = workspace_tools('/tmp')
             if knowledge_required:
                 phase = '启动知识检索工具'
@@ -140,38 +268,31 @@ async def call_agent(prompt: str, *, on_attempt_failure=None, on_fallback=None,
 
             phase = '运行模型'
             agent = Agent(name='在线调试', instructions=instructions, tools=tools,
-                          model=route, model_settings=model_settings(tools=True))
+                          model=DebugModel(), model_settings=model_settings(tools=True))
             history = [{'role': 'user', 'content': prompt}]
             requests = 0
             repairs = 0
-            # 知识检索与文件补救共用两次追问预算。保留同一会话、工具现场和当前模型。
-            for attempt in range(MAX_REPAIRS + 1):
+            while True:
                 result = Runner.run_streamed(agent, history, max_turns=max_turns)
-                async for event in result.stream_events():
-                    if event.type != 'raw_response_event':
-                        continue
-                    data = event.data
-                    if data.type == 'response.output_text.delta' and data.delta:
-                        text_chars += len(data.delta)
-                    elif data.type == 'response.output_item.added' and data.item.type == 'function_call':
-                        tool_seen = True
+                async for _ in result.stream_events():
+                    pass
                 requests += result.context_wrapper.usage.requests
                 if not isinstance(result.final_output, str):
                     raise DebugExecutionError('流式调用结束后没有返回有效的最终文本')
                 corrections = []
                 if knowledge_required and not receipts:
                     corrections.append('未取得有效知识库检索证据。请调整关键词重新检索并核对交付文件。')
-                if inspect_output:
-                    scan = inspect_output()
-                    if not scan.files and not scan.error and attempt < MAX_REPAIRS:
-                        repairs += 1
-                        corrections.append(
-                            f'第 {repairs} 次文件补救。没有合格的交付文件，{scan.missing_detail()}。'
-                            '请先用工具检查 /tmp 和 /output。如有已生成的业务文件，请将其保存到 /output 根目录，'
-                            '否则请根据原始任务直接生成所需文件。使用支持的格式和绝对路径，确认文件非空。'
-                            '不要重复已完成的业务操作，不要用占位文件或完成说明代替交付物。')
-                if not corrections or attempt == MAX_REPAIRS:
+                scan = inspect_output() if inspect_output else None
+                file_error = scan.validation_error() if scan else ''
+                if file_error:
+                    corrections.append(
+                        f'第 {repairs + 1} 次文件补救。{file_error}。'
+                        '请检查 /tmp 和 /output，修正文件数量、大小和格式，直接补交合格文件到 /output。'
+                        '不要重复已完成的业务操作，不要用占位文件或完成说明代替交付物。')
+                if not corrections or not await retry('；'.join(corrections)):
                     break
+                if file_error:
+                    repairs += 1
                 history = result.to_input_list()
                 history.append({'role': 'user', 'content': '\n'.join(corrections)})
         if knowledge_required and not receipts:
@@ -212,13 +333,24 @@ def main() -> int:
             raise DebugExecutionError('在线调试执行器必须由 Docker 按任务启动')
         sys.path.insert(1, '/input')
         from keenrobot_debug_artifacts import scan_output
+        from keenrobot_debug_retry import DebugRetries, RETRY_PREFIX, request_plan
         from keenrobot_sandbox_agents import protect_process_environment, safe_error_text
+
+        def report_retry(number, reason):
+            print(RETRY_PREFIX + json.dumps({
+                'number': number, 'reason': safe_error_text(reason, limit=300),
+            }, ensure_ascii=False), flush=True)
+
+        async def refresh_routes(number, failed):
+            return await request_plan(INPUT_ROOT, number, failed)
 
         protect_process_environment()
         OUTPUT_ROOT.mkdir(parents=True, exist_ok=True)
         result, summary = asyncio.run(call_agent(
             build_prompt(request), on_attempt_failure=report_attempt_failure, on_fallback=report_fallback,
-            inspect_output=lambda: scan_output(OUTPUT_ROOT)))
+            inspect_output=lambda: scan_output(OUTPUT_ROOT),
+            refresh_routes=refresh_routes if request.get('refresh_routes') else None,
+            retries=DebugRetries(request.get('retries_used', 0), report_retry)))
         scan = scan_output(OUTPUT_ROOT)
         result_files = [path.relative_to(OUTPUT_ROOT).as_posix() for path, _ in scan.files]
         error = scan.validation_error()
