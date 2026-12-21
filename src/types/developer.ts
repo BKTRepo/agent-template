@@ -60,7 +60,7 @@ export interface Implementation extends ImplementationForm {
   backendVersion?: string
   buildOrigin?: 'backend' | 'mock'
   build?: SkillBuild
-  debug?: { id: string; buildId: string; skillVersionId?: number; input: string | DebugInput; conversationInput?: string; requestDocumentCount?: number; status: DebugStatus; output: string; origin?: 'mock' | 'backend'; runId?: string; versionRegistered?: boolean; isCurrentVersion?: boolean; registrationError?: string; monitorError?: string; documentError?: string; documents?: RealtimeDocument[]; artifact?: DebugArtifact; artifacts?: DebugArtifact[] }
+  debug?: { id: string; buildId: string; skillVersionId?: number; input: string | DebugInput; conversationInput?: string; requestDocumentCount?: number; status: DebugStatus; output: string; origin?: 'mock' | 'backend'; runId?: string; versionRegistered?: boolean; isCurrentVersion?: boolean; resultExpired?: boolean; registrationError?: string; monitorError?: string; documentError?: string; documents?: RealtimeDocument[]; artifact?: DebugArtifact; artifacts?: DebugArtifact[] }
   publication?: { origin: 'mock' | 'backend'; buildId: string; publishedAt: string; publisher: string }
 }
 export interface PublishReply {
