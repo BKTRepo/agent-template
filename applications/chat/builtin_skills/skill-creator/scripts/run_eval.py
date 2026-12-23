@@ -16,7 +16,7 @@ import uuid
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 
-from scripts.utils import parse_skill_md
+from scripts.utils import parse_skill_md, validate_skill_name
 
 
 def find_project_root() -> Path:
@@ -48,10 +48,14 @@ def run_single_query(
     stream events (content_block_start) rather than waiting for the
     full assistant message, which only arrives after tool execution.
     """
-    unique_id = uuid.uuid4().hex[:8]
+    validate_skill_name(skill_name)
+    unique_id = uuid.uuid4().hex
     clean_name = f"{skill_name}-skill-{unique_id}"
     project_commands_dir = Path(project_root) / ".claude" / "commands"
+    if not project_commands_dir.resolve().is_relative_to(Path(project_root).resolve()):
+        raise ValueError('Command directory escapes the project workspace')
     command_file = project_commands_dir / f"{clean_name}.md"
+    created = False
 
     try:
         project_commands_dir.mkdir(parents=True, exist_ok=True)
@@ -65,7 +69,9 @@ def run_single_query(
             f"# {skill_name}\n\n"
             f"This skill handles: {skill_description}\n"
         )
-        command_file.write_text(command_content)
+        with command_file.open('x', encoding='utf-8') as stream:
+            created = True
+            stream.write(command_content)
 
         cmd = [
             "claude",
@@ -177,7 +183,7 @@ def run_single_query(
 
         return triggered
     finally:
-        if command_file.exists():
+        if created and command_file.exists():
             command_file.unlink()
 
 

@@ -14,6 +14,8 @@ import fnmatch
 import json
 import sys
 import zipfile
+import os
+import tempfile
 from pathlib import Path
 try:
     from .quick_validate import validate_skill
@@ -65,14 +67,6 @@ def package_skill(skill_path, output_dir=None):
         print(f"❌ Error: Path is not a directory: {skill_path}")
         return None
 
-    # Packaging preserves original files even on validation failure. Importability
-    # is decided by the program-owned validator, never by this print message.
-    print("Validating skill...")
-    valid, message = validate_skill(skill_path)
-    print(message)
-    if not valid:
-        print("Format check failed; preserving the archive for inspection and correction.")
-
     # Determine output location
     skill_name = skill_path.name
     if output_dir:
@@ -84,10 +78,28 @@ def package_skill(skill_path, output_dir=None):
     skill_filename = output_path / f"{skill_name}.skill"
 
     # Create the .skill file (zip format)
+    temporary = None
     try:
-        with zipfile.ZipFile(skill_filename, 'w', zipfile.ZIP_DEFLATED) as zipf:
+        # Collect bounded regular files before opening the output, so output
+        # inside the source tree cannot recursively package itself.
+        members, total = [], 0
+        for file_path in skill_path.rglob('*'):
+            arcname = file_path.relative_to(skill_path.parent)
+            if file_path.is_symlink() or not file_path.is_file() or should_exclude(arcname):
+                continue
+            if file_path.resolve() in {skill_filename, skill_filename.with_suffix('.validation.json')}:
+                continue
+            if not file_path.resolve().is_relative_to(skill_path):
+                raise ValueError('Skill resource escapes its directory')
+            total += file_path.stat().st_size
+            if total > 50 * 1024 * 1024 or len(members) >= 1000:
+                raise ValueError('Skill resources exceed the packaging limit')
+            members.append((file_path, arcname))
+        with tempfile.NamedTemporaryFile(dir=output_path, prefix='.skill-', suffix='.tmp', delete=False) as stream:
+            temporary = Path(stream.name)
+        with zipfile.ZipFile(temporary, 'w', zipfile.ZIP_DEFLATED) as zipf:
             # Walk through the skill directory, excluding build artifacts
-            for file_path in skill_path.rglob('*'):
+            for file_path, arcname in members:
                 if file_path.is_symlink() or not file_path.is_file():
                     continue
                 arcname = file_path.relative_to(skill_path.parent)
@@ -96,6 +108,13 @@ def package_skill(skill_path, output_dir=None):
                     continue
                 zipf.write(file_path, arcname)
                 print(f"  Added: {arcname}")
+        # Validate the bytes being delivered, excluding prior outputs and the
+        # sidecar even when the user chooses the skill directory as output.
+        valid, message = validate_skill(temporary)
+        print(message)
+        if not valid:
+            print("Format check failed; preserving the archive for inspection and correction.")
+        os.replace(temporary, skill_filename)
 
         report = {"format_valid": valid, "errors": [] if valid else [message]}
         skill_filename.with_suffix('.validation.json').write_text(
@@ -106,6 +125,9 @@ def package_skill(skill_path, output_dir=None):
     except Exception as e:
         print(f"❌ Error creating .skill file: {e}")
         return None
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def main():

@@ -71,7 +71,7 @@ def describe_image(image_path: str) -> str:
         json=payload,
         headers=headers,
         timeout=httpx.Timeout(60.0),
-        verify=False,
+        verify=True,
     )
     resp.raise_for_status()
     data = resp.json()
@@ -100,7 +100,7 @@ def describe_table(table_data: List[List[str]], caption: str = "") -> str:
         json=payload,
         headers=headers,
         timeout=httpx.Timeout(30.0),
-        verify=False,
+        verify=True,
     )
     resp.raise_for_status()
     data = resp.json()

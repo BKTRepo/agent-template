@@ -4,6 +4,7 @@ from io import BytesIO
 from zipfile import BadZipFile, ZipFile
 
 from lxml import etree
+from common.archive_security import check_zip_members
 
 from applications.conversation.exceptions import ConversationBusinessError
 
@@ -13,7 +14,7 @@ MAX_EXPANDED_BYTES = 64 * 1024 * 1024
 def check_package(content: bytes):
     try:
         with ZipFile(BytesIO(content)) as archive:
-            members = archive.infolist()
+            members = check_zip_members(archive, MAX_EXPANDED_BYTES)
             if sum(member.file_size for member in members) > MAX_EXPANDED_BYTES:
                 raise ConversationBusinessError("Office 文件解压后超过在线处理上限")
             if len({member.filename for member in members}) != len(members):
@@ -31,6 +32,7 @@ def xml_bytes(root):
 
 
 def rewrite_package(content: bytes, replacements: dict[str, bytes], removed=()) -> bytes:
+    check_package(content)
     target = BytesIO()
     with ZipFile(BytesIO(content)) as source, ZipFile(target, "w") as output:
         output.comment = source.comment

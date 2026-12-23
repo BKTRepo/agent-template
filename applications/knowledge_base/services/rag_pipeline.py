@@ -310,7 +310,7 @@ class RagPipelineService:
         total_parts = 1
 
         # 创建文档ID（文件名+时间, 确保ID全局唯一）
-        job_id = "doc-" + hashlib.md5(f"{filename}|{time.time_ns()}".encode()).hexdigest()[:16]
+        job_id = "doc-" + hashlib.sha256(f"{filename}|{time.time_ns()}".encode()).hexdigest()[:16]
 
         # 源文件落盘: input/<job_id>/<filename>（大文件写盘移交线程池, 不阻塞事件循环）
         input_dir = Path(PROJECT_CONFIG.RAG_INPUT_DIR) / job_id

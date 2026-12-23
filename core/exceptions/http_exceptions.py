@@ -6,6 +6,8 @@ from fastapi.exceptions import RequestValidationError, ResponseValidationError
 from starlette.exceptions import HTTPException
 from tortoise.exceptions import DoesNotExist
 
+from enums import Code, Status
+
 from core.responses import (
     BaseResponse,
     ParameterResponse,
@@ -20,6 +22,17 @@ from core.responses import (
     GatewayTimeoutResponse,
     FailureResponse,
 )
+
+
+def _safe_error_response(http_status_code: int, code: Code, message: str) -> BaseResponse:
+    """Return a fixed JSON error without reflecting request paths or exception internals."""
+    return BaseResponse(
+        http_status_code=http_status_code,
+        code=code,
+        status=Status.FAILURE,
+        message=message,
+        headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "no-store"},
+    )
 
 
 # 当 FastAPI 在解析和验证请求数据时发现问题，会触发 RequestValidationError 异常
@@ -52,7 +65,8 @@ async def http_exception_handler(request: Request, exc: HTTPException) -> BaseRe
         )
 
     elif exc.status_code == status.HTTP_404_NOT_FOUND:
-        return NotFoundResponse(message=f"请求资源 {request.url.path} 不可访达")
+        # Unknown paths may contain scanner payloads. Never include the path or detail.
+        return _safe_error_response(status.HTTP_404_NOT_FOUND, Code.CODE404, "请求的资源不存在")
 
     elif exc.status_code == status.HTTP_405_METHOD_NOT_ALLOWED:
         return MethodNotAllowedResponse(message=f"请求方式 {request.method} 不被允许")
@@ -88,4 +102,5 @@ async def app_exception_handler(request: Request, exc: Exception) -> BaseRespons
     error_message = "服务器发生未知错误，请稍后重试"
     print(error_message)
     print(error_traceback)
-    return FailureResponse(message=error_message, data=f"{error_traceback}")
+    # Keep the traceback in server logs only, never in the client-visible JSON body.
+    return _safe_error_response(status.HTTP_500_INTERNAL_SERVER_ERROR, Code.CODE999, error_message)

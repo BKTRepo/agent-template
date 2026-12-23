@@ -45,7 +45,7 @@ async def _load_summary_index() -> Tuple[str, List[Dict[str, Any]]]:
 
     docs = await RagDocumentCrud().list_all()
     completed = [d for d in docs if d.status == "complete"]
-    fingerprint = hashlib.md5(
+    fingerprint = hashlib.sha256(
         "|".join(sorted(f"{d.job_id}:{d.updated_time}" for d in completed)).encode()
     ).hexdigest()
 

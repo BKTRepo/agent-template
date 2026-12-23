@@ -1,0 +1,11 @@
+{
+  "scope": "tracked Python source and submission additions",
+  "files_reviewed": 456,
+  "checks": [
+    "shell=True",
+    "HTTP verify=False",
+    "hashlib.md5/sha1"
+  ],
+  "remaining_matches": [],
+  "limits": "This is a narrow AST check, not a replacement for QAX dataflow rescanning or a claim that all vulnerabilities are eliminated."
+}

@@ -1,6 +1,7 @@
 """本机 8530：真实 Celery 模式 API，配合独立 Redis 6398。"""
 from examples.knowledge_queue_environment import ROOT, DB, MODELS
 from contextlib import asynccontextmanager
+import os
 from fastapi import FastAPI
 from tortoise import Tortoise
 from applications.wrq.agent.views import skills_router
@@ -17,7 +18,7 @@ async def lifespan(app):
     await Tortoise.init(db_url=f"sqlite://{DB.as_posix()}", modules={"models": MODELS})
     await Tortoise.generate_schemas(safe=True)
     await User.get_or_create(username="skill-dev", defaults={"alias": "队列验证用户", "email": "queue@example.com",
-        "password": get_password_hash("SkillLocal2026!"), "is_active": True, "is_superuser": False})
+        "password": get_password_hash(os.environ["LOCAL_DEMO_PASSWORD"]), "is_active": True, "is_superuser": False})
     try: yield
     finally: await Tortoise.close_connections()
 

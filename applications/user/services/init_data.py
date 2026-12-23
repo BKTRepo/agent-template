@@ -4,6 +4,7 @@ from typing import Dict, Any
 from applications.user.models.user_model import User
 from configure import LOGGER
 from services import get_password_hash
+from services.bootstrap_credentials import admin_credentials
 
 
 async def init_database_user():
@@ -13,12 +14,13 @@ async def init_database_user():
         LOGGER.info("[用户]数据已存在，跳过初始化")
         return
 
+    username, password = admin_credentials()
     user_data: Dict[str, Any] = {
-        "username": "admin",
-        "password": get_password_hash("123456"),
+        "username": username,
+        "password": get_password_hash(password),
         "alias": "系统管理员",
-        "email": "admin@test.com",
-        "phone": "18888888888",
+        "email": "",
+        "phone": "",
         "avatar": "",
         "is_active": True,
         "is_superuser": True,

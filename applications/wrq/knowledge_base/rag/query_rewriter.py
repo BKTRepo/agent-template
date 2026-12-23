@@ -287,7 +287,7 @@ _COREF_CACHE_MAX = 512
 def _coref_cache_key(query: str, history: List[Dict[str, str]]) -> str:
     fp = "|".join(f"{m.get('role', '')}:{(m.get('content') or '')[:_COREF_MSG_CHAR_LIMIT]}" for m in history)
     raw = f"{query}||{fp}"
-    return hashlib.md5(raw.encode()).hexdigest()[:16]
+    return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
 
 def _coref_cache_get(query: str, history: List[Dict[str, str]]) -> Optional[str]:
@@ -375,7 +375,7 @@ async def resolve_query_with_history(
 
 def _cache_key(query: str, doc_ids: FrozenSet[str]) -> str:
     raw = f"{query}|{','.join(sorted(doc_ids))}"
-    return hashlib.md5(raw.encode()).hexdigest()[:16]
+    return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
 
 def _cache_get(query: str, doc_ids: FrozenSet[str]) -> Optional[str]:

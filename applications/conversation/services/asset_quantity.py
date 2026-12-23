@@ -2,6 +2,7 @@
 from functools import lru_cache
 from io import BytesIO
 from zipfile import ZipFile
+from common.archive_security import check_zip_members
 
 from openpyxl import load_workbook
 
@@ -46,9 +47,12 @@ def _excel_quantity(path, revision):
         content = read_original(path)
     if suffix == '.xlsb':
         with ZipFile(BytesIO(content)) as archive:
+            check_zip_members(archive, MAX_EXPANDED_BYTES)
             if sum(item.file_size for item in archive.infolist()) > MAX_EXPANDED_BYTES:
                 raise ConversationBusinessError('工作簿解压后超过统计上限')
     if suffix in OPEN_XML_SUFFIXES:
+        with ZipFile(BytesIO(content)) as archive:
+            check_zip_members(archive, MAX_EXPANDED_BYTES)
         try:
             book, cases, _, _ = read_workbook(content)
             book.close()

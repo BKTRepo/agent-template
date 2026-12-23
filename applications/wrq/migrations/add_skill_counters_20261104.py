@@ -30,10 +30,6 @@ ADDITIONS = {
 async def connect_ssl():
     config = {**dotenv_values(ROOT / '.env'), **os.environ}
     context = ssl.create_default_context(cafile=config.get('DATABASE_SSL_CA') or None)
-    if not config.get('DATABASE_SSL_CA'):
-        # 与现有部署适配器一致：没有私有CA时只加密；仍强制检查实际SSL会话。
-        context.check_hostname = False
-        context.verify_mode = ssl.CERT_NONE
     return await asyncmy.connect(host=config['DATABASE_HOST'], port=int(config['DATABASE_PORT']),
         user=config['DATABASE_USERNAME'], password=config['DATABASE_PASSWORD'], db=config['DATABASE_NAME'],
         ssl=context, autocommit=True, cursor_cls=DictCursor, connect_timeout=15, read_timeout=30)

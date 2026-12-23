@@ -1,0 +1,38 @@
+{
+  "base_commit": "1da2c3b",
+  "branch": "codex/security-high-risk-20261222-170939",
+  "scanner_findings_registered": 113,
+  "regression": {
+    "passed": 301,
+    "skipped": 1,
+    "deselected": 2,
+    "subtests_passed": 158,
+    "excluded_tests": [
+      "ChatArtifactMountPermissionTests.test_group_can_read_a_private_shared_artifact_without_world_access",
+      "ChatArtifactMountPermissionTests.test_non_root_archive_ownership_is_not_changed"
+    ],
+    "exclusion_reason": "Windows does not expose os.geteuid/fchown/fchmod; Linux permission validation remains outstanding.",
+    "log": "output/security-submit-regression.log"
+  },
+  "checks": {
+    "changed_python_syntax": "passed",
+    "compose_yaml_parse": "passed",
+    "git_diff_check": "passed",
+    "focused_ast_files": 456,
+    "focused_ast_matches": 0
+  },
+  "qax_rescan": "not performed; no claim of 113 findings closed",
+  "compatibility_review": {
+    "normal_flows": "passed",
+    "driver_check": "actual asyncmy SSLContext retains CERT_REQUIRED and hostname verification; configuration deep copy passed",
+    "repeat_packaging": "validates delivered ZIP excluding previous output",
+    "ipv4_defaults": "preserved",
+    "transient_test_failure": "Existing 50ms clarification timing test timed out once under load; isolated rerun and final full run passed without changing production code or its assertions."
+  },
+  "submission_policy": {
+    "remote_branch": "zdhgj-znfw-uat-漏洞修复-backend",
+    "ordinary_uat_push": false,
+    "frontend_changes": false,
+    "deployment_or_database_changes": false
+  }
+}

@@ -503,7 +503,7 @@ def _rrf_merge(
             seen_ids.add(cid)
             deduped.append(c)
         else:
-            content_hash = hashlib.md5(
+            content_hash = hashlib.sha256(
                 c.get("content", "")[:200].encode()
             ).hexdigest()
             if content_hash not in seen_hashes:

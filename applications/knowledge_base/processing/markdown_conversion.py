@@ -5,6 +5,7 @@ import multiprocessing
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from zipfile import ZipFile, BadZipFile
+from common.archive_security import check_zip_members
 
 SUPPORTED_EXTENSIONS = {'.pdf', '.docx', '.xlsx', '.md', '.txt'}
 
@@ -24,6 +25,7 @@ def validate_document(data: bytes, filename: str) -> None:
     if suffix in {'.docx', '.xlsx'}:
         try:
             with ZipFile(io.BytesIO(data)) as archive:
+                check_zip_members(archive)
                 required = 'word/document.xml' if suffix == '.docx' else 'xl/workbook.xml'
                 if '[Content_Types].xml' not in archive.namelist() or required not in archive.namelist():
                     raise ValueError('Office 文件格式与后缀不匹配')

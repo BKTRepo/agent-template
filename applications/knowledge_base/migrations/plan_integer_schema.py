@@ -1,6 +1,7 @@
 """离线生成整数编号知识库/RAG建表方案；没有执行DDL的选项。"""
 import argparse
 import asyncio
+import secrets
 from pathlib import Path
 from tortoise import Tortoise, connections
 
@@ -9,7 +10,8 @@ async def plan():
     # 仅初始化模型元数据。端口为不可用占位值，从不连接或执行SQL。
     await Tortoise.init(config={
         'connections': {'default': {'engine': 'tortoise.backends.mysql', 'credentials': {
-            'host': '127.0.0.1', 'port': 1, 'user': 'plan_only', 'password': 'unused', 'database': 'plan_only'}}},
+            'host': 'localhost', 'port': 1, 'user': 'plan_only',
+            'password': secrets.token_urlsafe(32), 'database': 'plan_only'}}},
         'apps': {'models': {'models': ['applications.user.models.user_model',
             'applications.knowledge_base.models.knowledge_base_model',
             'applications.knowledge_base.models.rag_document_model',

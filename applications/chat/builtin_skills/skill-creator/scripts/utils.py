@@ -1,6 +1,13 @@
 """Shared utilities for skill-creator scripts."""
 
 from pathlib import Path
+import re
+
+
+def validate_skill_name(name):
+    if not isinstance(name, str) or not re.fullmatch(r'[a-z0-9]+(?:-[a-z0-9]+)*', name) or len(name) > 64:
+        raise ValueError('Skill name must be a lowercase hyphenated identifier of at most 64 characters')
+    return name
 
 
 
@@ -44,4 +51,4 @@ def parse_skill_md(skill_path: Path) -> tuple[str, str, str]:
                 description = value.strip('"').strip("'")
         i += 1
 
-    return name, description, content
+    return validate_skill_name(name), description, content

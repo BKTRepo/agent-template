@@ -30,8 +30,6 @@ async def connect():
     ctx=ssl.create_default_context()
     if cfg.DATABASE_SSL_CA:
         ctx.load_verify_locations(cafile=cfg.DATABASE_SSL_CA)
-    else:
-        ctx.check_hostname=False; ctx.verify_mode=ssl.CERT_NONE
     return await asyncmy.connect(host=cfg.DATABASE_HOST,port=int(cfg.DATABASE_PORT),
         user=cfg.DATABASE_USERNAME,password=cfg.DATABASE_PASSWORD,db=cfg.DATABASE_NAME,
         ssl=ctx,autocommit=True,cursor_cls=DictCursor,connect_timeout=15,read_timeout=30)

@@ -2,6 +2,8 @@
 import re
 import socket
 import subprocess
+import os
+import shlex
 from pathlib import Path
 
 
@@ -24,10 +26,15 @@ class ShellUtils:
         :param command: cmd命令
         :return: 命令输出结果
         """
-        output, errors = subprocess.Popen(command,
-                                          shell=True,
-                                          stdout=subprocess.PIPE,
-                                          stderr=subprocess.PIPE).communicate()
+        args = shlex.split(command, posix=os.name != 'nt') if isinstance(command, str) else list(command)
+        if not args or any(not isinstance(arg, str) or '\x00' in arg for arg in args):
+            raise ValueError('命令参数无效')
+        if os.name == 'nt':
+            args = [arg[1:-1] if len(arg) >= 2 and arg[0] == arg[-1] and arg[0] in {'"', "'"} else arg for arg in args]
+        if Path(args[0]).suffix.lower() in {'.bat', '.cmd'}:
+            raise ValueError('不允许通过通用命令工具执行批处理')
+        output = subprocess.run(args, shell=False, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, timeout=60, check=False).stdout
         try:
             output_message: str = output.decode("utf-8")
         except UnicodeDecodeError as e:
@@ -45,8 +52,7 @@ class ShellUtils:
         local_host_ip = None
         try:
             socket_object = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            socket_object.connect(('8.8.8.8', 80))
-            local_host_ip = socket_object.getsockname()[0]
+            local_host_ip = socket.gethostbyname(socket.gethostname())
         except Exception as e:
             raise RuntimeError(f"获取本机IP地址失败:{e}")
         finally:
@@ -63,17 +69,21 @@ class ShellUtils:
         :param app_name: 应用程序名称
         :return: 应用程序进程ID
         """
-        app_root = Path(app_root)
-        abs_path = app_root / app_name
+        app_root = Path(app_root).resolve()
+        if not app_name or Path(app_name).name != app_name or app_name.startswith('-'):
+            raise ValueError('应用程序名称无效')
+        abs_path = (app_root / app_name).resolve()
+        if not abs_path.is_relative_to(app_root) or abs_path.suffix.lower() in {'.bat', '.cmd'}:
+            raise ValueError('应用程序路径无效')
         if not abs_path.exists() or not abs_path.is_file():
             raise FileNotFoundError(f"应用程序启动失败，无法识别：{abs_path}")
 
         popend = subprocess.Popen(
-            args=app_name,
+            args=[str(abs_path)],
             cwd=app_root,
-            shell=True,
+            shell=False,
             start_new_session=True,
-            creationflags=subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS
+            creationflags=(subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS) if os.name == 'nt' else 0
         )
         if popend.stderr is not None and popend.returncode != 0:
             raise RuntimeError(f"应用程序启动失败，错误描述：{popend.stderr.read()}")
@@ -88,11 +98,18 @@ class ShellUtils:
         :param pid: 进程ID
         :return: 是否成功终止
         """
-        cmd: str = f"taskkill /f /im {app}" if app else f"taskkill /f /pid {pid}"
+        if app:
+            if not re.fullmatch(r'[A-Za-z0-9_. -]+\.exe', app) or app.startswith('-'):
+                raise ValueError('进程名称无效')
+            cmd = ['taskkill', '/f', '/im', app]
+        elif pid is not None and str(pid).isdigit() and int(pid) > 0:
+            cmd = ['taskkill', '/f', '/pid', str(int(pid))]
+        else:
+            raise ValueError('进程编号无效')
 
         popend: subprocess.Popen = subprocess.Popen(
             args=cmd,
-            shell=True,
+            shell=False,
             text=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE
@@ -128,8 +145,11 @@ class ShellUtils:
         :param port: 端口号
         :return: 进程信息
         """
-        command = f"netstat -ano | findstr :{port}"
-        output = ShellUtils.execute_command(command)
+        if isinstance(port, bool) or not str(port).isdigit() or not 1 <= int(port) <= 65535:
+            raise ValueError('端口号无效')
+        listing = ShellUtils.execute_command(['netstat', '-ano'])
+        output = '\n'.join(line for line in listing.splitlines()
+                           if any(address.rsplit(':', 1)[-1] == str(int(port)) for address in line.split()[1:3]))
         if not output:
             raise RuntimeError(f"未找到使用端口 {port} 的进程")
         return output

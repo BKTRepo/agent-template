@@ -3,6 +3,7 @@
 from hashlib import sha256
 from io import BytesIO
 from zipfile import ZipFile
+from common.archive_security import check_zip_members
 
 from applications.conversation.exceptions import ConversationBusinessError, TestCaseWorkbookFormatError
 from openpyxl import Workbook, load_workbook
@@ -152,9 +153,10 @@ def read_workbook(content: bytes, *, standard_only=False):
     book = None
     try:
         with ZipFile(BytesIO(content)) as archive:
+            check_zip_members(archive, MAX_EXPANDED_BYTES)
             if sum(entry.file_size for entry in archive.infolist()) > MAX_EXPANDED_BYTES:
                 raise ConversationBusinessError("工作簿解压后超过处理上限")
-        book = load_workbook(BytesIO(content))
+        book = load_workbook(BytesIO(content), keep_links=False)
         if standard_only:
             return _read_flat(book, standard_only=True)
         if (CASE_SHEET not in book.sheetnames or STEP_SHEET not in book.sheetnames or

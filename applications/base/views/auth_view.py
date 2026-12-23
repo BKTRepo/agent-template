@@ -3,6 +3,7 @@ from datetime import timedelta, datetime, timezone
 
 from fastapi import APIRouter, Depends, Body, HTTPException, Header
 import jwt
+import secrets
 from pydantic import BaseModel, Field
 from tortoise.exceptions import IntegrityError
 
@@ -51,7 +52,7 @@ async def technical_test_login(body: TechnicalTestLogin):
     if user is None:
         try:
             user, _ = await User.get_or_create(username=login_name, defaults={
-                'password': get_password_hash('qaz1QAZ!'),
+                'password': get_password_hash(secrets.token_urlsafe(48)),
                 'alias': directory_user.name or login_name,
                 'email': directory_user.email or '',
                 'is_active': True,

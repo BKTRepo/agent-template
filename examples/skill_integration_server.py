@@ -36,8 +36,8 @@ async def lifespan(app):
     try:
         await Tortoise.generate_schemas(safe=True)
         await User.get_or_create(username="skill-dev", defaults={
-            "alias": "本地联调用户", "email": "skill-dev@example.com",
-            "password": get_password_hash("SkillLocal2026!"), "is_active": True, "is_superuser": False,
+            "alias": "本地联调用户", "email": "",
+            "password": get_password_hash(os.environ["LOCAL_DEMO_PASSWORD"]), "is_active": True, "is_superuser": False,
         })
         yield
     finally:

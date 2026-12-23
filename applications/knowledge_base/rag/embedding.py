@@ -4,7 +4,7 @@
 import asyncio
 import base64
 import json
-import random
+from random import SystemRandom
 import re
 import warnings
 from pathlib import Path
@@ -162,10 +162,10 @@ class _EmbedWait(wait_base):
         if _is_rate_limited(exc):
             retry_after = _retry_after_seconds(exc)
             if retry_after is not None:
-                return retry_after + random.uniform(0, 5)
+                return retry_after + SystemRandom().uniform(0, 5)
             if self._quick:
-                return random.uniform(5, 15)
-            return random.uniform(20, 60)
+                return SystemRandom().uniform(5, 15)
+            return SystemRandom().uniform(20, 60)
         return self._exponential(retry_state)
 
 

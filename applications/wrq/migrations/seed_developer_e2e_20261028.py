@@ -152,7 +152,7 @@ async def seed(cur, journal):
              now if status in ("ONLINE", "OFFLINE") else None,
              now if status == "OFFLINE" else None, now, now],
         )
-        build_id = hashlib.md5((sid + "-build").encode()).hexdigest() if sid in RUNS else None
+        build_id = hashlib.sha256((sid + "-build").encode()).hexdigest()[:32] if sid in RUNS else None
         manifest_hash = hashlib.sha256((sid + "-manifest").encode()).hexdigest() if build_id else None
         await cur.execute(
             "INSERT INTO keenrobot_skill_versions (skill_id,version,revision,build_id,package_storage_key,manifest_hash,create_user_login_name,update_user_login_name,created_time,updated_time) "

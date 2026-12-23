@@ -168,6 +168,8 @@ def read_archive(data):
         if len(archive.infolist()) > 1000:
             raise ValueError('技能包文件过多')
         for info in archive.infolist():
+            if info.orig_filename != info.filename:
+                raise ValueError('技能包包含截断的文件路径')
             name = safe_relative_path(info.filename.rstrip('/'))
             if info.is_dir():
                 continue
@@ -192,10 +194,12 @@ def read_archive(data):
 
 
 def read_directory(directory):
+    if Path(directory).is_symlink():
+        raise ValueError('技能目录不能为符号链接')
     directory = Path(directory).resolve()
     files = {}
     for path in directory.rglob('*'):
-        if path.is_symlink():
+        if path.is_symlink() or not path.resolve().is_relative_to(directory):
             raise ValueError('技能包包含符号链接')
         if path.is_file():
             if path.stat().st_size > MAX_BYTES or len(files) >= 1000:

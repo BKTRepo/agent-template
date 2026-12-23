@@ -52,7 +52,7 @@ _CACHE_MAX = 512
 _DECOMPOSE_TIMEOUT_S = 15.0
 
 def _cache_key(query: str) -> str:
-    return hashlib.md5(query.encode("utf-8")).hexdigest()[:16]
+    return hashlib.sha256(query.encode("utf-8")).hexdigest()[:16]
 
 def _cache_get(query: str) -> Optional[DecomposeResult]:
     key = _cache_key(query)

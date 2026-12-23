@@ -51,9 +51,6 @@ async def _read_mysql(logins):
     tls = None
     if cfg.USER_DEPARTMENT_DB_SSL_ENABLED:
         tls = ssl.create_default_context(cafile=cfg.USER_DEPARTMENT_DB_SSL_CA or None)
-        if not cfg.USER_DEPARTMENT_DB_SSL_CA:
-            tls.check_hostname = False
-            tls.verify_mode = ssl.CERT_NONE
     connection = await asyncmy.connect(host=cfg.USER_DEPARTMENT_DB_HOST, port=cfg.USER_DEPARTMENT_DB_PORT,
         user=cfg.USER_DEPARTMENT_DB_USERNAME, password=cfg.USER_DEPARTMENT_DB_PASSWORD,
         db=cfg.USER_DEPARTMENT_DB_NAME, charset='utf8mb4', ssl=tls, autocommit=True,

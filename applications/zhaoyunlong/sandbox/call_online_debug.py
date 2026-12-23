@@ -10,6 +10,7 @@ import sys
 import time
 import uuid
 from pathlib import Path
+import re
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -221,12 +222,19 @@ def _download_documents(
         raise ValueError("任务完成响应缺少 documents")
 
     output_paths: list[Path] = []
+    if not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', run_id):
+        raise ValueError('任务编号格式无效')
+    root = output_dir.expanduser().resolve()
     for document in documents:
         if not isinstance(document, dict):
             raise ValueError("任务完成响应中的 documents 格式不正确")
         download_url = _require_string(document, "download_url", "任务完成响应")
+        if not download_url.startswith('/') or download_url.startswith('//') or '\\' in download_url:
+            raise ValueError('下载地址必须为平台内相对地址')
         filename = document.get("filename")
-        safe_filename = Path(filename).name if isinstance(filename, str) and filename else "调试结果文件"
+        safe_filename = Path(filename.replace('\\', '/')).name if isinstance(filename, str) and filename else "调试结果文件"
+        if safe_filename in {'', '.', '..'} or ':' in safe_filename or '\x00' in safe_filename:
+            raise ValueError('结果文件名无效')
         request = Request(url=f"{base_url}{download_url}", headers={"token": token}, method="GET")
         with urlopen(request, timeout=30) as response:
             content_type = response.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
@@ -237,7 +245,9 @@ def _download_documents(
             detail = content.decode("utf-8", errors="replace")
             raise ValueError(f"下载接口未返回结果文件（Content-Type: {content_type}）：{detail}")
 
-        target = output_dir.expanduser().resolve() / f"{run_id}_{safe_filename}"
+        target = root / f"{run_id}_{safe_filename}"
+        if target.is_symlink() or target.resolve().parent != root:
+            raise ValueError('结果文件路径越界')
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(content)
         output_paths.append(target)

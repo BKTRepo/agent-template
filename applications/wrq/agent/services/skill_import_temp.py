@@ -19,7 +19,7 @@ class ImportTempStore:
         self.root = Path(root).resolve()
 
     def path(self, identifier):
-        if len(identifier) != 32 or any(char not in '0123456789abcdef' for char in identifier):
+        if not isinstance(identifier, str) or len(identifier) != 32 or any(char not in '0123456789abcdef' for char in identifier):
             raise DeveloperError('导入编号无效')
         path = self.root / identifier
         if path.is_symlink() or path.resolve().parent != self.root:

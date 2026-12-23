@@ -161,7 +161,7 @@ async def logging_middleware(request: Request, call_next):
             request_header["referer"] = unquote(request_header["referer"])
         except:
             pass
-    request_client: str = request.client.host if request.client else "127.0.0.1"
+    request_client: str = request.client.host if request.client else "unknown"
     request_tags: str = ROUTER_TAGS.get(request_router or "未定义", "未定义")
     request_summary: str = ROUTER_SUMMARY.get(request_router or "未定义", "未定义")
     request_body: bytes = request_body if is_upload else original_request_body.decode("utf-8", errors="ignore")

@@ -32,7 +32,7 @@ class CellEdit(BaseModel):
 def _load(content):
     check_package(content)
     try:
-        return load_workbook(BytesIO(content), data_only=False, rich_text=True)
+        return load_workbook(BytesIO(content), data_only=False, rich_text=True, keep_links=False)
     except Exception as exc:
         raise ConversationBusinessError("XLSX 无法读取") from exc
 

@@ -916,7 +916,7 @@ def get_collection_fingerprint() -> str:
             )
         ids = sorted(_normalize_primary_key(r.get("id")) for r in results)
         max_created = max((int(r.get("created_at") or 0) for r in results), default=0)
-        return hashlib.md5(f"{max_created}|{'|'.join(ids)}".encode()).hexdigest()
+        return hashlib.sha256(f"{max_created}|{'|'.join(ids)}".encode()).hexdigest()
     except Exception as e:
         LOGGER.error(f"Milvus 计算集合指纹失败: {e}")
         return ""
