@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import re
 import uuid
-from contextlib import AsyncExitStack
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -13,29 +12,12 @@ from typing import Any
 from applications.zhaoyunlong.models.online_debug_run_model import OnlineDebugRun as OnlineDebugRunModel
 from configure import LOGGER
 from services.generation_errors import public_debug_error
-from services.model_gateway import initial_model_fields, model_environment
 from services.sandbox_agents import safe_error_text
 
 from .debug_retry import DebugRetries
 from .online_debug_service import (
     DEFAULT_RESULT_RETENTION_SECONDS, MAX_DEBUG_ERROR_CHARS, OnlineDebugError, OnlineDebugService,
 )
-
-
-def _retry_pool(samples, failed, previous):
-    """同一健康等级内优先选择本任务还没失败的链路和模型，不改变全局健康状态。"""
-    from applications.chat.services.model_health import eligible
-    fresh = [s for s in samples if s['status'] == 'healthy' and not s['stale']]
-    pool = fresh or [s for s in samples if eligible(s)]
-    preferred = []
-    for sample in pool:
-        try:
-            fields = initial_model_fields(model_environment(sample['model'], for_probe=True))
-        except RuntimeError:
-            continue
-        if (fields['model_route'], fields['actual_model']) not in failed:
-            preferred.append(sample)
-    return preferred or [s for s in pool if s['model'] != previous] or pool
 
 
 class OnlineDebugRunNotFoundError(OnlineDebugError):
@@ -80,27 +62,14 @@ class OnlineDebugRunService:
     @staticmethod
     async def _run_sandbox(sandbox, record_id, run_id, payload, owner_id, model_id, order, retries):
         """容器通过 stdout 请求重新选模，健康查询、负载占位和落库都在主事件循环执行。"""
-        from applications.chat.services.model_health import direct_order, health, model_load, select_model
+        from applications.chat.services.model_health import ModelReservation
         loop = asyncio.get_running_loop()
         updates = asyncio.Queue()
         reservation = f'debug:{run_id}'
-        loads = AsyncExitStack()
-        current = model_id
-
-        async def reselect(failed):
-            nonlocal current
-            samples = await health()
-            preferred = await asyncio.to_thread(_retry_pool, samples, failed, current)
-            await loads.aclose()
-            selected = await select_model(samples=preferred, reservation=reservation)
-            if selected is None:
-                return None
-            await loads.enter_async_context(model_load.track(selected, reservation))
-            current = selected
-            return await asyncio.to_thread(sandbox._model_environment, selected, direct_order=direct_order(samples))
+        loads = ModelReservation(model_id, reservation)
 
         def refresh_routes(failed):
-            future = asyncio.run_coroutine_threadsafe(reselect(failed), loop)
+            future = asyncio.run_coroutine_threadsafe(loads.reselect(failed, sandbox._model_environment), loop)
             try:
                 return future.result(timeout=8)
             except TimeoutError:
@@ -118,7 +87,6 @@ class OnlineDebugRunService:
                     LOGGER.warning('调试模型链路记录失败: run_id={}, type={}', run_id, type(exc).__name__)
 
         async with loads:
-            await loads.enter_async_context(model_load.track(model_id, reservation))
             await OnlineDebugRunModel.filter(id=record_id, model__isnull=True).update(model=model_id)
             writer = asyncio.create_task(persist())
             try:

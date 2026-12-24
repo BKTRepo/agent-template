@@ -35,7 +35,8 @@ def public_debug_error(detail: str | None) -> str:
 
 def public_chat_error(detail: str | None) -> str:
     # 故障转移原因描述的是上一条链路，不能覆盖本轮最终错误。
-    text = re.split(r'；(?:CCR 切换直连|直连切换 CCR|切换模型)原因：', detail or '', maxsplit=1)[0].lower()
+    text = re.split(r'；(?:CCR 切换直连|直连切换 CCR|切换模型)原因：', detail or '', maxsplit=1)[0]
+    text = text.split('；重试记录：', 1)[0].lower()
     if '等待澄清回答超时' in text:
         return '等待澄清回答超时，请重新发起任务。'
     if '超过任务执行时限' in text:

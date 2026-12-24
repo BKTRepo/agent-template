@@ -11,7 +11,7 @@ from pathlib import Path
 from filelock import FileLock
 import portalocker
 
-from applications.chat.models.chat_model import ChatConversation, ChatFeedback, ChatMessage
+from applications.chat.models.chat_model import ChatCleanup, ChatConversation, ChatFeedback, ChatMessage
 from configure import LOGGER, PROJECT_CONFIG
 
 
@@ -48,7 +48,14 @@ class HistoryFileStore:
             if not path.is_file():
                 raise FileNotFoundError('会话不存在')
             with path.open(encoding='utf-8') as stream:
-                return [json.loads(line) for line in stream if line.strip()]
+                events = [json.loads(line) for line in stream if line.strip()]
+        if not events or any(not isinstance(event, dict) for event in events) or events[0].get('type') != 'created':
+            raise ValueError('会话文件缺少索引或事件格式错误')
+        meta = events[0].get('data')
+        if (not isinstance(meta, dict) or meta.get('conversation_id') != conversation_id
+                or meta.get('user_id') != int(user_id)):
+            raise ValueError('会话文件归属与索引不匹配')
+        return events
 
     def append_many(self, user_id, conversation_id, events):
         """在同一把文件锁下写入一批消息事件。"""
@@ -70,9 +77,13 @@ class HistoryFileStore:
 
     def message_contents(self, user_id, conversation_id, generation):
         """读取当前代次的最后一次正文；消息状态由索引层校验。"""
+        return self.contents_from_events(self.read(user_id, conversation_id), generation)
+
+    @staticmethod
+    def contents_from_events(events, generation):
         contents = {}
         current_generation = None
-        for entry in self.read(user_id, conversation_id):
+        for entry in events:
             if entry.get('type') == 'created':
                 current_generation = entry.get('data', {}).get('generation')
             if entry.get('type') == 'message' and current_generation == generation:
@@ -106,11 +117,11 @@ class HistoryFileStore:
     def delete(self, user_id, conversation_id):
         path = self._path(user_id, conversation_id)
         if not path.parent.is_dir():
-            raise FileNotFoundError('会话不存在')
-        with FileLock(str(path) + '.lock'):
-            if not path.is_file():
-                raise FileNotFoundError('会话不存在')
-            path.unlink()
+            return
+        # 和同步、追加保持相同的加锁顺序。删除接口和清理任务可以重复执行。
+        with portalocker.Lock(str(path) + '.projection.lock', mode='a', timeout=30):
+            with FileLock(str(path) + '.lock'):
+                path.unlink(missing_ok=True)
 
     def list_ids(self, user_id):
         uid = str(user_id)
@@ -134,15 +145,27 @@ def _json_value(value):
 _async_locks = weakref.WeakValueDictionary()
 
 
+async def delete_history_for_cleanup(cleanup: ChatCleanup):
+    """仅处理已提交的删除请求。清空会话也创建清理任务，但仍需保留新代次文件。"""
+    deleted = await ChatConversation.get_or_none(
+        id=cleanup.conversation_id, state=1, generation=cleanup.generation + 1)
+    if deleted is not None:
+        await asyncio.to_thread(history_store().delete, deleted.user_id, deleted.id)
+
+
 async def sync_history(user_id, conversation_id, *, create=False):
     # 先读数据库，再持有文件锁；否则消息事务持有数据库锁时会与文件投影互相等待。
     conversation = await ChatConversation.get_or_none(id=conversation_id, user_id=user_id)
-    rows, feedback = [], []
-    if conversation and not conversation.state:
-        rows = await ChatMessage.filter(conversation_id=conversation_id,
-            generation=conversation.generation).order_by('id').values('id', 'role', 'unread', 'created_time')
-        feedback = await ChatFeedback.filter(message_id__in=[row['id'] for row in rows]).values(
-            'message_id', 'rating', 'reason', 'created_time', 'updated_time')
+    if conversation is None:
+        LOGGER.warning('会话索引未匹配，跳过同步并保留历史文件: user_id={}, conversation_id={}',
+                       user_id, conversation_id)
+        return False
+    if conversation.state:
+        return False
+    rows = await ChatMessage.filter(conversation_id=conversation_id,
+        generation=conversation.generation).order_by('id').values('id', 'role', 'unread', 'created_time')
+    feedback = await ChatFeedback.filter(message_id__in=[row['id'] for row in rows]).values(
+        'message_id', 'rating', 'reason', 'created_time', 'updated_time')
     key = (int(user_id), conversation_id)
     lock = _async_locks.setdefault(key, asyncio.Lock())
     async with lock:
@@ -160,10 +183,6 @@ async def _sync_history_locked(user_id, conversation_id, conversation, rows, fee
     lock = portalocker.Lock(str(path) + '.projection.lock', mode='a', timeout=30)
     await asyncio.to_thread(lock.acquire)
     try:
-        if not conversation or conversation.state:
-            if path.is_file():
-                await asyncio.to_thread(store.delete, user_id, conversation_id)
-            return False
         if not create and not path.is_file():
             return False
         previous = await asyncio.to_thread(store.read, user_id, conversation_id) if path.is_file() else []

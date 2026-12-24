@@ -28,7 +28,7 @@ def _values():
 
 
 def _route_priority(default):
-    # 每次构建任务环境时读取一次，已启动的沙箱继续使用自己的环境快照。
+    # 新任务和自动重选时读取，单轮请求内的故障转移沿用本轮配置。
     try:
         override = _ROUTE_FILE.read_text(encoding='utf-8-sig').strip()
         if override:
@@ -178,6 +178,11 @@ def default_model():
     return next((row['id'] for row in rows if row['id'] == preferred), rows[0]['id'])
 
 
+def vision_model_ids(value=None):
+    value = value or _values()
+    return {entry.strip() for entry in value('CHAT_VISION_MODEL_IDS').split(',') if entry.strip()}
+
+
 def model_environment(model, *, for_probe=False, direct_order=None):
     value = _values()
     priority = _route_priority(value('CHAT_MODEL_ROUTE_PRIORITY'))
@@ -195,7 +200,7 @@ def model_environment(model, *, for_probe=False, direct_order=None):
         if name not in result and value(legacy):
             result[name] = value(legacy)
 
-    vision_ids = {entry.strip() for entry in value('CHAT_VISION_MODEL_IDS').split(',')}
+    vision_ids = vision_model_ids(value)
     use_vision = model in vision_ids
     if use_vision:
         result['AGENT_USE_VISION'] = 'true'

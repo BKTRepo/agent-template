@@ -138,12 +138,32 @@ async def main():
 
 
 async def run_conversation(client, router, request, *, work_dir=Path('/work')):
-    from keenrobot_sandbox_agents import model_session
+    from keenrobot_sandbox_agents import RetryingModel, safe_error_text
+    if __package__:
+        from applications.zhaoyunlong.services.debug_retry import DebugRetries
+    else:
+        from keenrobot_debug_retry import DebugRetries
 
     def report_fallback(route, model, reason):
         emit({'type': 'model_fallback', 'route': route, 'model': model, 'reason': reason})
 
-    async with model_session(request['model'], primary_client=client, on_fallback=report_fallback) as model:
+    def report_retry(number, reason):
+        emit({'type': 'model_retry', 'number': number, 'reason': safe_error_text(reason, limit=300),
+              'rollback': model.stream_chars})
+
+    async def refresh_routes(number, failed):
+        call_id = uuid.uuid4().hex
+        future = router.expect(call_id)
+        emit({'type': 'model_reselect', 'call_id': call_id, 'number': number, 'failed': failed})
+        reply = await router.receive(call_id, future, timeout=15)
+        return reply['plan']
+
+    retries = DebugRetries(request.get('retries_used', 0), report_retry)
+    async with RetryingModel(
+        request['model'], retries, primary_client=client, auto=request.get('auto_model') is True,
+        refresh_routes=refresh_routes, on_fallback=report_fallback,
+        on_delta=lambda text: emit({'type': 'delta', 'text': text}),
+    ) as model:
         await _run_conversation(model, router, request, work_dir)
 
 
@@ -235,7 +255,7 @@ async def _run_conversation(model, router, request, work_dir):
         try:
             result = await Runner.run(summarizer, '已有摘要：\n' + summary + '\n新增对话：\n' +
                                       json.dumps(batch, ensure_ascii=False), max_turns=1)
-        except (APIError, HTTPError, AgentsException) as exc:
+        except (APIError, HTTPError, AgentsException, RuntimeError) as exc:
             raise RuntimeError(f'会话摘要调用失败：{error_detail(exc)}') from None
         summary = result.final_output
         if not isinstance(summary, str) or not summary.strip():
@@ -295,23 +315,14 @@ async def _run_conversation(model, router, request, work_dir):
         nonlocal history
         result = Runner.run_streamed(agent, [*history, {'role': 'user', 'content': turn_prompt}],
                                      max_turns=max_turns)
-        text_chars = 0
-        tool_seen = False
 
         def progress():
-            return f'本轮已收到正文 {text_chars} 字符，工具调用={"已出现" if tool_seen else "未出现"}'
+            return f'本轮已收到正文 {model.text_chars} 字符，工具调用={"已出现" if model.tool_seen else "未出现"}'
 
         try:
-            async for event in result.stream_events():
-                if event.type != 'raw_response_event':
-                    continue
-                data = event.data
-                if data.type == 'response.output_text.delta' and data.delta:
-                    text_chars += len(data.delta)
-                    emit({'type': 'delta', 'text': data.delta})
-                elif data.type == 'response.output_item.added' and data.item.type == 'function_call':
-                    tool_seen = True
-        except (APIError, HTTPError, AgentsException) as exc:
+            async for _ in result.stream_events():
+                pass
+        except Exception as exc:
             raise RuntimeError(f'{stage}失败（{progress()}）：{error_detail(exc)}') from None
         if not isinstance(result.final_output, str) or not result.final_output.strip():
             raise RuntimeError(f'{stage}的流式调用结束后没有返回有效的最终文本（{progress()}）')

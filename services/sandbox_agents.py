@@ -212,6 +212,183 @@ async def model_session(model, *, config=None, primary_client=None, on_fallback=
         yield router
 
 
+class CheckedStream:
+    """SDK 会把正常 EOF 合成为 completed，先在原始分片层检查模型结束标记。"""
+
+    def __init__(self, stream):
+        self.stream = stream
+
+    def __getattr__(self, name):
+        return getattr(self.stream, name)
+
+    async def __aiter__(self):
+        finish = None
+        async for chunk in self.stream:
+            if chunk.choices and chunk.choices[0].finish_reason:
+                finish = chunk.choices[0].finish_reason
+            yield chunk
+        _validate_finish(finish)
+
+
+def _validate_finish(finish):
+    if finish == 'length':
+        raise RuntimeError('模型输出 token 数超限，响应被截断')
+    if finish not in ('stop', 'tool_calls', 'function_call'):
+        raise RuntimeError(f'模型响应未正常结束，finish_reason={finish}')
+
+
+def validate_model_output(output):
+    """在 SDK 派发工具和写入对话历史前拦截残缺参数，不记录参数原文。"""
+    def reject_nonfinite(_):
+        raise ValueError
+
+    valid = False
+    for item in output:
+        if item.type == 'function_call':
+            if not item.name or not item.call_id:
+                raise RuntimeError('模型响应缺少工具调用名称或标识')
+            try:
+                args = json.loads(item.arguments, parse_constant=reject_nonfinite)
+                if not isinstance(args, dict):
+                    raise ValueError
+                valid = True
+            except (TypeError, ValueError, RecursionError):
+                name = item.name if re.fullmatch(r'[a-zA-Z0-9_-]{1,64}', item.name) else 'unknown'
+                raise RuntimeError(f'Invalid JSON input for tool {name}：工具参数不是有效的 JSON 对象') from None
+        elif item.type == 'message' and any(getattr(part, 'text', '').strip() for part in item.content):
+            valid = True
+    if not valid:
+        raise RuntimeError('模型响应为空或流式输出未完成')
+
+
+def reorder_candidates(config, candidates, failed):
+    """本任务内先试没失败过的链路和模型，同组保留平台的顺序。"""
+    ranked = sorted(candidates, key=lambda pair: failed.get(pair, 0))
+    if not ranked:
+        return config
+    return {**config, 'CHAT_MODEL_ROUTE_PRIORITY': ranked[0][0],
+            'AGENT_FALLBACK_MODELS': json.dumps([name for route, name in ranked if route == 'direct'])}
+
+
+class CheckedCompletions(OpenAIChatCompletionsModel):
+    async def _fetch_response(self, *args, **kwargs):
+        response = await super()._fetch_response(*args, **kwargs)
+        if isinstance(response, tuple):
+            meta, stream = response
+            return meta, CheckedStream(stream)
+        _validate_finish(response.choices[0].finish_reason if response.choices else None)
+        return response
+
+
+class RetryingModel(Model):
+    """在 SDK 派发工具之前验证整轮响应。只重发当前请求，整个任务共享重试次数。"""
+
+    def __init__(self, model, retries, *, primary_client=None, refresh_routes=None, auto=True,
+                 on_fallback=None, on_attempt_failure=None, on_delta=None):
+        self.config = dict(os.environ, OPENAI_MODEL=model)
+        self.retries = retries
+        self.primary_client = primary_client
+        self.refresh_routes = refresh_routes
+        self.auto = auto
+        self.on_fallback = on_fallback
+        self.on_attempt_failure = on_attempt_failure
+        self.on_delta = on_delta
+        self.failed = {}
+        self.sessions = AsyncExitStack()
+        self.current = None
+        self.text_chars = 0
+        self.stream_chars = 0
+        self.tool_seen = False
+
+    async def __aenter__(self):
+        await self._open(self.config)
+        return self
+
+    async def __aexit__(self, *exc):
+        await self.sessions.aclose()
+
+    def _record_failure(self, link, name, duration, error):
+        self.failed[link, name] = self.retries.used + 1
+        if self.on_attempt_failure:
+            self.on_attempt_failure(link, name, duration, error)
+
+    async def _open(self, settings):
+        self.current = await self.sessions.enter_async_context(model_session(
+            settings['OPENAI_MODEL'], config=settings, primary_client=self.primary_client,
+            on_attempt_failure=self._record_failure, on_fallback=self.on_fallback,
+            model_factory=CheckedCompletions))
+
+    async def retry(self, reason):
+        previous = (self.current.route, self.current.active_model_name)
+        self.failed[previous] = self.retries.used + 1
+        while await self.retries.wait(reason):
+            self.text_chars -= self.stream_chars
+            self.stream_chars = 0
+            settings = self.config
+            if self.auto:
+                plan = await self.refresh_routes(self.retries.used, list(self.failed)) if self.refresh_routes else {}
+                if plan.get('unavailable'):
+                    reason = '当前没有可用的健康模型'
+                    if self.retries.exhausted:
+                        raise RuntimeError(reason)
+                    continue
+                if plan:
+                    # 重选不允许从消息中覆盖密钥、连接地址或启用未配置的链路。
+                    settings['OPENAI_MODEL'] = plan['OPENAI_MODEL']
+                    settings['CHAT_MODEL_ROUTE_PRIORITY'] = plan['CHAT_MODEL_ROUTE_PRIORITY']
+                    if any(settings.get(k) for k in ('AGENT_FALLBACK_BASE_URL', 'AGENT_FALLBACK_MODELS',
+                                                     'AGENT_FALLBACK_MODEL')):
+                        settings['AGENT_FALLBACK_MODELS'] = plan['AGENT_FALLBACK_MODELS']
+                        settings.pop('AGENT_FALLBACK_MODEL', None)
+                candidates = model_candidates(settings['OPENAI_MODEL'], settings,
+                                              has_ccr_client=self.primary_client is not None)
+                settings = reorder_candidates(settings, candidates, self.failed)
+            await self.sessions.aclose()
+            await self._open(settings)
+            selected = (self.current.route, self.current.active_model_name)
+            if self.on_fallback and selected != previous:
+                self.on_fallback(*selected, f'第 {self.retries.used} 次重试重新选模')
+            return True
+        return False
+
+    async def get_response(self, *args, **kwargs):
+        while True:
+            try:
+                response = await self.current.get_response(*args, **kwargs)
+                validate_model_output(response.output)
+                return response
+            except Exception as exc:
+                if not await self.retry(error_detail(exc)):
+                    raise
+
+    async def stream_response(self, *args, **kwargs):
+        while True:
+            self.stream_chars = 0
+            try:
+                completed = None
+                async with aclosing(self.current.stream_response(*args, **kwargs)) as stream:
+                    async for event in stream:
+                        if event.type == 'response.output_text.delta' and event.delta:
+                            self.text_chars += len(event.delta)
+                            self.stream_chars += len(event.delta)
+                            if self.on_delta:
+                                self.on_delta(event.delta)
+                        elif event.type == 'response.output_item.added' and event.item.type == 'function_call':
+                            self.tool_seen = True
+                        elif event.type == 'response.completed':
+                            completed = event
+                if completed is None:
+                    raise RuntimeError('模型流式响应中断')
+                validate_model_output(completed.response.output)
+                break
+            except Exception as exc:
+                if not await self.retry(error_detail(exc)):
+                    raise
+        # 正文通过 on_delta 实时展示，只有验证完整的调用才能进入 Runner 的历史。
+        self.stream_chars = 0
+        yield completed
+
+
 async def routed_completion(config, *, read_timeout, on_attempt_failure=None, **params):
     """单次结构化请求复用沙箱路由，保留原始 finish_reason，不启动 Agent。"""
     async with _routed_clients(config['OPENAI_MODEL'], config, None, None, on_attempt_failure, read_timeout) as (router, clients):

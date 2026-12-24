@@ -101,6 +101,8 @@ class ChatFailureDetailsTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(hint, public_debug_error(cause))
         self.assertEqual(public_chat_error('附件已失效，请重新上传'), '附件已失效，请重新上传。')
         self.assertIn('澄清', public_chat_error('等待澄清回答超时，请重新发起任务'))
+        self.assertEqual(public_chat_error('模型响应 JSON 无效；重试记录：#1 HTTP 429；#2 ReadTimeout'),
+                         '大模型响应失败，请重试。')
 
     async def test_history_hides_long_unknown_and_missing_causes(self):
         updated = '模型运行失败：' + '具体诊断信息；' * 100

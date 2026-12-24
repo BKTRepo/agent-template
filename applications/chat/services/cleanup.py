@@ -6,6 +6,7 @@ import socket
 
 from applications.chat.models.chat_model import ChatArtifact, ChatArtifactCount, ChatCleanup, ChatMessage, ChatTask
 from applications.chat.services.artifacts import artifact_root, count_artifact
+from applications.chat.services.history_files import delete_history_for_cleanup
 from configure import LOGGER
 
 
@@ -17,6 +18,7 @@ async def process_cleanup(cleanup_id: int):
     if await tasks.filter(status__in=["pending", "running", "waiting_input", "cancelling", "recovering"]).exists():
         return
     try:
+        await delete_history_for_cleanup(cleanup)
         artifacts = await ChatArtifact.filter(task__conversation_id=cleanup.conversation_id,
                                               task__generation=cleanup.generation)
         for artifact in artifacts:

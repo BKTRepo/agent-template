@@ -1,4 +1,4 @@
-"""仅供在线调试使用。宿主机和只读沙箱共用一份重试规则。"""
+"""在线调试与悬浮窗的宿主机和只读沙箱共用一份重试规则。"""
 import asyncio
 from asyncio import sleep
 import json
@@ -28,17 +28,8 @@ async def request_plan(input_dir, number, failed):
     return {}
 
 
-def reorder_candidates(config, candidates, failed):
-    """本任务内先试没失败过的链路和模型，同组保留平台的顺序。"""
-    ranked = sorted(candidates, key=lambda pair: failed.get(pair, 0))
-    if not ranked:
-        return config
-    return {**config, 'CHAT_MODEL_ROUTE_PRIORITY': ranked[0][0],
-            'AGENT_FALLBACK_MODELS': json.dumps([name for route, name in ranked if route == 'direct'])}
-
-
 class DebugRetries:
-    """每个 run_id 共用三次机会，重建容器时从上次计数继续。"""
+    """每个任务共用三次机会，重建容器时从上次计数继续。"""
 
     def __init__(self, used=0, on_retry=None):
         self.used = used

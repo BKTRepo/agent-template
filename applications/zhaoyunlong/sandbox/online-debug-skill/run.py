@@ -5,7 +5,7 @@ import json
 import os
 import sys
 import time
-from contextlib import AsyncExitStack, aclosing
+from contextlib import AsyncExitStack
 from pathlib import Path
 from typing import Any
 
@@ -69,56 +69,14 @@ Skill 定义中引用的附件相对路径以 /input/resources 为根目录。
 工具的工作目录为 /tmp。请使用 /output 下的绝对路径保存最终文件，确认文件存在且非空后，再用简短中文说明生成了哪些结果文件。"""
 
 
-class CheckedStream:
-    """SDK 会把正常 EOF 合成为 completed，先在原始分片层检查模型结束标记。"""
-
-    def __init__(self, stream):
-        self.stream = stream
-
-    def __getattr__(self, name):
-        return getattr(self.stream, name)
-
-    async def __aiter__(self):
-        finish = None
-        async for chunk in self.stream:
-            if chunk.choices and chunk.choices[0].finish_reason:
-                finish = chunk.choices[0].finish_reason
-            yield chunk
-        if finish == 'length':
-            raise DebugExecutionError('模型输出 token 数超限，响应被截断')
-        if finish not in ('stop', 'tool_calls', 'function_call'):
-            raise DebugExecutionError(f'模型流式输出未正常结束，finish_reason={finish}')
-
-
-def validate_model_output(output):
-    """在 SDK 派发工具和写入对话历史前拦截残缺参数，不记录参数原文。"""
-    def reject_nonfinite(_):
-        raise ValueError
-
-    valid = False
-    for item in output:
-        if item.type == 'function_call':
-            try:
-                args = json.loads(item.arguments, parse_constant=reject_nonfinite)
-                if not isinstance(args, dict):
-                    raise ValueError
-                valid = True
-            except (TypeError, ValueError, RecursionError):
-                raise DebugExecutionError('模型返回的工具调用参数不是有效的 JSON 对象') from None
-        elif item.type == 'message' and any(getattr(part, 'text', '').strip() for part in item.content):
-            valid = True
-    if not valid:
-        raise DebugExecutionError('模型响应为空或流式输出未完成')
-
-
 async def call_agent(prompt: str, *, on_attempt_failure=None, on_fallback=None,
                      inspect_output=None, retries=None, refresh_routes=None) -> tuple[str, dict[str, Any]]:
     """运行 Agent 并保留实际知识检索的凭证。"""
-    from agents import Agent, Model, OpenAIChatCompletionsModel, Runner, function_tool
+    from agents import Agent, Runner, function_tool
     from agents.mcp import MCPServerStdio
     from agents.tool_context import ToolContext
     from keenrobot_sandbox_agents import (
-        error_detail, model_candidates, model_session, model_settings, positive_setting, workspace_tools,
+        RetryingModel, error_detail, model_settings, positive_setting, workspace_tools,
     )
     if retries is None:
         from keenrobot_debug_retry import DebugRetries
@@ -130,101 +88,16 @@ async def call_agent(prompt: str, *, on_attempt_failure=None, on_fallback=None,
     start = time.monotonic()
     knowledge_required = bool(os.environ.get('KNOWLEDGE_RUN_TOKEN'))
     receipts = {}
-    route = None
     phase = '初始化模型'
-    text_chars = 0
-    tool_seen = False
-    failed = {}
-    config = dict(os.environ)
-    direct_enabled = bool(config.get('AGENT_FALLBACK_BASE_URL') or config.get('AGENT_FALLBACK_MODELS')
-                          or config.get('AGENT_FALLBACK_MODEL'))
-    sessions = AsyncExitStack()
-
-    class DebugCompletions(OpenAIChatCompletionsModel):
-        async def _fetch_response(self, *args, **kwargs):
-            response = await super()._fetch_response(*args, **kwargs)
-            if isinstance(response, tuple):
-                meta, stream = response
-                return meta, CheckedStream(stream)
-            return response
-
-    def record_failure(link, name, duration, error):
-        failed[link, name] = retries.used + 1
-        if on_attempt_failure:
-            on_attempt_failure(link, name, duration, error)
-
-    async def open_route(settings):
-        return await sessions.enter_async_context(model_session(
-            settings['OPENAI_MODEL'], config=settings, on_attempt_failure=record_failure,
-            on_fallback=on_fallback, model_factory=DebugCompletions))
-
-    async def retry(reason):
-        nonlocal route
-        from keenrobot_debug_retry import reorder_candidates
-        previous = (route.route, route.active_model_name)
-        failed[previous] = retries.used + 1
-        while await retries.wait(reason):
-            plan = await refresh_routes(retries.used, list(failed)) if refresh_routes else {}
-            if plan.get('unavailable'):
-                reason = '当前没有可用的健康模型'
-                if retries.exhausted:
-                    raise DebugExecutionError(reason)
-                continue
-            if plan:
-                config['OPENAI_MODEL'] = plan['OPENAI_MODEL']
-                config['CHAT_MODEL_ROUTE_PRIORITY'] = plan['CHAT_MODEL_ROUTE_PRIORITY']
-                config['AGENT_FALLBACK_MODELS'] = plan['AGENT_FALLBACK_MODELS'] if direct_enabled else '[]'
-                config.pop('AGENT_FALLBACK_MODEL', None)
-            candidates = model_candidates(config['OPENAI_MODEL'], config)
-            await sessions.aclose()
-            route = await open_route(reorder_candidates(config, candidates, failed))
-            if on_fallback and (route.route, route.active_model_name) != previous:
-                on_fallback(route.route, route.active_model_name, f'第 {retries.used} 次重试重新选模')
-            return True
-        return False
-
-    class DebugModel(Model):
-        """只重发当前模型请求，保留此前已经执行的工具结果。"""
-
-        async def get_response(self, *args, **kwargs):
-            while True:
-                try:
-                    response = await route.get_response(*args, **kwargs)
-                    validate_model_output(response.output)
-                    return response
-                except Exception as exc:
-                    if not await retry(error_detail(exc)):
-                        raise
-
-        async def stream_response(self, *args, **kwargs):
-            nonlocal text_chars, tool_seen
-            while True:
-                try:
-                    completed = None
-                    async with aclosing(route.stream_response(*args, **kwargs)) as stream:
-                        async for event in stream:
-                            if event.type == 'response.output_text.delta' and event.delta:
-                                text_chars += len(event.delta)
-                            elif event.type == 'response.output_item.added' and event.item.type == 'function_call':
-                                tool_seen = True
-                            elif event.type == 'response.completed':
-                                completed = event
-                    if completed is None:
-                        raise DebugExecutionError('模型流式响应中断')
-                    validate_model_output(completed.response.output)
-                    break
-                except Exception as exc:
-                    if not await retry(error_detail(exc)):
-                        raise
-            # 在线调试只展示任务状态。半截事件不传给 Runner，以免污染下一轮工具历史。
-            yield completed
+    route = RetryingModel(model, retries, refresh_routes=refresh_routes, on_fallback=on_fallback,
+                          on_attempt_failure=on_attempt_failure)
 
     def execution_context():
-        if route is None:
+        if route.current is None:
             return f'阶段={phase}，配置模型={model}'
-        label = 'CCR' if route.route == 'ccr' else '直连'
-        return (f'阶段={phase}，链路={label}，实际模型={route.active_model_name}，'
-                f'已收到正文 {text_chars} 字符，工具调用={"已出现" if tool_seen else "未出现"}')
+        label = 'CCR' if route.current.route == 'ccr' else '直连'
+        return (f'阶段={phase}，链路={label}，实际模型={route.current.active_model_name}，'
+                f'已收到正文 {route.text_chars} 字符，工具调用={"已出现" if route.tool_seen else "未出现"}')
 
     instructions = (
         '你是开发者中心在线调试 Agent。面向用户的说明使用简体中文。'
@@ -233,8 +106,7 @@ async def call_agent(prompt: str, *, on_attempt_failure=None, on_fallback=None,
     try:
         max_turns = positive_setting('AGENT_MAX_TURNS', 100)
         async with AsyncExitStack() as stack:
-            await stack.enter_async_context(sessions)
-            route = await open_route(config)
+            await stack.enter_async_context(route)
             tools = workspace_tools('/tmp')
             if knowledge_required:
                 phase = '启动知识检索工具'
@@ -268,7 +140,7 @@ async def call_agent(prompt: str, *, on_attempt_failure=None, on_fallback=None,
 
             phase = '运行模型'
             agent = Agent(name='在线调试', instructions=instructions, tools=tools,
-                          model=DebugModel(), model_settings=model_settings(tools=True))
+                          model=route, model_settings=model_settings(tools=True))
             history = [{'role': 'user', 'content': prompt}]
             requests = 0
             repairs = 0
@@ -289,7 +161,7 @@ async def call_agent(prompt: str, *, on_attempt_failure=None, on_fallback=None,
                         f'第 {repairs + 1} 次文件补救。{file_error}。'
                         '请检查 /tmp 和 /output，修正文件数量、大小和格式，直接补交合格文件到 /output。'
                         '不要重复已完成的业务操作，不要用占位文件或完成说明代替交付物。')
-                if not corrections or not await retry('；'.join(corrections)):
+                if not corrections or not await route.retry('；'.join(corrections)):
                     break
                 if file_error:
                     repairs += 1
@@ -304,9 +176,9 @@ async def call_agent(prompt: str, *, on_attempt_failure=None, on_fallback=None,
     return result.final_output.strip(), {
         'knowledge_search_ids': sorted(receipts),
         'knowledge_receipts': [{'search_id': sid, 'tool_call_id': call_id} for sid, call_id in receipts.items()],
-        'model': route.active_model_name,
-        'model_route': route.route, 'agent_sdk': 'openai-agents',
-        'artifact_repairs': repairs, 'tool_seen': tool_seen,
+        'model': route.current.active_model_name,
+        'model_route': route.current.route, 'agent_sdk': 'openai-agents',
+        'artifact_repairs': repairs, 'tool_seen': route.tool_seen,
         'num_turns': requests, 'duration_ms': round((time.monotonic() - start) * 1000),
     }
 
