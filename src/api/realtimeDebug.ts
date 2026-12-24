@@ -186,6 +186,7 @@ async function taskResponse(response: Response, skillId: string): Promise<Realti
       test_case_count: row.test_case_count, download_url: row.download_url, expires_at: row.expires_at ?? null })
   }
   return { run_id: value.run_id, skill_id: String(value.skill_id), debugger: value.debugger, status: status as RealtimeTask['status'],
+    result_expired: value.result_expired === true,
     started_at: value.started_at ?? null, finished_at: value.finished_at ?? null, error_message: value.error_message ?? null, documents }
 }
 
@@ -209,9 +210,11 @@ export async function getLatestRealtimeRun(item: Implementation, signal?: AbortS
 }
 
 function withTask(debug: DebugRun, task: RealtimeTask): DebugRun {
+  const resultExpired = task.status === 'completed' && (task.result_expired === true || debug.resultExpired === true)
   return { ...debug, id: task.run_id, runId: task.run_id, status: task.status === 'completed' ? 'passed' : task.status,
-    documents: task.documents,
+    resultExpired, documents: resultExpired ? [] : task.documents,
     output: task.status === 'failed' ? task.error_message || '沙箱执行失败，请检查输入后重试。'
+      : resultExpired ? '调试已通过，结果文件已过期。'
       : task.status === 'queued' ? '任务已创建，等待执行。' : task.status === 'running' ? '沙箱正在运行。' : '调试已完成，可下载结果文档。' }
 }
 
@@ -223,7 +226,7 @@ async function verifyLink(item: Implementation, debug: DebugRun): Promise<DebugR
   removeReceipt(item, debug.runId!)
   return { ...debug, buildId: link.build_id, skillVersionId: link.skill_version_id,
     versionRegistered: true, isCurrentVersion: link.is_current_version && link.is_latest !== false,
-    resultExpired: link.result_expired === true, registrationError: undefined }
+    resultExpired: link.result_expired === true || debug.resultExpired === true, registrationError: undefined }
 }
 
 async function monitor(item: Implementation, first: RealtimeTask, initial: DebugRun, signal?: AbortSignal, options: DebugMonitorOptions = {}): Promise<DebugRun> {

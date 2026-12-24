@@ -30,7 +30,10 @@ export default function DebugResult({ result, running, downloading = false, onRe
     <h3>输出结果</h3>
     {isRunning || downloading ? <div className="debug-result-placeholder"><LoaderCircle size={18} className="spin" />{downloading ? '正在下载结果文档，请稍候…' : result?.status === 'queued' ? '任务已创建，等待执行…' : '正在生成调试结果文档，请稍候…'}</div>
       : result?.status === 'passed' ? <>{result.resultExpired
-        ? <div className="debug-download"><div className="debug-document-info"><b>当前版本已调试通过</b><p>调试文件已过期，仍可直接上线。如需下载文件，请重新调试。</p></div></div>
+        ? <div className="debug-download"><div className="debug-document-info"><b>调试已通过</b>
+          <p>{result.versionRegistered && result.isCurrentVersion
+            ? '调试文件已过期，仍可直接上线。如需下载文件，请重新调试。'
+            : '结果文件已过期。如需下载文件，请重新运行。'}</p></div></div>
         : artifacts.length ? artifacts.map(artifact => {
         const current = files[artifact.key]
         return <div className="debug-download" key={artifact.key}>

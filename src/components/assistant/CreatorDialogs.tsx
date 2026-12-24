@@ -7,6 +7,7 @@ import { getSkillClassMetadata } from '@/api/skillClasses'
 import type { TestStage } from '@/types/skillClass'
 import { creatorPackageImportValues } from '@/lib/creatorContext'
 import { creatorChangedEvent, downloadCreatorPackage, getCreatorPackage, importCreatorPackage, type CreatorPackage, type CreatorResult } from '@/api/skillCreator'
+import { taskFailureHint } from './ReplyDiagnostics'
 import './skillCreator.css'
 
 export function CreatorBanner({ onCreate, busy = false }: { onCreate: () => void; busy?: boolean }) {
@@ -76,7 +77,7 @@ export function CreatorPackageDialog({ value, importing, onClose }: { value: Cre
     {importMode && <button className="button primary" disabled={fieldDisabled || !name.trim() || !application || !classId || !stageId} onClick={() => void confirm()}>{readOnly ? '已导入' : busy ? '正在导入…' : '导入为草稿'}</button>}
   </>}>
     {!row.validation.format_valid && <div className="error-banner" role="alert"><strong>已生成，需修正格式</strong><ul>{(row.validation.errors?.length ? row.validation.errors : ['技能包尚未通过格式校验']).map((message, index) => <li key={index}>{message}</li>)}</ul><p>文件已保留，可导出后修改，或在当前对话中继续让 AI 修正。通过校验后才能导入。</p></div>}
-    {row.validation.runtime_error && <p className="error-banner" role="alert">运行异常：{row.validation.runtime_error}。已保留现有文件，运行日志可在对话中下载。</p>}
+    {row.validation.runtime_error && <p className="error-banner" role="alert">{taskFailureHint(row.validation.runtime_error)} 已保留现有文件。</p>}
     {importMode && <p className="creator-source">来源：Skill Creator · {readOnly ? '归属以实际导入记录为准。' : <>包内文件将一并导入。{row.validation.contract_verified ? '契约校验通过。' : '格式校验通过，业务契约仍需按最终大类校验与调试。'}</>}</p>}
     {importMode && <div className="creator-fields"><label>技能名称 *<input value={name} maxLength={128} disabled={fieldDisabled} placeholder={readOnly ? placeholder : undefined} onChange={event => setName(event.target.value)} /></label><label>所属应用 *{readOnly ? <SearchSelect label="生成技能所属应用" options={applicationOptions} value={application} disabled placeholder={placeholder} onChange={setApplication} /> : <ApplicationSelect allowAll label="生成技能所属应用" options={metadata?.applications || []} value={application} disabled={fieldDisabled} onChange={setApplication} />}</label><label>所属技能大类 *<SearchSelect label="生成技能所属大类" options={classOptions} value={classId} placeholder={placeholder} disabled={fieldDisabled} onChange={id => { setClassId(id); setError('') }} /></label><label>测试阶段 *<SearchSelect label="生成技能测试阶段" options={stageOptions} value={effectiveStage} placeholder={placeholder} disabled={fieldDisabled} onChange={id => {
       setStageSelection(id); if (id !== String(stageId)) setClassId(''); setError('')

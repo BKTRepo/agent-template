@@ -144,6 +144,21 @@ test('在线测试重新打开查询最新任务并恢复其结果文件，不�
   })
 })
 
+test('在线测试保留已通过的任务，文件过期后不再尝试下载', async () => {
+  const requests = []
+  await mocked(async url => {
+    requests.push(url.pathname)
+    return Response.json({ run_id: 'expired', skill_id: 101, status: 'completed', result_expired: true, documents: [] })
+  }, async () => {
+    const result = await restoreRealtimeDebug({ id: '101', catalog: true })
+    assert.equal(result.status, 'passed')
+    assert.equal(result.resultExpired, true)
+    assert.equal(result.documentError, undefined)
+    assert.equal(requests.length, 1)
+    assert.ok(requests[0].endsWith('/skills/latest-run'))
+  })
+})
+
 test('在线测试恢复最新的运行或失败状态，暂无任务时清空旧结果，权限失败如实提示', async () => {
   let status = 'running'
   const seen = []

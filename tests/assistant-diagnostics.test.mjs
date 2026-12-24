@@ -4,7 +4,7 @@ import { modelOption } from '../src/lib/assistantModelHealth.ts'
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { useAuthStore } from '../src/stores/authStore.ts'
-import { getChatTask, listChatMessages, listChatTasks, streamChatTask } from '../src/api/assistant.ts'
+import { getChatTask, listChatMessages, loadChatHistory, listChatTasks, streamChatTask } from '../src/api/assistant.ts'
 import { applyTaskReply, mergeConversationHistory, mergePolledTasks } from '../src/lib/assistantReply.ts'
 import { ConversationIdentifier, FailureReason, TaskIdentifier } from '../src/components/assistant/ReplyDiagnostics.tsx'
 
@@ -13,7 +13,7 @@ const reason = '测试用例 Excel 无法读取，请核对固定表头。（贷
 const task = { taskId: 166, messageId: 4, status: 'failed', content: 'AI：文件已经生成。', error: reason,
   durationMs: 12000, finishedAt: '2026-12-08T15:30:00+08:00', artifacts: [] }
 
-test('AI已有完成正文时，仍独立显示数据库失败原因，并保留原正文和时间', () => {
+test('AI已有完成正文时，仍独立显示用户提示，并保留原正文和时间', () => {
   const message = applyTaskReply({ id: '4', role: 'assistant', text: '此前输出', createdAt: 'start' }, task)
   assert.equal(message.text, task.content)
   assert.equal(message.error, reason)
@@ -57,21 +57,21 @@ test('完成状态按任务编号隔离，新的任务继续显示运行中', ()
   assert.equal(applyTaskReply({ id: String(another.messageId), role: 'assistant', text: '' }, another).status, 'generating')
 })
 
-test('后台未记录错误时明确说明缺失，不用AI正文冒充失败原因', () => {
+test('后台未记录错误时显示通用提示，不用AI正文冒充失败原因', () => {
   const html = render(FailureReason, { message: { status: 'failed', error: null } })
-  assert.match(html, /后台未记录具体失败原因/)
+  assert.match(html, /生成失败，请稍后重试/)
   assert.equal(render(FailureReason, { message: { status: 'generating', error: reason } }), '')
   assert.equal(render(FailureReason, { message: { status: 'stopped', error: reason } }), '')
 })
 
-test('长错误默认折叠并保留完整内容，数据库错误文本按普通文本安全显示', () => {
-  const error = reason.repeat(10) + '<script>恶意内容</script>结束标记'
-  const html = render(FailureReason, { message: { status: 'failed', error } })
-  assert.match(html, /^<details/)
-  assert.doesNotMatch(html, /<details[^>]* open/)
-  assert.match(html, /结束标记/)
-  assert.match(html, /&lt;script&gt;/)
-  assert.doesNotMatch(html, /<script>/)
+test('旧接口或缓存中的诊断日志不进入页面和折叠区域', () => {
+  for (const error of [reason.repeat(10), '任务ID=166；阶段=model_execution；HTTP 429', 'RuntimeError: private']) {
+    const html = render(FailureReason, { message: { status: 'failed', error } })
+    assert.match(html, /生成失败，请稍后重试/)
+    assert.doesNotMatch(html, /<details|HTTP|RuntimeError|任务ID=|贷款案例/)
+  }
+  const hint = '大模型调用已达限额，请稍后重试。'
+  assert.ok(render(FailureReason, { message: { status: 'failed', error: hint } }).includes(hint))
 })
 
 test('任务ID与会话ID为纯文本，无复制按钮，缺失ID不显示占位编号', () => {
@@ -130,4 +130,33 @@ test('模型上次检测失败或繁忙时，重新探测期间仍不可选，�
   assert.equal(modelOption({ status: 'healthy', latencyMs: 500 }).disabled, false)
   assert.equal(modelOption().disabled, true)
   assert.equal(modelOption({ status: 'checking', stale: true }).disabled, false)
+})
+
+
+test('会话正文不可用时保留任务和产物，重新加载后退出只读状态', async () => {
+  const original = globalThis.fetch
+  useAuthStore.getState().setSession({ token: 'history-token', username: 'tester', alias: 'Tester' })
+  let unavailable = true
+  globalThis.fetch = async (input, options) => {
+    const url = new URL(input, 'http://local')
+    assert.equal(url.pathname, '/chat/message/list')
+    assert.equal(url.searchParams.get('conversation_id'), 'c1')
+    assert.equal(options.headers.token, 'history-token')
+    return Response.json({ status: 'success', history_unavailable: unavailable || undefined,
+      data: [{ id: 4, role: 'assistant', content: unavailable ? '' : '已恢复', task_id: 166, task_status: 'success',
+        created_time: '2026-12-08T15:29:00+08:00', artifacts: [{artifact_id: '42', file_name: '用例.xlsx', artifact_type: 'test_case'}] }] })
+  }
+  try {
+    const page = await loadChatHistory('c1')
+    assert.equal(page.unavailable, true)
+    assert.equal(page.messages[0].taskId, 166)
+    assert.equal(page.messages[0].artifacts[0].fileName, '用例.xlsx')
+    unavailable = false
+    const restored = await loadChatHistory('c1')
+    assert.equal(restored.unavailable, false)
+    assert.equal(restored.messages[0].text, '已恢复')
+  } finally {
+    globalThis.fetch = original
+    useAuthStore.getState().setSession(null)
+  }
 })
