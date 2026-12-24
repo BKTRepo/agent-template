@@ -20,6 +20,7 @@ from services.model_gateway import default_model, fallback_model_fields, initial
 from services.sandbox_agents import safe_error_text
 
 from .debug_artifacts import RESULT_SUFFIXES, OutputScan, download_names, scan_output
+from .debug_retry import DebugRetries, RESELECT_PREFIX, RETRY_DELAYS, RETRY_PREFIX, route_plan
 from .docker_sandbox import DockerSandboxRunner, SandboxConfig, SandboxResult
 from .online_debug_file_parser import MAX_ORIGINAL_RESOURCE_BYTES, ORIGINAL_RESOURCE_SUFFIXES
 
@@ -106,7 +107,9 @@ class OnlineDebugService:
 
     def run(self, payload: dict[str, Any], owner_id: int, run_id: str | None = None,
             *, model_id: str | None = None, direct_order: list[str] | None = None,
-            on_model_update: Callable[[dict], None] | None = None) -> OnlineDebugRun:
+            on_model_update: Callable[[dict], None] | None = None,
+            refresh_routes: Callable[[set], dict | None] | None = None,
+            retries: DebugRetries | None = None) -> OnlineDebugRun:
         """同步运行容器，并保留 Skill 在本次运行目录中生成的最终文件。"""
         self._validate_payload(payload)
         self.cleanup_expired_runs()
@@ -132,10 +135,15 @@ class OnlineDebugService:
         phase = 'prepare_sandbox'
         result = skill_result = scan = None
         try:
-            self._write_input(input_dir, payload)
+            previous_retries = retries.used if retries else 0
+            if previous_retries:
+                # 同一 run_id 重建沙箱时，只保留最终失败现场。中间错误已存入重试记录。
+                (self.diagnostics_dir / f'{run_id}.json').unlink(missing_ok=True)
+            self._write_input(input_dir, payload, previous_retries, refresh_routes=refresh_routes is not None)
             runtime = Path(__file__).resolve().parents[3] / 'services' / 'sandbox_agents.py'
             shutil.copyfile(runtime, input_dir / 'keenrobot_sandbox_agents.py')
             shutil.copyfile(Path(__file__).with_name('debug_artifacts.py'), input_dir / 'keenrobot_debug_artifacts.py')
+            shutil.copyfile(Path(__file__).with_name('debug_retry.py'), input_dir / 'keenrobot_debug_retry.py')
             skill_dir = self.skill_dir
             if os.environ.get('DOCKER_SHARED_HOST_DIR'):
                 skill_dir = work_dir / 'skill'
@@ -152,7 +160,39 @@ class OnlineDebugService:
 
             def on_stdout_line(line):
                 nonlocal fallback_count
-                if not line.startswith(_MODEL_FALLBACK_PREFIX):
+                if refresh_routes and retries and line.startswith(RESELECT_PREFIX):
+                    try:
+                        event = json.loads(line.removeprefix(RESELECT_PREFIX))
+                    except (ValueError, RecursionError):
+                        return
+                    number = event.get('number') if isinstance(event, dict) else None
+                    if type(number) is not int or not previous_retries < number == retries.used:
+                        return
+                    path = input_dir / f'retry-route-{number}.json'
+                    if path.exists() or not isinstance(event.get('failed'), list):
+                        return
+                    failed = {tuple(pair) for pair in event['failed'] if isinstance(pair, list)
+                              and len(pair) == 2 and pair[0] in ('direct', 'ccr') and isinstance(pair[1], str)}
+                    try:
+                        environment = refresh_routes(failed)
+                        plan = route_plan(environment) if environment else {'unavailable': True}
+                    except Exception as exc:
+                        LOGGER.warning('调试重选模型失败，重新使用已有候选: run_id={}, type={}', run_id, type(exc).__name__)
+                        plan = {}
+                    # 沙箱只能读挂载目录。原子替换避免读到尚未写完的 JSON。
+                    temporary = path.with_suffix('.tmp')
+                    temporary.write_text(json.dumps(plan), encoding='utf-8')
+                    temporary.replace(path)
+                    return
+                if retries is not None and line.startswith(RETRY_PREFIX):
+                    try:
+                        event = json.loads(line.removeprefix(RETRY_PREFIX))
+                    except (ValueError, RecursionError):
+                        return
+                    if isinstance(event, dict) and isinstance(event.get('reason'), str):
+                        retries.record(event.get('number'), safe_error_text(event['reason'], secrets=secrets))
+                    return
+                if not on_model_update or not line.startswith(_MODEL_FALLBACK_PREFIX):
                     return
                 try:
                     event = json.loads(line.removeprefix(_MODEL_FALLBACK_PREFIX))
@@ -172,8 +212,14 @@ class OnlineDebugService:
                 environment=model_environment,
                 network=os.environ.get('PLATFORM_SANDBOX_NETWORK', 'bridge'),
                 timeout_seconds=self.execution_timeout_seconds,
-                on_stdout_line=on_stdout_line if on_model_update else None,
+                on_stdout_line=on_stdout_line if on_model_update or retries else None,
+                retry_wait_seconds=(lambda: sum(RETRY_DELAYS[previous_retries:retries.used])) if retries else None,
             ))
+            # 兼容只返回 stdout 的执行器；重复的重试序号会被忽略。
+            if retries:
+                for line in result.stdout.splitlines():
+                    if line.startswith(RETRY_PREFIX):
+                        on_stdout_line(line)
             _, skill_result = self._extract_skill_result(result.stdout)
             if result.status != 'succeeded' or (skill_result and skill_result.get('status') == 'failed'):
                 if (result.status == 'failed' and skill_result and
@@ -346,12 +392,21 @@ class OnlineDebugService:
             raise OnlineDebugError("调试结果元数据格式不正确")
         return value
 
-    def cleanup_expired_runs(self) -> set[str]:
-        """清理已过期结果目录并返回已删除任务编号，供定时任务同步删除表记录。"""
+    def stored_run_ids(self) -> list[str]:
+        """仅列出磁盘上仍有结果目录或诊断文件的任务。"""
+        ids = {path.name for path in self.runs_dir.iterdir()
+               if _RUN_ID_PATTERN.fullmatch(path.name) and path.is_dir() and not path.is_symlink()}
+        ids.update(path.stem for path in self.diagnostics_dir.glob('*.json')
+                   if _RUN_ID_PATTERN.fullmatch(path.stem))
+        return list(ids)
+
+    def cleanup_expired_runs(self, protected: set[str] | None = None) -> set[str]:
+        """按文件元数据清理过期文件，跳过调度器已确认仍在执行或未到期的任务。"""
+        protected = protected or set()
         now = time.time()
         deleted_run_ids: set[str] = set()
         for path in self.diagnostics_dir.glob('*.json'):
-            if not _RUN_ID_PATTERN.fullmatch(path.stem):
+            if path.stem in protected or not _RUN_ID_PATTERN.fullmatch(path.stem):
                 continue
             try:
                 if path.stat().st_mtime + self.retention_seconds <= now:
@@ -359,7 +414,8 @@ class OnlineDebugService:
             except OSError:
                 LOGGER.warning('在线调试诊断清理失败: run_id={}', path.stem)
         for run_dir in self.runs_dir.iterdir():
-            if not run_dir.is_dir() or not _RUN_ID_PATTERN.fullmatch(run_dir.name):
+            if (run_dir.name in protected or not _RUN_ID_PATTERN.fullmatch(run_dir.name)
+                    or run_dir.is_symlink() or not run_dir.is_dir()):
                 continue
             try:
                 metadata = json.loads((run_dir / "metadata.json").read_text(encoding="utf-8"))
@@ -521,7 +577,8 @@ class OnlineDebugService:
         if not conversation and not documents:
             raise OnlineDebugError("至少提供对话输入或一份文档输入文件")
 
-    def _write_input(self, input_dir: Path, payload: dict[str, Any]) -> None:
+    def _write_input(self, input_dir: Path, payload: dict[str, Any], retries_used: int = 0,
+                     *, refresh_routes: bool = False) -> None:
         """将前端文本安全写为容器可读取、不可修改的输入文件。"""
         # 本次文档输入已在接口层按允许格式解析，保留格式检查作为服务层兜底。
         document_paths = self._write_text_files(
@@ -536,6 +593,8 @@ class OnlineDebugService:
                 resource_dir, payload["mounted_resources"], "挂载资源", validate_text_suffix=False,
             )
         (input_dir / "online-debug-request.json").write_text(json.dumps({
+            "retries_used": retries_used,
+            "refresh_routes": refresh_routes,
             "skill_definition": payload["skill_definition"],
             "conversation_input": str(payload.get("conversation_input", "")).strip(),
             "document_paths": document_paths, "resource_paths": resource_paths,

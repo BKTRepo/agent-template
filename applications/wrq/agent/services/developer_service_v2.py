@@ -369,13 +369,14 @@ class DeveloperSkillCrud:
             return False
         if result is not None:
             return self.debug_status(result) == 'DEBUG_SUCCESS'
-        # 只有临时记录已清理时，才使用技能表中与本次登记精确对应的通过状态。
+        # 兼容旧版已清理的任务，只使用技能表中与本次登记精确对应的通过状态。
         return skill.last_debug_run_id == link.run_id and self.status_value(skill.display_status) == 'DEBUG_SUCCESS'
 
-    async def preserve_debug_outcomes(self, run_ids):
-        """弹窗关闭后可能无人轮询，清理前将最新任务的终态同步到技能。"""
-        skills = await Skill.filter(state=0, last_debug_run_id__in=run_ids,
-                                    display_status__in=['DEBUGGING', 'DEBUG_SUCCESS', 'DEBUG_FAILED'])
+    async def preserve_debug_outcomes(self):
+        """弹窗关闭后可能无人轮询，仅对仍显示调试中的技能补同步最新任务终态。"""
+        skills = await Skill.filter(state=0, last_debug_run_id__isnull=False, display_status='DEBUGGING')
+        if not skills:
+            return
         versions = {v.id: v for v in await SkillVersion.filter(id__in=[s.current_version_id for s in skills])}
         for skill in skills:
             version = versions.get(skill.current_version_id)

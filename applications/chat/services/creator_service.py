@@ -13,6 +13,7 @@ from applications.chat.models.creator_model import SkillCreatorPackage
 from applications.wrq.agent.models.agent_model import Skill, SkillVersion, SkillForm, DeveloperSkillClass, TestStage
 from applications.wrq.agent.services.developer_skill_crud import DeveloperSkillCrud, DeveloperError
 from applications.wrq.agent.services.skill_definition import parse_definition
+from services.generation_errors import public_chat_error
 from .creator_storage import BUILTIN_ROOT, builtin_info, put_file, read_file, json_bytes
 from .creator_context import extract_context, resolve_context, package_suggestions
 from .creator_files import current_package, package_bytes
@@ -182,6 +183,8 @@ async def package_detail(row):
         suggested = await legacy_package_context(row)
     current = current_package(row)
     metadata, validation = current['metadata'], current['validation'] or {}
+    if validation.get('runtime_error'):
+        validation = {**validation, 'runtime_error': public_chat_error(validation['runtime_error'])}
     status = 'imported' if row.imported_skill_id else 'ready' if validation.get('format_valid') else 'invalid'
     return {'id': row.id, 'name': metadata['name'], 'description': metadata['description'],
             'revision': current.get('revision', 0), 'package_hash': current['sha256'],

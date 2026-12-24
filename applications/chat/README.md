@@ -6,9 +6,15 @@
 
 UAT 同时保留原知识库问答 `/chat/stream`、`/chat/resume-query`、`/chat/get-query-detail` 及其旧会话依赖，与本模块的 `/chat/conversation/*`、`/chat/send` 分开注册。资产与产出物继续使用 `/api/assets/*`、`/assistant/artifacts/*`。完整本地启动入口也复用本模块清理循环，启动不自动建表。
 
+## 历史文件保护与恢复
+
+后台每 5 分钟同步已有文件。数据库查不到对应会话时，保留文件并记录用户和会话 ID。巡检不会凭删除状态移除文件。用户主动删除一条或全部会话后，系统核对已删除状态和清理任务对应的代次，再删除文件。删除失败由后台清理任务重试。清空当前会话会保留新代次，旧清理任务不能删除新代次的文件。
+
+如果多个会话同时显示正文不可用，先核对后端容器的 `/data` 是否挂载到预期的 `PLATFORM_DATA_DIR`，再按 `chat_conversations.history_path` 检查 `/data/chat-history` 下的文件和读取权限。不要创建空文件或清空会话。确认文件确实丢失后，从与数据库匹配的备份恢复原 JSONL，核对所属用户、会话 ID、代次及消息 ID 后重新加载。
+
 ## 模型配置
 
-后端为每个新沙箱、会话标题和健康探测读取 `/data/model_route.conf`。文件中的 `direct` 或 `ccr` 优先于 `CHAT_MODEL_ROUTE_PRIORITY`。文件缺失、空白、不可读或内容无效时采用环境配置。运行中的沙箱沿用启动时的顺序。宿主机操作见[部署说明](../../deploy/README.md)。
+后端为每个新沙箱、会话标题和健康探测读取 `/data/model_route.conf`。文件中的 `direct` 或 `ccr` 优先于 `CHAT_MODEL_ROUTE_PRIORITY`。文件缺失、空白、不可读或内容无效时采用环境配置。任务正常执行时沿用当前链路。自动模式在延迟重试时重新读取优先级。宿主机操作见[部署说明](../../deploy/README.md)。
 
 悬浮对话台与开发者中心在线调试都用 OpenAI Agents SDK。`CHAT_MODEL_ROUTE_PRIORITY=direct` 表示直连优先（默认），`CHAT_MODEL_ROUTE_PRIORITY=ccr` 表示 CCR 优先。直连地址和密钥优先取 `CHAT_DIRECT_BASE_URL`、`CHAT_DIRECT_API_KEY`，缺省时复用 `INTRANET_OPENAI_BASE_URL`、`INTRANET_MODEL_API_KEY`。容器可用 `CHAT_DIRECT_SANDBOX_BASE_URL` 覆盖直连地址。
 
@@ -16,7 +22,15 @@ CCR 使用 `CHAT_CCR_BASE_URL` 和 `CHAT_CCR_API_KEY`。沙箱地址可用 `CHAT
 
 直连先按当前条目的 `direct_model` 顺序尝试，再按清单顺序尝试其他模型，重复的实际模型名只试一次。连接失败、读取超时、部分服务端错误或明确的单模型不可用会触发切换。直连候选用尽或遇到鉴权失败、账户额度不足、未标明模型范围的 429 时，交给尚未尝试过的 CCR。CCR 遇到连接失败、读取超时或 502、503、504 时，切到尚未尝试的直连候选。参数格式类 400 保留原错误。
 
-当前轮已经返回文本或工具调用时保留原错误，避免重放。一次任务内后续模型调用继续使用当前链路和模型，新任务按配置中的顺序开始。悬浮窗诊断记录每次切换的链路、模型和原因。只配置了一条链路时直接使用该链路。
+当前请求已开始输出后发生中断时，转入延迟重试。工具调用必须等流正常结束且参数为有效的 JSON 对象后才会执行。只重发出错的模型请求，保留此前已完成的工具结果、澄清回答和工作目录，撤回中断请求的半截正文。
+
+### 悬浮窗自动重试
+
+任务创建后，选模失败、模型限额、超时、断流、响应为空和工具参数 JSON 无效等错误共用三次重试机会，依次等待 30、60、90 秒。等待时间不占用沙箱执行时限。重试沿用同一任务和回复，状态保持 `running`，不触发未读提醒。用户停止、清空会话、澄清超时和沙箱总执行时限到期时终止。普通问答允许没有交付文件。
+
+发送或手动重新生成时将本次是否自动选模写入请求快照。自动模式每次等待后读取当前健康状态、负载和路由优先级，优先使用本任务尚未失败的模型与链路组合。图片模型只重选支持图片的模型。无可用候选时跳过本次请求。手动模式每次从指定模型的原始配置开始。两种模式都保留单次请求内的故障转移。
+
+`chat_diagnostics/<任务ID>/events.jsonl` 中的 `model_retry` 记录重试原因及等待秒数，`model_reselect` 记录候选模型，`model_fallback` 记录实际切换。只有最终失败才将脱敏详情和重试记录写入 `chat_tasks.error`，页面仅显示最终原因对应的提示。
 
 日常推理读取超时由 `AGENT_MODEL_READ_TIMEOUT_SECONDS` 控制，默认 900 秒。连接超时为 5 秒。
 
@@ -41,7 +55,7 @@ CHAT_DEFAULT_MODEL=bosc-local/qwen
 
 自动选模优先选择健康缓存有效且在途任务最少的模型，任务数相同时选择探测耗时最短的模型。没有有效健康结果时，在待检测或过期的候选中按任务数选择，同负载时优先默认模型，再按清单顺序选择。没有候选时返回不可用。手动指定模型时跳过自动选模。重新生成读取当前会话已保存的模型设置，选择“自动”时重新选模，原任务的模型记录保持不变。
 
-悬浮窗与在线调试通过 Redis 共享健康结果和任务数。按任务初始选定的平台模型 ID 计数，任务中途切换不转移计数。自动选择时即占位，执行期间每 30 秒续期，结束时释放，异常退出后最长约 90 秒自动过期。Redis 不可用时退回进程内缓存和计数。
+悬浮窗与在线调试通过 Redis 共享健康结果和任务数。按当前选定的平台模型 ID 计数。自动重选时转移占位，单轮故障转移不改变占位。自动选择时即占位，执行期间每 30 秒续期，结束时释放，异常退出后最长约 90 秒自动过期。Redis 不可用时退回进程内缓存和计数。
 
 要求部署环境具备 Docker、包含 OpenAI Agents SDK 的沙箱镜像和可访问的模型网关。本地默认使用 `test-case-sandbox:openai-agents-local`，可通过 `ZHAOYUNLONG_SANDBOX_IMAGE` 指定其他镜像。知识库检索使用现有 Milvus 与 embedding 配置，并要求安装项目的 `pymilvus` 依赖。容器目录、产物目录必须在运行本任务的机器上可访问；多机器部署应配置共享产物存储。当前异常任务回收由同一机器上的后台循环处理，并非跨机器调度器。
 
@@ -87,9 +101,9 @@ WHERE status = 'running' ORDER BY id DESC;
 | 方法和路径 | 参数 | 用途 |
 | --- | --- | --- |
 | POST `/chat/conversation/create` | `title`，可选 | 创建会话。 |
-| GET `/chat/conversation/list` | `search`、`favorite`、`offset`、`limit` | 查询历史和收藏，搜索标题或当前代次消息。 |
+| GET `/chat/conversation/list` | `search`、`favorite`、`offset`、`limit` | 查询历史和收藏，搜索标题或当前代次消息。会话文件缺失或损坏时仍可按标题找到该会话，其他会话的正文搜索不受影响。 |
 | GET `/chat/conversation/detail` | `conversation_id` | 查询会话及已加载资源。 |
-| GET `/chat/message/list` | `conversation_id`、`before_id`、`limit` | 分页查询消息。 |
+| GET `/chat/message/list` | `conversation_id`、`before_id`、`limit` | 分页查询消息。正文不可读时返回 HTTP 200 和顶层 `history_unavailable: true`，保留当前代次的消息索引、任务状态及产物引用。 |
 | POST `/chat/conversation/rename` | `conversation_id`、`title` | 修改名称。 |
 | POST `/chat/conversation/favorite` | `conversation_id`、`favorite` | 收藏或取消收藏。 |
 | POST `/chat/conversation/resources` | `conversation_id`、`skills`、`knowledge_bases`、`model` | 保存当前会话资源选择。 |

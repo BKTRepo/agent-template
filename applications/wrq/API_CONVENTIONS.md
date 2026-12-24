@@ -164,9 +164,9 @@ Content-Type: application/json
 
 ## Skill 包
 
-技能中心在线测试弹窗重新打开时，调用既有 GET `/realtime-test-case-gen/skills/latest-run?skill_id=101&skill_version_id=...&build_id=...`，按当前身份恢复该发布版本和构建的最新任务及文件清单。无任务的 HTTP 404 清空原显示，执行中或失败时展示该任务状态，完成时重新读取该任务的结果文档。恢复只读展示流程复用沙箱查询和下载接口，任务仍按既有有效期清理。
+技能中心在线测试弹窗重新打开时，调用既有 GET `/realtime-test-case-gen/skills/latest-run?skill_id=101&skill_version_id=...&build_id=...`，按当前身份恢复该发布版本和构建的最新任务及文件清单。无任务的 HTTP 404 清空原显示，执行中或失败时展示该任务状态。成功和失败记录均长期保留。该接口与 GET `/realtime-test-case-gen/runs/get?run_id=...` 对成功任务返回 `result_expired`，文件过期时其值为 `true`，`documents` 为空数组，前端跳过下载。
 
-开发者中心的技能列表和详情在 `debug.resultExpired` 标记已通过但文件已过期的任务。`GET /skills/developer/get-debug-run?skill_id=26&run_id=...` 返回 `is_current_version`、`is_latest` 和 `result_expired`。临时记录已清理时 `task` 可为空。前端同时核实技能详情、任务编号和版本构建关联后恢复通过状态，隐藏过期文件的下载入口。
+开发者中心的技能列表和详情在 `debug.resultExpired` 标记已通过但文件已过期的任务。`GET /skills/developer/get-debug-run?skill_id=26&run_id=...` 返回 `is_current_version`、`is_latest` 和 `result_expired`。旧版已清理的记录中 `task` 可为空。前端同时核实技能详情、任务编号和版本构建关联后恢复通过状态，隐藏过期文件的下载入口。
 
 `POST /skills/developer/publish-skill` 请求体仍为 `{"skill_id":26}`。服务端独立检查创建者、当前版本、构建及最近一次调试结论。文件过期不撤销通过资格。新调试运行中、失败或缺少匹配的通过依据时返回 409。
 

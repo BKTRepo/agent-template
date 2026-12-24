@@ -6,9 +6,11 @@ from tortoise.fields import DatetimeField
 from tortoise.transactions import in_transaction
 
 from applications.chat.models.chat_model import ChatCleanup, ChatConversation, ChatMessage, ChatTask
+from applications.chat.services.history_files import delete_history_for_cleanup
 from applications.knowledge_base.services.platform_service import KnowledgeError, KnowledgeService
 from applications.wrq.agent.services.developer_skill_crud import DeveloperError
 from applications.wrq.agent.services.skill_catalog_service import SkillCatalogService
+from configure import LOGGER
 
 _ACTIVITY_TIME_FIELD = DatetimeField()
 
@@ -60,7 +62,7 @@ async def clear_conversation(conversation_id, user_id, *, delete=False):
         for task_id in affected:
             record_event(task_id, 'conversation_clear_requested', user_id=user_id,
                          conversation_id=conversation.id, generation=generation, delete=delete)
-        await ChatCleanup.get_or_create(conversation_id=conversation.id, generation=generation, using_db=conn)
+        cleanup, _ = await ChatCleanup.get_or_create(conversation_id=conversation.id, generation=generation, using_db=conn)
         await ChatTask.filter(conversation_id=conversation.id, generation=generation,
                               status="pending").using_db(conn).update(status="cancelled")
         # 运行中的容器需退出后才能清理目录；执行器负责把 cancelling 更新为 cancelled。
@@ -82,6 +84,12 @@ async def clear_conversation(conversation_id, user_id, *, delete=False):
             conversation.state = 1
             conversation.favorite = False
         await conversation.save(using_db=conn)
+    if delete:
+        try:
+            await delete_history_for_cleanup(cleanup)
+        except Exception:
+            LOGGER.exception('会话已删除，历史文件由清理任务重试: conversation_id={}, cleanup_id={}',
+                             conversation.id, cleanup.id)
     return conversation
 
 

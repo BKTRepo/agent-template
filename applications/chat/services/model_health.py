@@ -5,6 +5,7 @@ import json
 import math
 import time
 import uuid
+from contextlib import AsyncExitStack
 from datetime import datetime, timezone
 
 import httpx
@@ -13,7 +14,7 @@ from openai import APIError
 
 from applications.chat.services.model_load import ModelLoad
 from configure import PROJECT_CONFIG
-from services.model_gateway import configured_model_ids, default_model, model_environment
+from services.model_gateway import configured_model_ids, default_model, initial_model_fields, model_environment, vision_model_ids
 from services.sandbox_agents import openai_client
 
 # 数据保留一小时供刷新期间展示；是否可用于路由由 fresh_until 决定。
@@ -230,6 +231,51 @@ async def select_model(*, reservation=None, samples=None):
         preferred = await asyncio.to_thread(default_model)
         ordered.sort(key=lambda name: name != preferred)
     return await model_load.choose(ordered, reservation)
+
+
+def _retry_pool(samples, failed, previous, vision):
+    """同一健康等级内优先选择本任务还没失败的链路和模型，不改变全局健康状态。"""
+    if vision:
+        vision_ids = vision_model_ids()
+        samples = [s for s in samples if s['model'] in vision_ids]
+    fresh = [s for s in samples if s['status'] == 'healthy' and not s['stale']]
+    pool = fresh or [s for s in samples if eligible(s)]
+    preferred = []
+    for sample in pool:
+        try:
+            fields = initial_model_fields(model_environment(sample['model'], for_probe=True))
+        except RuntimeError:
+            continue
+        if (fields['model_route'], fields['actual_model']) not in failed:
+            preferred.append(sample)
+    return preferred or [s for s in pool if s['model'] != previous] or pool
+
+
+class ModelReservation:
+    """一个任务只占用一个平台模型名额。延迟重试重新选模时同步转移占位。"""
+
+    def __init__(self, model, reservation):
+        self.current = model
+        self.reservation = reservation
+        self.loads = AsyncExitStack()
+
+    async def __aenter__(self):
+        await self.loads.enter_async_context(model_load.track(self.current, self.reservation))
+        return self
+
+    async def __aexit__(self, *exc):
+        await self.loads.aclose()
+
+    async def reselect(self, failed, build_environment, *, vision=False):
+        samples = await health()
+        preferred = await asyncio.to_thread(_retry_pool, samples, failed, self.current, vision)
+        await self.loads.aclose()
+        selected = await select_model(samples=preferred, reservation=self.reservation)
+        if selected is None:
+            return None
+        await self.loads.enter_async_context(model_load.track(selected, self.reservation))
+        self.current = selected
+        return await asyncio.to_thread(build_environment, selected, direct_order=direct_order(samples))
 
 
 async def close_health_cache():

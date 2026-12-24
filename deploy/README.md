@@ -50,7 +50,7 @@ echo direct > /zdhgj/keenrobo/app/model_route.conf
 echo > /zdhgj/keenrobo/app/model_route.conf
 ```
 
-修改文件后，新任务按新顺序调用，已启动的沙箱沿用启动时的配置，无需重启后端。文件缺失、空白、不可读或内容无效时使用后端容器启动时的 `CHAT_MODEL_ROUTE_PRIORITY`，默认值为 `direct`。切换条件见[模型配置](../applications/chat/README.md#模型配置)。
+修改文件后，新任务按新顺序调用。在线调试和自动选模的悬浮窗任务在延迟重试时也会重新读取优先级，无需重启后端。文件缺失、空白、不可读或内容无效时使用后端容器启动时的 `CHAT_MODEL_ROUTE_PRIORITY`，默认值为 `direct`。切换条件见[模型配置](../applications/chat/README.md#模型配置)。
 
 浏览器访问 `http://部署机内网IP:3458/?ccr_web_token=<CCR_WEB_AUTH_TOKEN>` 打开 CCR 管理页。3456 仅在容器网络内提供服务。CCR 的配置和界面修改保存在 `/zdhgj/keenrobo/ccr`。首次启动会从 `.env` 初始化模型源及凭据。已有部署变更上游时需同时更新 CCR 管理页面和 `.env`，使知识库和 CCR 使用同一配置。
 

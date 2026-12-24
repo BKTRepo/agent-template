@@ -17,7 +17,6 @@ MODEL_FAILURE_PREFIX = "SKILL_SANDBOX_MODEL_FAILURE="
 MODEL_FALLBACK_PREFIX = "SKILL_SANDBOX_MODEL_FALLBACK="
 MAX_DISPLAY_CHARS = 512
 MAX_ERROR_DETAIL_CHARS = 4_000
-MAX_REPAIRS = 2
 
 
 class DebugExecutionError(RuntimeError):
@@ -71,14 +70,17 @@ Skill 定义中引用的附件相对路径以 /input/resources 为根目录。
 
 
 async def call_agent(prompt: str, *, on_attempt_failure=None, on_fallback=None,
-                     inspect_output=None) -> tuple[str, dict[str, Any]]:
+                     inspect_output=None, retries=None, refresh_routes=None) -> tuple[str, dict[str, Any]]:
     """运行 Agent 并保留实际知识检索的凭证。"""
     from agents import Agent, Runner, function_tool
     from agents.mcp import MCPServerStdio
     from agents.tool_context import ToolContext
     from keenrobot_sandbox_agents import (
-        error_detail, model_session, model_settings, positive_setting, workspace_tools,
+        RetryingModel, error_detail, model_settings, positive_setting, workspace_tools,
     )
+    if retries is None:
+        from keenrobot_debug_retry import DebugRetries
+        retries = DebugRetries()
 
     model = os.environ.get('OPENAI_MODEL', '').strip()
     if not model:
@@ -86,17 +88,16 @@ async def call_agent(prompt: str, *, on_attempt_failure=None, on_fallback=None,
     start = time.monotonic()
     knowledge_required = bool(os.environ.get('KNOWLEDGE_RUN_TOKEN'))
     receipts = {}
-    route = None
     phase = '初始化模型'
-    text_chars = 0
-    tool_seen = False
+    route = RetryingModel(model, retries, refresh_routes=refresh_routes, on_fallback=on_fallback,
+                          on_attempt_failure=on_attempt_failure)
 
     def execution_context():
-        if route is None:
+        if route.current is None:
             return f'阶段={phase}，配置模型={model}'
-        label = 'CCR' if route.route == 'ccr' else '直连'
-        return (f'阶段={phase}，链路={label}，实际模型={route.active_model_name}，'
-                f'已收到正文 {text_chars} 字符，工具调用={"已出现" if tool_seen else "未出现"}')
+        label = 'CCR' if route.current.route == 'ccr' else '直连'
+        return (f'阶段={phase}，链路={label}，实际模型={route.current.active_model_name}，'
+                f'已收到正文 {route.text_chars} 字符，工具调用={"已出现" if route.tool_seen else "未出现"}')
 
     instructions = (
         '你是开发者中心在线调试 Agent。面向用户的说明使用简体中文。'
@@ -105,8 +106,7 @@ async def call_agent(prompt: str, *, on_attempt_failure=None, on_fallback=None,
     try:
         max_turns = positive_setting('AGENT_MAX_TURNS', 100)
         async with AsyncExitStack() as stack:
-            route = await stack.enter_async_context(model_session(
-                model, on_attempt_failure=on_attempt_failure, on_fallback=on_fallback))
+            await stack.enter_async_context(route)
             tools = workspace_tools('/tmp')
             if knowledge_required:
                 phase = '启动知识检索工具'
@@ -144,34 +144,27 @@ async def call_agent(prompt: str, *, on_attempt_failure=None, on_fallback=None,
             history = [{'role': 'user', 'content': prompt}]
             requests = 0
             repairs = 0
-            # 知识检索与文件补救共用两次追问预算。保留同一会话、工具现场和当前模型。
-            for attempt in range(MAX_REPAIRS + 1):
+            while True:
                 result = Runner.run_streamed(agent, history, max_turns=max_turns)
-                async for event in result.stream_events():
-                    if event.type != 'raw_response_event':
-                        continue
-                    data = event.data
-                    if data.type == 'response.output_text.delta' and data.delta:
-                        text_chars += len(data.delta)
-                    elif data.type == 'response.output_item.added' and data.item.type == 'function_call':
-                        tool_seen = True
+                async for _ in result.stream_events():
+                    pass
                 requests += result.context_wrapper.usage.requests
                 if not isinstance(result.final_output, str):
                     raise DebugExecutionError('流式调用结束后没有返回有效的最终文本')
                 corrections = []
                 if knowledge_required and not receipts:
                     corrections.append('未取得有效知识库检索证据。请调整关键词重新检索并核对交付文件。')
-                if inspect_output:
-                    scan = inspect_output()
-                    if not scan.files and not scan.error and attempt < MAX_REPAIRS:
-                        repairs += 1
-                        corrections.append(
-                            f'第 {repairs} 次文件补救。没有合格的交付文件，{scan.missing_detail()}。'
-                            '请先用工具检查 /tmp 和 /output。如有已生成的业务文件，请将其保存到 /output 根目录，'
-                            '否则请根据原始任务直接生成所需文件。使用支持的格式和绝对路径，确认文件非空。'
-                            '不要重复已完成的业务操作，不要用占位文件或完成说明代替交付物。')
-                if not corrections or attempt == MAX_REPAIRS:
+                scan = inspect_output() if inspect_output else None
+                file_error = scan.validation_error() if scan else ''
+                if file_error:
+                    corrections.append(
+                        f'第 {repairs + 1} 次文件补救。{file_error}。'
+                        '请检查 /tmp 和 /output，修正文件数量、大小和格式，直接补交合格文件到 /output。'
+                        '不要重复已完成的业务操作，不要用占位文件或完成说明代替交付物。')
+                if not corrections or not await route.retry('；'.join(corrections)):
                     break
+                if file_error:
+                    repairs += 1
                 history = result.to_input_list()
                 history.append({'role': 'user', 'content': '\n'.join(corrections)})
         if knowledge_required and not receipts:
@@ -183,9 +176,9 @@ async def call_agent(prompt: str, *, on_attempt_failure=None, on_fallback=None,
     return result.final_output.strip(), {
         'knowledge_search_ids': sorted(receipts),
         'knowledge_receipts': [{'search_id': sid, 'tool_call_id': call_id} for sid, call_id in receipts.items()],
-        'model': route.active_model_name,
-        'model_route': route.route, 'agent_sdk': 'openai-agents',
-        'artifact_repairs': repairs, 'tool_seen': tool_seen,
+        'model': route.current.active_model_name,
+        'model_route': route.current.route, 'agent_sdk': 'openai-agents',
+        'artifact_repairs': repairs, 'tool_seen': route.tool_seen,
         'num_turns': requests, 'duration_ms': round((time.monotonic() - start) * 1000),
     }
 
@@ -212,13 +205,24 @@ def main() -> int:
             raise DebugExecutionError('在线调试执行器必须由 Docker 按任务启动')
         sys.path.insert(1, '/input')
         from keenrobot_debug_artifacts import scan_output
+        from keenrobot_debug_retry import DebugRetries, RETRY_PREFIX, request_plan
         from keenrobot_sandbox_agents import protect_process_environment, safe_error_text
+
+        def report_retry(number, reason):
+            print(RETRY_PREFIX + json.dumps({
+                'number': number, 'reason': safe_error_text(reason, limit=300),
+            }, ensure_ascii=False), flush=True)
+
+        async def refresh_routes(number, failed):
+            return await request_plan(INPUT_ROOT, number, failed)
 
         protect_process_environment()
         OUTPUT_ROOT.mkdir(parents=True, exist_ok=True)
         result, summary = asyncio.run(call_agent(
             build_prompt(request), on_attempt_failure=report_attempt_failure, on_fallback=report_fallback,
-            inspect_output=lambda: scan_output(OUTPUT_ROOT)))
+            inspect_output=lambda: scan_output(OUTPUT_ROOT),
+            refresh_routes=refresh_routes if request.get('refresh_routes') else None,
+            retries=DebugRetries(request.get('retries_used', 0), report_retry)))
         scan = scan_output(OUTPUT_ROOT)
         result_files = [path.relative_to(OUTPUT_ROOT).as_posix() for path, _ in scan.files]
         error = scan.validation_error()

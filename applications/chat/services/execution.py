@@ -29,17 +29,18 @@ from applications.chat.services.attachments import (
     retain_task_uploads, stage_attachments, stage_previous_attachments, task_upload_dir,
 )
 from applications.chat.services.history_files import history_store, schedule_history, sync_history, write_history_events
-from applications.chat.services.model_health import direct_order, health, model_load
+from applications.chat.services.model_health import ModelReservation, direct_order, health
 from applications.conversation.exceptions import ConversationBusinessError
 from applications.conversation.services.artifact_workbook import STANDARD_CASE_HEADER, read_workbook
 from applications.user.models.user_model import User
 from applications.wrq.agent.services.skill_catalog_service import SkillCatalogService
 from applications.wrq.agent.services.skill_knowledge_scope import visible_skill_knowledge
 from applications.wrq.markdown_storage import read_markdown
+from applications.zhaoyunlong.services import debug_retry
 from configure import LOGGER, PROJECT_CONFIG
 from services.model_gateway import fallback_model_fields, initial_model_fields, sandbox_model_environment
 from services.docker_paths import docker_source
-from services.sandbox_agents import DEFAULT_MODEL_OUTPUT_TOKENS
+from services.sandbox_agents import DEFAULT_MODEL_OUTPUT_TOKENS, safe_error_text
 from applications.chat.services.task_diagnostics import TaskDiagnostics, capture_container, drain_stderr, record_event
 
 _workers = set()
@@ -233,7 +234,8 @@ async def build_request(task, conversation):
         messages.append({'id': row.id, 'role': row.role, 'content': content})
         remaining -= len(content)
     metadata = next((entry['data'] for entry in events if entry.get('type') == 'created'), {})
-    return {'page_context': snapshot.get('context'), 'model': task.model, 'skills': skills, 'knowledge': knowledge, 'messages': list(reversed(messages)),
+    return {'auto_model': snapshot.get('auto_model') is True,
+            'page_context': snapshot.get('context'), 'model': task.model, 'skills': skills, 'knowledge': knowledge, 'messages': list(reversed(messages)),
             'summary': metadata.get('summary') or '', 'older_messages': list(reversed(older)),
             'creator': task.runtime_context, 'case_workbook_headers': STANDARD_CASE_HEADER}, packages
 
@@ -289,7 +291,43 @@ async def _event_lines(reader, flush_response, next_flush):
             await asyncio.gather(pending, return_exceptions=True)
 
 
-async def _read_events(process, task, assistant_id, skill_ids, user_id, input_dir=None, task_timeout=None, diagnostics=None):
+def _record_retry(retries, reason, diagnostics):
+    number = retries.used + 1
+    reason = safe_error_text(reason, limit=300, secrets=diagnostics.secrets if diagnostics else ())
+    retries.record(number, reason)
+    delay = debug_retry.RETRY_DELAYS[number - 1]
+    if diagnostics:
+        diagnostics.update(retry_count=number)
+        diagnostics.event('model_retry', number=number, delay=delay, reason=reason)
+    return delay
+
+
+async def _reply_to_reselection(process, task, event, refresh_routes, diagnostics):
+    number, call_id = event['number'], event['call_id']
+    failed = {tuple(pair) for pair in event['failed'] if isinstance(pair, list)
+              and len(pair) == 2 and pair[0] in ('direct', 'ccr') and isinstance(pair[1], str)}
+    if not await ChatTask.filter(id=task.id, status='running').exists():
+        raise RuntimeError('任务已停止')
+    try:
+        async with asyncio.timeout(10):
+            selected = await refresh_routes(failed)
+        plan = debug_retry.route_plan(selected) if selected else {'unavailable': True}
+    except Exception as exc:
+        if diagnostics:
+            diagnostics.event('model_reselect_error', number=number, error_type=type(exc).__name__)
+        plan = {}
+    if not await ChatTask.filter(id=task.id, status='running').exists():
+        raise RuntimeError('任务已停止')
+    if diagnostics:
+        diagnostics.event('model_reselect', number=number, plan=plan)
+    process.stdin.write((json.dumps({'call_id': call_id, 'plan': plan}) + '\n').encode())
+    await process.stdin.drain()
+
+
+async def _read_events(process, task, assistant_id, skill_ids, user_id, input_dir=None, task_timeout=None,
+                       diagnostics=None, retries=None, refresh_routes=None):
+    retries = retries or debug_retry.DebugRetries()
+    last_selection = retries.used
     result, response, flushed_response, last_flush = None, '', '', 0.0
     fallback_count = 0
     assistant_message = ChatMessage.filter(id=assistant_id)
@@ -406,6 +444,26 @@ async def _read_events(process, task, assistant_id, skill_ids, user_id, input_di
                     await acknowledge_answer(task.id, event.get('id'))
                 elif event.get('type') == 'session' and isinstance(event.get('id'), str):
                     await ChatTask.filter(id=task.id).update(sdk_session_id=event['id'][:128])
+                elif event.get('type') == 'model_retry':
+                    number = event.get('number')
+                    if type(number) is not int or number != retries.used + 1 or retries.exhausted:
+                        continue
+                    delay = _record_retry(retries, str(event.get('reason', '')), diagnostics)
+                    if task_timeout and task_timeout.when() is not None:
+                        task_timeout.reschedule(task_timeout.when() + delay)
+                    # 保留前面已完成的工具轮。新正文从失败请求开始的位置继续展示。
+                    rollback = event.get('rollback')
+                    if type(rollback) is int and 0 < rollback <= len(response):
+                        response = response[:-rollback]
+                        await flush_response()
+                elif event.get('type') == 'model_reselect':
+                    number, call_id = event.get('number'), event.get('call_id')
+                    if (not refresh_routes or type(number) is not int or not last_selection < number == retries.used
+                            or not isinstance(call_id, str) or not re.fullmatch('[0-9a-f]{32}', call_id)
+                            or not isinstance(event.get('failed'), list)):
+                        continue
+                    last_selection = number
+                    await _reply_to_reselection(process, task, event, refresh_routes, diagnostics)
                 elif event.get('type') == 'model_fallback':
                     event.setdefault('route', 'direct')  # 兼容旧版仅支持切换到直连的事件
                     fields = fallback_model_fields(event, fallback_count, secrets=diagnostics.secrets if diagnostics else ())
@@ -716,11 +774,37 @@ async def execute_task(task_id):
             status='running', started_at=datetime.now(), heartbeat_at=datetime.now(), worker_host=socket.gethostname()):
         return
     await task.refresh_from_db()
-    async with model_load.track(task.model, f'chat:{task.assistant_message_id}'):
-        await _execute_claimed_task(task, expects_uploads)
+    async with ModelReservation(task.model, f'chat:{task.assistant_message_id}') as reservation:
+        await _execute_claimed_task(task, expects_uploads, reservation)
 
 
-async def _execute_claimed_task(task, expects_uploads):
+async def _prepare_model(task, auto_model, reservation, retries, diagnostics):
+    """排队期间模型可能下线。只重试选模，和后续沙箱共用同一份次数。"""
+    while True:
+        try:
+            if auto_model and retries.used:
+                environment = await reservation.reselect(set(), sandbox_model_environment)
+                if not environment:
+                    raise RuntimeError('当前没有可用的健康模型')
+                return environment
+            order = direct_order(await health(refresh=bool(retries.used)))
+            return await asyncio.to_thread(sandbox_model_environment, task.model, direct_order=order)
+        except RuntimeError as exc:
+            if retries.exhausted:
+                raise
+            delay = _record_retry(retries, str(exc), diagnostics)
+        # 容器尚未启动，等待期间由这里维护心跳并响应用户停止。
+        for second in range(delay):
+            await asyncio.sleep(1)
+            running = ChatTask.filter(id=task.id, status='running')
+            if not await running.exists():
+                raise RuntimeError('任务已停止')
+            if (second + 1) % 10 == 0:
+                await running.update(heartbeat_at=datetime.now())
+
+
+async def _execute_claimed_task(task, expects_uploads, reservation):
+    retries = debug_retry.DebugRetries()
     task_id = task.id
     process = watcher = None
     name = None
@@ -743,9 +827,9 @@ async def _execute_claimed_task(task, expects_uploads):
         if expects_uploads and not task_upload_dir(task.id).is_dir():
             raise RuntimeError('附件已失效，请重新上传')
         request, packages = await build_request(task, conversation)
-        # 排队期间健康状态可能改变。沙箱启动时只读缓存，不额外触发模型请求。
-        order = direct_order(await health(refresh=False))
-        environment = await asyncio.to_thread(sandbox_model_environment, task.model, direct_order=order)
+        phase = 'select_model'
+        environment = await _prepare_model(task, request.get('auto_model'), reservation, retries, diagnostics)
+        request['retries_used'] = retries.used
         diagnostics.set_secrets(environment)
         fields = initial_model_fields(environment)
         await ChatTask.filter(id=task.id, status='running').update(**fields)
@@ -758,6 +842,11 @@ async def _execute_claimed_task(task, expects_uploads):
             if value := setting.strip():
                 environment[variable] = value
         request['model'] = environment['OPENAI_MODEL']
+
+        async def refresh_routes(failed):
+            return await reservation.reselect(failed, sandbox_model_environment,
+                                              vision=environment.get('AGENT_USE_VISION') == 'true')
+
         phase = 'prepare_sandbox'
         work_root = Path(PROJECT_CONFIG.OUTPUT_DATAGRAM_DIR).resolve() / 'chat_work'
         work_root.mkdir(parents=True, exist_ok=True)
@@ -766,6 +855,7 @@ async def _execute_claimed_task(task, expects_uploads):
         input_dir.mkdir(); output_dir.mkdir()
         runtime = Path(__file__).resolve().parents[3] / 'services' / 'sandbox_agents.py'
         shutil.copyfile(runtime, input_dir / 'keenrobot_sandbox_agents.py')
+        shutil.copyfile(debug_retry.__file__, input_dir / 'keenrobot_debug_retry.py')
         from .creator_service import stage_creator
         await asyncio.to_thread(stage_creator, task.runtime_context, input_dir)
         await ChatTask.filter(id=task.id, status='running').update(workspace_key=temporary.relative_to(Path(PROJECT_CONFIG.OUTPUT_DATAGRAM_DIR).resolve()).as_posix(), runtime_context=task.runtime_context)
@@ -804,7 +894,8 @@ async def _execute_claimed_task(task, expects_uploads):
             async with asyncio.timeout(PROJECT_CONFIG.CHAT_SANDBOX_TIMEOUT_SECONDS) as task_timeout:
                 answer = await _read_events(process, task, task.assistant_message_id,
                                             {s['id'] for s in request['skills']}, conversation.user_id,
-                                            input_dir=input_dir, task_timeout=task_timeout, diagnostics=diagnostics)
+                                            input_dir=input_dir, task_timeout=task_timeout, diagnostics=diagnostics,
+                                            retries=retries, refresh_routes=refresh_routes if request.get('auto_model') else None)
                 returncode = await process.wait()
                 diagnostics.event('docker_client_finished', returncode=returncode, result_received=answer is not None)
                 diagnostics.update(docker_exit_code=returncode, result_received=answer is not None)
@@ -893,6 +984,8 @@ async def _execute_claimed_task(task, expects_uploads):
         LOGGER.warning('悬浮窗任务执行失败: task_id={}, type={}', task_id, type(exc).__name__)
         try:
             error = '；'.join([*context, detail])
+            if retries.history:
+                error = error[:2000] + '；重试记录：' + '；'.join(retries.history)
             if diagnostics:
                 error = diagnostics.redact(error)
             await ChatTask.filter(id=task_id, status__in=['running', 'waiting_input']).update(

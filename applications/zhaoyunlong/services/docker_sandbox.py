@@ -38,6 +38,8 @@ class SandboxConfig:
     network: str = "bridge"
     max_output_bytes: int = 200_000
     on_stdout_line: Callable[[str], None] | None = None
+    # 宿主机按已发生的后台重试核算等待时长，不能由模型指定延长秒数。
+    retry_wait_seconds: Callable[[], int] | None = None
 
 
 @dataclass(frozen=True)
@@ -172,7 +174,16 @@ class DockerSandboxRunner:
                 output = readers.submit(_read_output, process.stdout, config.max_output_bytes, config.on_stdout_line)
                 errors = readers.submit(_read_output, process.stderr, config.max_output_bytes)
                 try:
-                    exit_code = process.wait(timeout=config.timeout_seconds)
+                    timeout, credited = config.timeout_seconds, 0
+                    while True:
+                        try:
+                            exit_code = process.wait(timeout=timeout)
+                            break
+                        except subprocess.TimeoutExpired:
+                            waited = config.retry_wait_seconds() if config.retry_wait_seconds else 0
+                            if waited <= credited:
+                                raise
+                            timeout, credited = waited - credited, waited
                     status = "succeeded" if exit_code == 0 else "failed"
                 except subprocess.TimeoutExpired:
                     try:
