@@ -4,7 +4,7 @@ import { modelOption } from '../src/lib/assistantModelHealth.ts'
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { useAuthStore } from '../src/stores/authStore.ts'
-import { getChatTask, listChatMessages, listChatTasks, streamChatTask } from '../src/api/assistant.ts'
+import { getChatTask, listChatMessages, loadChatHistory, listChatTasks, streamChatTask } from '../src/api/assistant.ts'
 import { applyTaskReply, mergeConversationHistory, mergePolledTasks } from '../src/lib/assistantReply.ts'
 import { ConversationIdentifier, FailureReason, TaskIdentifier } from '../src/components/assistant/ReplyDiagnostics.tsx'
 
@@ -130,4 +130,33 @@ test('模型上次检测失败或繁忙时，重新探测期间仍不可选，�
   assert.equal(modelOption({ status: 'healthy', latencyMs: 500 }).disabled, false)
   assert.equal(modelOption().disabled, true)
   assert.equal(modelOption({ status: 'checking', stale: true }).disabled, false)
+})
+
+
+test('会话正文不可用时保留任务和产物，重新加载后退出只读状态', async () => {
+  const original = globalThis.fetch
+  useAuthStore.getState().setSession({ token: 'history-token', username: 'tester', alias: 'Tester' })
+  let unavailable = true
+  globalThis.fetch = async (input, options) => {
+    const url = new URL(input, 'http://local')
+    assert.equal(url.pathname, '/chat/message/list')
+    assert.equal(url.searchParams.get('conversation_id'), 'c1')
+    assert.equal(options.headers.token, 'history-token')
+    return Response.json({ status: 'success', history_unavailable: unavailable || undefined,
+      data: [{ id: 4, role: 'assistant', content: unavailable ? '' : '已恢复', task_id: 166, task_status: 'success',
+        created_time: '2026-12-08T15:29:00+08:00', artifacts: [{artifact_id: '42', file_name: '用例.xlsx', artifact_type: 'test_case'}] }] })
+  }
+  try {
+    const page = await loadChatHistory('c1')
+    assert.equal(page.unavailable, true)
+    assert.equal(page.messages[0].taskId, 166)
+    assert.equal(page.messages[0].artifacts[0].fileName, '用例.xlsx')
+    unavailable = false
+    const restored = await loadChatHistory('c1')
+    assert.equal(restored.unavailable, false)
+    assert.equal(restored.messages[0].text, '已恢复')
+  } finally {
+    globalThis.fetch = original
+    useAuthStore.getState().setSession(null)
+  }
 })
