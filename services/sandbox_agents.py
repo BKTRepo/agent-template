@@ -450,25 +450,45 @@ def safe_error_text(message, *, limit=800, secrets=()):
     return message if len(message) <= limit else message[:limit - 1] + '…'
 
 
-def workspace_tools(work_dir, *, trace=None, input_roots=None, output_dir=Path('/output'), document_tools=None):
-    work_dir = Path(work_dir).resolve()
-    writable = (work_dir, output_dir.resolve())
-    readable = (*writable, *(input_roots if input_roots is not None else (Path('/input'),)))
+_PRIVATE_NAMES = frozenset({
+    '__pycache__', 'id_rsa', 'id_ed25519', 'keenrobot_sandbox_agents.py', 'keenrobot_debug_retry.py',
+})
+
+
+def workspace_tools(work_dir, *, trace=None, input_roots=(), output_dir=Path('/output'), document_tools=None,
+                    allow_shell=False):
+    # Only the dedicated online-debug runner opts in. Missing input grants never enable Bash.
+    work_dir = Path(work_dir).absolute()
+    writable = (work_dir, output_dir.absolute())
+
+    def readable():
+        # Skill directories are granted individually after dispatch acknowledgement.
+        return (*writable, *input_roots)
 
     def checked(path, roots):
-        candidate = (work_dir / path).resolve()
-        if not any(candidate.is_relative_to(root) for root in roots):
+        candidate = work_dir / path
+        root = next((r for r in roots if candidate.is_relative_to(r)), None)
+        if root is None or '..' in candidate.parts:
             raise ValueError('路径不在本次任务的允许目录内')
+        if not allow_shell:
+            parts = candidate.relative_to(root).parts
+            if any(part.startswith('.') or part.lower() in _PRIVATE_NAMES
+                   or part.lower().endswith(('.pem', '.key', '.p12', '.pfx')) for part in parts):
+                raise ValueError('不允许访问敏感文件')
+        if candidate.resolve() != candidate:
+            raise ValueError('不允许访问链接路径')
         return candidate
 
     def files(directory, pattern):
         # Match from a validated directory and never follow a symlink out of the allowed roots.
         if Path(pattern).is_absolute() or '..' in Path(pattern).parts:
             raise ValueError('请使用目录内的相对匹配模式')
-        base = checked(directory, readable)
+        base = checked(directory, readable())
         for entry in base.glob(pattern):
-            if not entry.is_symlink() and any(entry.resolve().is_relative_to(root) for root in readable):
-                yield entry
+            try:
+                yield checked(entry, readable())
+            except (ValueError, OSError, RuntimeError):
+                continue
 
     @function_tool(name_override='Read', strict_mode=False)
     def read(path: str, offset: int = 1, limit: int = 200) -> str:
@@ -476,7 +496,7 @@ def workspace_tools(work_dir, *, trace=None, input_roots=None, output_dir=Path('
         from itertools import islice
         if offset < 1 or limit < 1:
             raise ValueError('行号和行数必须为正整数')
-        source = checked(path, readable)
+        source = checked(path, readable())
         start, stop = offset - 1, offset - 1 + min(limit, 500)
         if source.suffix.lower() == '.pdf':
             import pymupdf
@@ -529,10 +549,10 @@ def workspace_tools(work_dir, *, trace=None, input_roots=None, output_dir=Path('
         target.write_text(text.replace(old_text, new_text, 1), encoding='utf-8')
         return f'已更新 {target}'
 
-    if input_roots is not None:
+    if not allow_shell:
         tools = [read, glob, grep, write, edit]
         if document_tools:
-            tools.extend(document_tools(lambda path: checked(path, readable), lambda path: checked(path, writable)))
+            tools.extend(document_tools(lambda path: checked(path, readable()), lambda path: checked(path, writable)))
         return tools
 
     @function_tool(name_override='Bash', strict_mode=False)

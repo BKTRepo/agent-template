@@ -10,11 +10,27 @@ from agents import function_tool
 def chat_workspace_tools(work_dir, *, creator=False, input_dir=Path('/input'), output_dir=Path('/output')):
     from keenrobot_sandbox_agents import workspace_tools
 
-    inputs = [input_dir / name for name in ('attachments', 'previous-attachments', 'previous-artifacts', 'skills')]
+    inputs = [input_dir / name for name in ('attachments', 'previous-attachments', 'previous-artifacts')]
     if creator:
         inputs.extend(input_dir / name for name in ('system_skills/skill-creator', 'creator_context.json', 'previous-skill.zip'))
-    return workspace_tools(work_dir, input_roots=inputs, output_dir=output_dir,
-                           document_tools=document_tools)
+    def grant_skill(skill_id):
+        key = str(skill_id)
+        if not key.isascii() or not key.isdecimal():
+            raise ValueError('技能编号无效')
+        root = input_dir / 'skills' / key
+        if root not in inputs:
+            inputs.append(root)
+        return str(root)
+
+    # Runtime temporary files and the working directory itself are never model-visible.
+    scratch = work_dir / 'files'
+    scratch.mkdir(mode=0o700, exist_ok=True)
+    tools = workspace_tools(scratch, input_roots=inputs, output_dir=output_dir,
+                            document_tools=document_tools)
+    allowed = {'Read', 'Glob', 'Grep', 'Write', 'Edit', 'ReadDocument', 'WriteSpreadsheet', 'WriteDocument'}
+    if creator:
+        allowed.add('PackSkill')
+    return [tool for tool in tools if tool.name in allowed], grant_skill
 
 
 def document_tools(read_path, write_path):

@@ -7,6 +7,7 @@ from fastapi import HTTPException
 from tortoise.transactions import in_transaction
 from applications.chat.models.chat_model import ChatConversation, ChatMessage, ChatTask
 from applications.chat.models.creator_model import ChatUserQuestion
+from applications.chat.services.prompt_guard import check_answers
 from configure import PROJECT_CONFIG
 
 ACTIVE = ['pending', 'running', 'waiting_input', 'cancelling', 'recovering']
@@ -115,6 +116,7 @@ def normalize_answers(row, answers, response):
 
 async def submit_answer(body, user, attachment_refs=None):
     row, task = await owned_question(body.question_id, user)
+    check_answers(body.answers, body.response)
     answers = normalize_answers(row, body.answers, body.response)
     async with in_transaction() as db:
         current_task = await ChatTask.filter(id=task.id).using_db(db).select_for_update().first()

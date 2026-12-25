@@ -12,6 +12,7 @@ from applications.chat.services.page_context import resolve_page_context, reques
 from datetime import datetime
 
 from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
+from applications.chat.services.prompt_guard import check_answers, require_safe_prompt
 from starlette.responses import JSONResponse, StreamingResponse
 from tortoise import connections
 from tortoise.transactions import in_transaction
@@ -384,6 +385,7 @@ async def submit_message(conversation_id, content, selected_model, user, directo
     auto_title = None
     reservation = model = None
     try:
+        require_safe_prompt(content)
         page_context = await resolve_page_context(context, user)
         source_snapshot = None
         if source_task_id:
@@ -514,6 +516,7 @@ async def answer_clarification(body: ClarificationInput, user: User = DependAuth
     if task.status != 'running':
         raise HTTPException(409, '任务已结束，无法提交回答')
     try:
+        check_answers(body.answers)
         accepted = await submit(task.id, body.request_id, body.answers)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
@@ -596,6 +599,7 @@ async def retry_task(old, user, directory=None):
                 raise HTTPException(409, '请等待当前会话任务结束后再重试')
             original_message = await ChatMessage.filter(id=old.user_message_id).using_db(conn).first()
             contents, snapshots = await _require_history(conversation, conn)
+            require_safe_prompt(contents.get(old.user_message_id) or '')
             snapshot = snapshots.get(old.id,
                 {'context': None, 'skills': list(conversation.skills or []), 'knowledge_bases': list(conversation.knowledge_bases or [])})
             if not directory and snapshot.get('attachments'):

@@ -41,6 +41,7 @@ from configure import LOGGER, PROJECT_CONFIG
 from services.model_gateway import fallback_model_fields, initial_model_fields, sandbox_model_environment
 from services.docker_paths import docker_source
 from services.sandbox_agents import DEFAULT_MODEL_OUTPUT_TOKENS, safe_error_text
+from applications.chat.services.prompt_guard import unsafe_prompt, require_safe_prompt
 from applications.chat.services.task_diagnostics import TaskDiagnostics, capture_container, drain_stderr, record_event
 
 _workers = set()
@@ -205,6 +206,7 @@ async def build_request(task, conversation):
     question = contents.get(task.user_message_id)
     if question is None:
         raise RuntimeError('用户消息正文不存在，请检查会话文件')
+    require_safe_prompt(question)
     if task.runtime_context:
         knowledge_ids.update(task.runtime_context.get('target', {}).get('knowledge_ids', []))
     if knowledge_ids:
@@ -224,6 +226,8 @@ async def build_request(task, conversation):
         if not row.content and row.role != 'user':
             continue
         content = row.content or '[用户上传了附件]'
+        if row.id != task.user_message_id and unsafe_prompt(content):
+            continue
         if older or len(content) > remaining:
             if row.id == task.user_message_id:
                 raise ValueError('本次输入过长，请缩短后重试')
@@ -232,9 +236,11 @@ async def build_request(task, conversation):
         messages.append({'id': row.id, 'role': row.role, 'content': content})
         remaining -= len(content)
     metadata = next((entry['data'] for entry in events if entry.get('type') == 'created'), {})
+    summary = metadata.get('summary') or ''
     return {'auto_model': snapshot.get('auto_model') is True,
             'page_context': snapshot.get('context'), 'model': task.model, 'skills': skills, 'knowledge': knowledge, 'messages': list(reversed(messages)),
-            'summary': metadata.get('summary') or '', 'older_messages': list(reversed(older)),
+            'summary': '' if unsafe_prompt(summary) else summary,
+            'older_messages': list(reversed(older)),
             'creator': task.runtime_context, 'case_workbook_headers': STANDARD_CASE_HEADER}, packages
 
 

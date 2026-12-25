@@ -107,7 +107,7 @@ async def call_agent(prompt: str, *, on_attempt_failure=None, on_fallback=None,
         max_turns = positive_setting('AGENT_MAX_TURNS', 100)
         async with AsyncExitStack() as stack:
             await stack.enter_async_context(route)
-            tools = workspace_tools('/tmp')
+            tools = workspace_tools('/tmp', input_roots=(Path('/input'),), allow_shell=True)
             if knowledge_required:
                 phase = '启动知识检索工具'
                 mcp = await stack.enter_async_context(MCPServerStdio(
