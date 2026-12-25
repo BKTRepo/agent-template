@@ -1,5 +1,6 @@
 import { authFetch } from './authFetch'
 import type { AuthSession } from '@/stores/authStore'
+import { encryptLoginPassword } from '@/lib/loginEncryption'
 
 interface UserProfile { id?: string | number; username: string; alias?: string; is_active?: boolean; state?: number }
 
@@ -8,17 +9,34 @@ export function formatAuthErrorMessage(message: string): string {
 }
 
 export async function login(username: string, password: string, signal?: AbortSignal): Promise<AuthSession> {
+  if (globalThis.isSecureContext === false || !globalThis.crypto?.subtle) {
+    throw new Error('当前环境不支持安全登录，请使用支持 Web Crypto 的浏览器并通过安全连接访问。')
+  }
+  const account = username.trim()
+  const keyResponse = await fetch('/base/auth/password-key', {
+    method: 'POST', signal, cache: 'no-store', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username: account }),
+  }).catch(error => {
+    if (signal?.aborted) throw error
+    throw new Error('无法连接登录服务，请稍后重试。')
+  })
+  const keyBody = await keyResponse.json().catch(() => null)
+  if (!keyResponse.ok || keyBody?.status !== 'success' || !keyBody.data) {
+    throw new Error(formatAuthErrorMessage(keyBody?.message || keyBody?.detail || '无法获取登录加密信息，请稍后重试。'))
+  }
+  const encryptedCredentials = await encryptLoginPassword(account, password, keyBody.data)
   let response: Response
   try {
     response = await fetch('/base/auth/access_token', { method: 'POST', signal, headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ username: username.trim(), password }) })
+      body: JSON.stringify(encryptedCredentials) })
   } catch (error) {
     if (signal?.aborted) throw error
     throw new Error('无法连接登录服务，请稍后重试。')
   }
   const body = await response.json().catch(() => null)
   if (!response.ok || body?.status !== 'success') {
-    throw new Error(formatAuthErrorMessage(body?.message || '登录失败，请检查账号和密码。'))
+    const detail = typeof body?.detail === 'string' ? body.detail : ''
+    throw new Error(formatAuthErrorMessage(body?.message || detail || '登录失败，请检查账号和密码。'))
   }
   const user = body.data
   if (!user || typeof user.access_token !== 'string' || !user.access_token || typeof user.username !== 'string' || !user.username) {
