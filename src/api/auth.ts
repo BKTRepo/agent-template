@@ -8,6 +8,7 @@ export function formatAuthErrorMessage(message: string): string {
 }
 
 export async function login(username: string, password: string, signal?: AbortSignal): Promise<AuthSession> {
+  if (window.location.protocol !== 'https:') throw new Error('请使用 HTTPS 地址登录平台。')
   let response: Response
   try {
     response = await fetch('/base/auth/access_token', { method: 'POST', signal, headers: { 'Content-Type': 'application/json' },
@@ -18,7 +19,7 @@ export async function login(username: string, password: string, signal?: AbortSi
   }
   const body = await response.json().catch(() => null)
   if (!response.ok || body?.status !== 'success') {
-    throw new Error(formatAuthErrorMessage(body?.message || '登录失败，请检查账号和密码。'))
+    throw new Error(formatAuthErrorMessage(body?.message || body?.detail || '登录失败，请检查账号和密码。'))
   }
   const user = body.data
   if (!user || typeof user.access_token !== 'string' || !user.access_token || typeof user.username !== 'string' || !user.username) {
@@ -36,4 +37,19 @@ export async function currentUser(signal?: AbortSignal): Promise<UserProfile> {
   }
   if (!body.data?.username || body.data.is_active === false || body.data.state === 1) throw new Error('账号状态不可用，请联系管理员。')
   return body.data
+}
+
+export async function logout(token: string): Promise<void> {
+  const controller = new AbortController()
+  const timeout = setTimeout(() => controller.abort(), 10000)
+  try {
+    const response = await fetch('/base/auth/logout', {
+      method: 'POST', headers: { token }, signal: controller.signal,
+    })
+    const body = await response.json().catch(() => null)
+    if (response.status === 401 || body?.code === '400401') return
+    if (!response.ok || body?.status !== 'success') throw new Error('退出未完成，请重试。')
+  } finally {
+    clearTimeout(timeout)
+  }
 }

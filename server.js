@@ -64,6 +64,9 @@ function buildProxyHeaders(req, target, realtime) {
   for (const [key, value] of Object.entries(req.headers)) {
     if (!HOP_BY_HOP.has(key.toLowerCase())) headers[key] = value
   }
+  headers['x-forwarded-proto'] = req.socket.encrypted ? 'https' : 'http'
+  delete headers.forwarded
+  delete headers['x-forwarded-for']
   headers.host = target.host
   if (!headers.token && realtime && process.env.REALTIME_DEBUG_TOKEN) headers.token = process.env.REALTIME_DEBUG_TOKEN
   if (!headers.token && !realtime && !req.url.startsWith('/overview/') && (process.env.SKILL_API_TOKEN || process.env.REALTIME_DEBUG_TOKEN)) {
@@ -123,7 +126,12 @@ function spaFallback(res) {
   }
 }
 
-const server = http.createServer((req, res) => {
+const server = https.createServer({
+  cert: fs.readFileSync(process.env.PLATFORM_TLS_CERT || '/run/platform-tls/fullchain.pem'),
+  key: fs.readFileSync(process.env.PLATFORM_TLS_KEY || '/run/platform-tls/privkey.pem'),
+  minVersion: 'TLSv1.2',
+}, (req, res) => {
+  res.setHeader('Strict-Transport-Security', 'max-age=31536000')
   let pathname
   try {
     pathname = decodeURIComponent(new URL(req.url, 'http://localhost').pathname)
@@ -162,7 +170,7 @@ server.listen(PORT, () => {
   const line = '-'.repeat(56)
   console.log(line)
   console.log('[znfwdd] 前端静态资源目录 :', DIST)
-  console.log(`[znfwdd] 前端访问地址     : http://localhost:${PORT}`)
+  console.log(`[znfwdd] 前端访问地址     : https://localhost:${PORT}`)
   console.log(`[znfwdd] 后端接口代理     : ${PROXY_PREFIXES.join(', ')}  ->  ${BACKEND}`)
   console.log(line)
 })

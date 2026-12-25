@@ -58,11 +58,14 @@ export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, process.cwd(), '')
   // 默认将两类接口代理到同一个后端；保留各自 TARGET 变量，供确有拆分部署时覆盖。
   const backendTarget = env.BACKEND_URL || 'http://127.0.0.1:8519'
+  const tls = env.PLATFORM_TLS_CERT && env.PLATFORM_TLS_KEY
+    ? { cert: readFileSync(env.PLATFORM_TLS_CERT), key: readFileSync(env.PLATFORM_TLS_KEY) } : undefined
   const platformProxy: ProxyOptions = {
     target: env.SKILL_BACKEND_TARGET || backendTarget,
     changeOrigin: true,
     configure(proxy) {
       proxy.on('proxyReq', request => {
+        request.setHeader('x-forwarded-proto', tls ? 'https' : 'http')
         // 优先保留当前登录用户的 token，环境配置仅作未携带 token 时的兼容回退。
         const token = env.SKILL_API_TOKEN || env.REALTIME_DEBUG_TOKEN
         if (token && !request.getHeader('token')) request.setHeader('token', token)
@@ -76,6 +79,7 @@ export default defineConfig(({ mode }) => {
     proxyTimeout: 660_000,
     configure(proxy) {
       proxy.on('proxyReq', request => {
+        request.setHeader('x-forwarded-proto', tls ? 'https' : 'http')
         const token = env.REALTIME_DEBUG_USE_SKILL_TOKEN === 'true' ? env.SKILL_API_TOKEN : env.REALTIME_DEBUG_TOKEN
         if (token && !request.getHeader('token')) request.setHeader('token', token)
       })
@@ -103,6 +107,7 @@ export default defineConfig(({ mode }) => {
     esbuildOptions: { target: 'chrome90' },
   },
   server: {
+    https: tls,
     host: '0.0.0.0',
     port: 5174,
     proxy: {
@@ -113,6 +118,7 @@ export default defineConfig(({ mode }) => {
       '/knowledge-bases': platformProxy,
       '/assistant': platformProxy,
       '/base': platformProxy,
+      '/user': platformProxy,
       '/health': platformProxy,
       '/api': platformProxy,
       '/docs': {
@@ -138,6 +144,7 @@ export default defineConfig(({ mode }) => {
   },
   // `vite preview` 同样代理接口, 便于本地以接近生产的方式自前端端口验证
   preview: {
+    https: tls,
     port: 4173,
     proxy: {
       '/realtime-test-case-gen': realtimeProxy,
@@ -147,6 +154,7 @@ export default defineConfig(({ mode }) => {
       '/knowledge-bases': platformProxy,
       '/assistant': platformProxy,
       '/base': platformProxy,
+      '/user': platformProxy,
       '/health': platformProxy,
       '/api': platformProxy,
       '/docs': { target: 'http://127.0.0.1:8519', changeOrigin: true },
