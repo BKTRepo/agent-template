@@ -9,6 +9,23 @@ from core.middlewares.auth_middleware import auth_middleware
 
 
 class AuthMiddlewareTests(unittest.IsolatedAsyncioTestCase):
+    async def test_credential_routes_require_https(self):
+        app = FastAPI()
+        app.add_middleware(BaseHTTPMiddleware, dispatch=auth_middleware)
+        paths = ('/base/auth/access_token', '/base/auth/password-key', '/user/create',
+                 '/user/update_password', '/user/reset_password')
+        for path in paths:
+            app.add_api_route(path, lambda: {'status': 'success'}, methods=['POST'])
+        for scheme in ('http', 'https'):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url=f'{scheme}://test') as client:
+                for path in paths:
+                    response = await client.post(path, json={})
+                    if scheme == 'http':
+                        self.assertEqual(response.status_code, 403)
+                        self.assertEqual(response.json()['message'], '请通过 HTTPS 提交口令')
+                    elif path in ('/base/auth/access_token', '/base/auth/password-key', '/user/create'):
+                        self.assertEqual(response.json()['status'], 'success')
+
     async def request(self, failure=None, token='test-token'):
         app = FastAPI()
         app.add_middleware(BaseHTTPMiddleware, dispatch=auth_middleware)

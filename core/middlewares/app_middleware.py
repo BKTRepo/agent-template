@@ -265,7 +265,7 @@ async def logging_middleware(request: Request, call_next):
         # 会话内容由对话模块维护，避免审计表留存第二份无法随清空而清理的历史。
         audit_log['request_header'] = {k: ('[REDACTED]' if k.lower() in {'token','authorization','cookie'} else v)
                                        for k, v in request_header.items()}
-        if request_router.rstrip('/') in {'/user/create', '/user/reset_password', '/user/update_password', LOGIN_ACCESS_TOKEN_PATH}:
+        if request_router.rstrip('/') in {'/user/create', '/user/reset_password', '/user/update_password', '/base/auth/password-key', LOGIN_ACCESS_TOKEN_PATH}:
             audit_log['request_params'] = '<CREDENTIAL REQUEST>'
             if request_router.rstrip('/') != LOGIN_ACCESS_TOKEN_PATH:
                 audit_log['response_params'] = '<CREDENTIAL RESPONSE>'

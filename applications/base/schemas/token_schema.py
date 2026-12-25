@@ -1,13 +1,29 @@
 # -*- coding: utf-8 -*-
 from datetime import datetime
-from typing import Optional
+from typing import Literal, Optional
 
 from pydantic import BaseModel, Field
 
 
 class CredentialsSchema(BaseModel):
+    # A malformed encrypted request must never fall through to password authentication.
+    model_config = {"extra": "forbid"}
     username: str = Field(..., min_length=1, max_length=64, description="用户账号[用户工号或手机号码]")
-    password: str = Field(..., max_length=255, description="用户密码[a-zZ-Z0-9_-.*@!]")
+    password: str = Field(..., max_length=255, repr=False, description="用户密码[a-zZ-Z0-9_-.*@!]")
+
+
+class PasswordKeyRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+    username: str = Field(..., min_length=1, max_length=64)
+
+
+class EncryptedCredentialsSchema(BaseModel):
+    model_config = {"extra": "forbid"}
+    username: str = Field(..., min_length=1, max_length=64)
+    password_encryption: Literal["AES-256-GCM"]
+    key_id: str = Field(..., pattern=r"^[a-f0-9]{32}$")
+    iv: str = Field(..., min_length=16, max_length=16)
+    encrypted_password: str = Field(..., min_length=24, max_length=1384, repr=False)
 
 
 class JWTOut(BaseModel):

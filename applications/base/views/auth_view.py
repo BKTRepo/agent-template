@@ -7,7 +7,10 @@ from services.login_security import random_password
 from pydantic import BaseModel, Field
 from tortoise.exceptions import IntegrityError
 
-from applications.base.schemas.token_schema import CredentialsSchema, JWTOut, JWTPayload
+from applications.base.schemas.token_schema import (
+    CredentialsSchema, EncryptedCredentialsSchema, PasswordKeyRequest, JWTOut, JWTPayload,
+)
+from services.login_encryption import decrypt_login_password, issue_password_key
 from applications.user.dependencies import get_user_crud
 from applications.user.models.user_model import User
 from applications.user.services.cs_account_allowlist import require_allowed_account
@@ -70,11 +73,23 @@ async def technical_test_login(body: TechnicalTestLogin):
     return SuccessResponse(data={'access_token': token, 'username': user.username, 'alias': user.alias})
 
 
+@auth_public.post("/password-key", summary="获取HTTPS登录的一次性AES密钥")
+async def get_password_key(body: PasswordKeyRequest):
+    response = SuccessResponse(data=await issue_password_key(body.username))
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Pragma"] = "no-cache"
+    return response
+
+
 @auth_public.post("/access_token", summary="用户鉴权-验证用户密码和状态并生成令牌")
 async def get_login_access_token(
-        credentials: CredentialsSchema = Body(..., description="用户信息"),
+        credentials: EncryptedCredentialsSchema | CredentialsSchema = Body(..., description="用户信息"),
         user_crud: UserCrud = Depends(get_user_crud),
 ):
+    if isinstance(credentials, EncryptedCredentialsSchema):
+        credentials = CredentialsSchema(
+            username=credentials.username, password=await decrypt_login_password(credentials),
+        )
     user = await user_crud.authenticate(credentials)
 
     from applications.wrq.agent.services.login_statistics import record_successful_login
