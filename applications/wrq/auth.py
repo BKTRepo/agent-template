@@ -23,8 +23,8 @@ def user_login_name(user) -> str:
 
 def verify_token(token: str) -> PlatformIdentity:
     try:
-        payload = jwt.decode(token, PROJECT_CONFIG.AUTH_SECRET_KEY,
-            algorithms=[PROJECT_CONFIG.AUTH_JWT_ALGORITHM], options={'require':['exp','user_id']})
+        from services.password import decode_session
+        payload = decode_session(token)
         uid = payload['user_id']
         if isinstance(uid,bool) or not isinstance(uid,(str,int)) or not str(uid).isdigit() or int(uid)<1:
             raise ValueError('invalid user id')
@@ -52,6 +52,9 @@ class AuthControl:
             if scheme.lower()=='bearer': token=value.strip()
         if not token: raise HTTPException(401,'请携带平台Token')
         identity=verify_token(token)
+        from services.token_revocation import is_revoked
+        if await is_revoked(token):
+            raise HTTPException(401, "登录已退出，请重新登录")
         await require_allowed_account(user_login_name(identity))
         CTX_USER_ID.set(identity.id)
         return identity

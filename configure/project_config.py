@@ -219,7 +219,7 @@ class ProjectConfig(BaseSettings):
     # 安全认证配置（必须在.env文件或环境变量中配置）
     AUTH_SECRET_KEY: str = Field(default="", min_length=64, description="JWT密钥，建议: openssl rand -hex 32")
     AUTH_JWT_ALGORITHM: str = "HS256"
-    AUTH_JWT_ACCESS_TOKEN_EXPIRE_MINUTES: int = 60 * 24 * 7  # 7 day
+    AUTH_JWT_ACCESS_TOKEN_EXPIRE_MINUTES: int = Field(default=30, gt=0)
 
     # 日志相关参数配置
     LOGGER_FILE_NAME_PREFIX: str = "执行日志"

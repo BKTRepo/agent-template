@@ -79,6 +79,10 @@ async def update_user(
         user_in: UserUpdate = Body(..., description="用户信息"),
         user_crud: UserCrud = Depends(get_user_crud),
 ):
+    if user_in.is_superuser is not None:
+        actor = await user_crud.get_by_id(CTX_USER_ID.get())
+        if not actor.is_superuser:
+            raise HTTPException(403, "需要管理员权限")
     try:
         instance = await user_crud.update_user(user_in)
         data = await instance.to_dict(exclude_fields=["password"])
@@ -224,10 +228,14 @@ async def update_user_password(
 
 @user_secure.post("/reset_password", summary="重置密码")
 async def reset_password(
+        new_password: str = Body(..., min_length=12, max_length=128),
         user_id: int = Body(..., description="用户ID", embed=True),
         user_crud: UserCrud = Depends(get_user_crud),
 ):
-    data = await user_crud.reset_password(user_id)
+    actor = await user_crud.get_by_id(CTX_USER_ID.get())
+    if not actor.is_superuser:
+        raise HTTPException(403, "需要管理员权限")
+    data = await user_crud.reset_password(user_id, new_password)
     return SuccessResponse(data=data)
 
 

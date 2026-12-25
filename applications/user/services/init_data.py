@@ -3,6 +3,8 @@ from typing import Dict, Any
 
 from applications.user.models.user_model import User
 from configure import LOGGER
+import os
+from services.login_security import require_strong_password
 from services import get_password_hash
 
 
@@ -13,9 +15,11 @@ async def init_database_user():
         LOGGER.info("[用户]数据已存在，跳过初始化")
         return
 
+    password = os.environ.get("PLATFORM_ADMIN_PASSWORD", "")
+    require_strong_password(password)
     user_data: Dict[str, Any] = {
         "username": "admin",
-        "password": get_password_hash("123456"),
+        "password": get_password_hash(password),
         "alias": "系统管理员",
         "email": "admin@test.com",
         "phone": "18888888888",

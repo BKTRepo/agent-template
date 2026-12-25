@@ -64,6 +64,11 @@ async def auth_middleware(request: Request, call_next):
     request_method = request.method.upper()
     request_path = _normalize_path(request.url.path)
 
+    if request_method == "POST" and request_path in {"/base/auth/access_token", "/user/create",
+            "/user/update_password", "/user/reset_password"} and request.url.scheme != "https":
+        return BaseResponse(http_status_code=403, code=Code.CODE403, status=Status.FAILURE,
+                            message="请通过 HTTPS 提交口令")
+
     # 允许CORS前置请求
     if request_method == "OPTIONS":
         return await call_next(request)

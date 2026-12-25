@@ -183,10 +183,11 @@ services:
   web:
     <<: *platform
     command: ["node", "/opt/platform-web/server.mjs"]
-    ports:
-      - "${PLATFORM_BIND_ADDRESS:-0.0.0.0}:${PLATFORM_PORT:-3000}:3000"
+    network_mode: "service:backend"
+    volumes:
+      - "${PLATFORM_TLS_DIR:?Set PLATFORM_TLS_DIR to the certificate directory}:/run/platform-tls:ro"
     environment:
-      BACKEND_URL: http://backend:8519
+      BACKEND_URL: http://127.0.0.1:8519
     depends_on:
       backend:
         condition: service_healthy
@@ -199,9 +200,12 @@ services:
       milvus: {condition: service_healthy}
       document-preview: {condition: service_healthy}
       ccr: {condition: service_healthy}
+    ports:
+      - "${PLATFORM_BIND_ADDRESS:-0.0.0.0}:${PLATFORM_PORT:-3000}:3000"
     hostname: ${COMPOSE_PROJECT_NAME:-keenrobot-platform}-backend
     environment:
       <<: *backend-environment
+      FORWARDED_ALLOW_IPS: "127.0.0.1"
       DOCKER_SHARED_HOST_DIR: ${PLATFORM_DATA_DIR}
       PLATFORM_SANDBOX_NETWORK: ${COMPOSE_PROJECT_NAME:-keenrobot-platform}-sandbox
       ZHAOYUNLONG_SANDBOX_IMAGE: ${PLATFORM_IMAGE:-keenrobot-platform:uat-bundled}

@@ -2,7 +2,8 @@
 from datetime import timedelta, datetime, timezone
 
 from fastapi import APIRouter, Depends, Body, HTTPException, Header
-import jwt
+from services.password import decode_session, session_minutes
+from services.login_security import random_password
 from pydantic import BaseModel, Field
 from tortoise.exceptions import IntegrityError
 
@@ -12,8 +13,7 @@ from applications.user.models.user_model import User
 from applications.user.services.cs_account_allowlist import require_allowed_account
 from applications.user.services.user_crud import UserCrud
 from configure import PROJECT_CONFIG
-from core.exceptions import NotFoundException, NoPermissionException
-from core.responses import SuccessResponse, NotFoundResponse
+from core.responses import SuccessResponse
 from services import CTX_USER_ID, create_access_token, get_password_hash
 
 auth_public = APIRouter()
@@ -23,7 +23,7 @@ auth_secure = APIRouter()
 @auth_secure.post('/logout', summary='注销当前登录令牌')
 async def logout(token: str = Header(...)):
     from services.token_revocation import revoke
-    payload = jwt.decode(token, PROJECT_CONFIG.AUTH_SECRET_KEY, algorithms=[PROJECT_CONFIG.AUTH_JWT_ALGORITHM])
+    payload = decode_session(token)
     await revoke(token, float(payload['exp']))
     return SuccessResponse(data=None)
 
@@ -51,7 +51,7 @@ async def technical_test_login(body: TechnicalTestLogin):
     if user is None:
         try:
             user, _ = await User.get_or_create(username=login_name, defaults={
-                'password': get_password_hash('qaz1QAZ!'),
+                'password': get_password_hash(random_password()),
                 'alias': directory_user.name or login_name,
                 'email': directory_user.email or '',
                 'is_active': True,
@@ -64,7 +64,7 @@ async def technical_test_login(body: TechnicalTestLogin):
 
     from applications.wrq.agent.services.login_statistics import record_successful_login
     await record_successful_login(user.id)
-    expires = datetime.now(timezone.utc) + timedelta(minutes=PROJECT_CONFIG.AUTH_JWT_ACCESS_TOKEN_EXPIRE_MINUTES)
+    expires = datetime.now(timezone.utc) + timedelta(minutes=session_minutes())
     token = create_access_token(data=JWTPayload(user_id=user.id, username=user.username, state=user.state,
         is_superuser=user.is_superuser, token_version=user.token_version, exp=expires), token_version=user.token_version)
     return SuccessResponse(data={'access_token': token, 'username': user.username, 'alias': user.alias})
@@ -75,14 +75,11 @@ async def get_login_access_token(
         credentials: CredentialsSchema = Body(..., description="用户信息"),
         user_crud: UserCrud = Depends(get_user_crud),
 ):
-    try:
-        user: User = await user_crud.authenticate(credentials)
-    except (NotFoundException, NoPermissionException) as e:
-        return NotFoundResponse(message=str(e.message))
+    user = await user_crud.authenticate(credentials)
 
     from applications.wrq.agent.services.login_statistics import record_successful_login
     user.last_login = await record_successful_login(user.id)
-    access_token_expires = timedelta(minutes=PROJECT_CONFIG.AUTH_JWT_ACCESS_TOKEN_EXPIRE_MINUTES)
+    access_token_expires = timedelta(minutes=session_minutes())
     expire = datetime.now(timezone.utc) + access_token_expires
 
     data = JWTOut(

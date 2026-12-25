@@ -6,8 +6,8 @@ from pydantic import BaseModel, Field
 
 
 class CredentialsSchema(BaseModel):
-    username: str = Field(..., description="用户账号[用户工号或手机号码]")
-    password: str = Field(..., description="用户密码[a-zZ-Z0-9_-.*@!]")
+    username: str = Field(..., min_length=1, max_length=64, description="用户账号[用户工号或手机号码]")
+    password: str = Field(..., max_length=255, description="用户密码[a-zZ-Z0-9_-.*@!]")
 
 
 class JWTOut(BaseModel):

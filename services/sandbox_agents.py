@@ -450,10 +450,10 @@ def safe_error_text(message, *, limit=800, secrets=()):
     return message if len(message) <= limit else message[:limit - 1] + '…'
 
 
-def workspace_tools(work_dir, *, trace=None):
+def workspace_tools(work_dir, *, trace=None, input_roots=None, output_dir=Path('/output'), document_tools=None):
     work_dir = Path(work_dir).resolve()
-    writable = (work_dir, Path('/output'))
-    readable = (*writable, Path('/input'))
+    writable = (work_dir, output_dir.resolve())
+    readable = (*writable, *(input_roots if input_roots is not None else (Path('/input'),)))
 
     def checked(path, roots):
         candidate = (work_dir / path).resolve()
@@ -463,6 +463,8 @@ def workspace_tools(work_dir, *, trace=None):
 
     def files(directory, pattern):
         # Match from a validated directory and never follow a symlink out of the allowed roots.
+        if Path(pattern).is_absolute() or '..' in Path(pattern).parts:
+            raise ValueError('请使用目录内的相对匹配模式')
         base = checked(directory, readable)
         for entry in base.glob(pattern):
             if not entry.is_symlink() and any(entry.resolve().is_relative_to(root) for root in readable):
@@ -526,6 +528,12 @@ def workspace_tools(work_dir, *, trace=None):
             raise ValueError('要替换的文字必须恰好出现一次')
         target.write_text(text.replace(old_text, new_text, 1), encoding='utf-8')
         return f'已更新 {target}'
+
+    if input_roots is not None:
+        tools = [read, glob, grep, write, edit]
+        if document_tools:
+            tools.extend(document_tools(lambda path: checked(path, readable), lambda path: checked(path, writable)))
+        return tools
 
     @function_tool(name_override='Bash', strict_mode=False)
     async def bash(ctx: ToolContext, command: str, timeout_seconds: int = 120) -> str:

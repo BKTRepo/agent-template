@@ -14,11 +14,8 @@ class AuthControl:
     @classmethod
     async def is_authed(cls, token: str = Header(..., description="token验证")) -> Optional["User"]:
         try:
-            decode_data = jwt.decode(
-                jwt=token,
-                key=PROJECT_CONFIG.AUTH_SECRET_KEY,
-                algorithms=PROJECT_CONFIG.AUTH_JWT_ALGORITHM
-            )
+            from services.password import decode_session
+            decode_data = decode_session(token)
             from services.token_revocation import is_revoked
             if await is_revoked(token):
                 raise HTTPException(status_code=401, detail="登录已退出，请重新登录")

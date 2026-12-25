@@ -62,16 +62,14 @@ def sandbox_command(name, sandbox, input_dir, output_dir, environment, history_m
                '--pids-limit', '128', '--memory', '1g', '--memory-swap', '1g', '--cpus', '1',
                '--network', os.environ.get('PLATFORM_SANDBOX_NETWORK', 'bridge'),
                '--tmpfs', '/tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777',
-               '--tmpfs', f'/work:rw,exec,nosuid,nodev,size=256m,uid={SANDBOX_UID},gid={SANDBOX_GID},mode=0700',
+               '--tmpfs', f'/work:rw,noexec,nosuid,nodev,size=256m,uid={SANDBOX_UID},gid={SANDBOX_GID},mode=0700',
                '--mount', f'type=bind,src={docker_source(sandbox)},dst=/skill,readonly',
                '--mount', f'type=bind,src={docker_source(input_dir)},dst=/input,readonly',
                '--mount', f'type=bind,src={docker_source(output_dir)},dst=/output',
                '--workdir', '/work', '--user', f'{SANDBOX_UID}:{SANDBOX_GID}',
                '--env', 'HOME=/tmp', '--env', 'XDG_CACHE_HOME=/tmp/.cache',
                '--env', 'XDG_CONFIG_HOME=/tmp/.config', '--env', 'XDG_DATA_HOME=/tmp/.local/share',
-               '--env', 'TMPDIR=/work/tmp', '--env', 'PYTHONUSERBASE=/work/python-user',
-               '--env', 'NPM_CONFIG_PREFIX=/work/npm-global', '--env', 'NPM_CONFIG_CACHE=/work/npm-cache',
-               '--env', 'PATH=/work/python-user/bin:/work/npm-global/bin:/opt/node/bin:/usr/local/bin:/usr/bin:/bin']
+               '--env', 'TMPDIR=/work/tmp']
     for key in environment:
         command += ['--env', key]
     for source, destination in history_mounts:
@@ -79,7 +77,7 @@ def sandbox_command(name, sandbox, input_dir, output_dir, environment, history_m
         csv.writer(mount).writerow(('type=bind', f'src={source}', f'dst={destination}', 'readonly'))
         command += ['--mount', mount.getvalue().removesuffix('\r\n')]
     return command + [PROJECT_CONFIG.ZHAOYUNLONG_SANDBOX_IMAGE,
-                      'python', '/skill/run.py']
+                      'python', '-I', '/skill/run.py']
 
 
 def prepare_sandbox_permissions(input_dir, output_dir):

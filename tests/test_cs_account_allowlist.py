@@ -24,6 +24,12 @@ class CsAccountAllowlistTests(unittest.IsolatedAsyncioTestCase):
     password = 'test-password-123'
 
     async def asyncSetUp(self):
+        simulated_redis = patch('services.login_security.Redis.from_url')
+        redis = simulated_redis.start()
+        self.addCleanup(simulated_redis.stop)
+        self.reserve = AsyncMock(return_value=1)
+        redis.return_value.__aenter__.return_value.eval = self.reserve
+        redis.return_value.__aenter__.return_value.delete = AsyncMock()
         await Tortoise.init(db_url='sqlite://:memory:', modules={
             'models': ['applications.user.models.user_model'],
         })
@@ -35,7 +41,7 @@ class CsAccountAllowlistTests(unittest.IsolatedAsyncioTestCase):
         app.include_router(user_public, prefix='/user')
         app.include_router(auth_public, prefix='/base/auth')
         app.include_router(auth_secure, prefix='/base/auth')
-        self.client = httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url='http://test')
+        self.client = httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url='https://test')
         self.addAsyncCleanup(self.client.aclose)
         statistics = patch(
             'applications.wrq.agent.services.login_statistics.record_successful_login',
@@ -58,6 +64,52 @@ class CsAccountAllowlistTests(unittest.IsolatedAsyncioTestCase):
         return await self.client.post('/base/auth/access_token', json={
             'username': username, 'password': self.password,
         })
+
+    async def test_http_credentials_rejected_before_authentication(self):
+        result = await self.client.post('http://test/base/auth/access_token', json={
+            'username': 'employee', 'password': self.password})
+        self.assertEqual(result.status_code, 403)
+        self.reserve.assert_not_awaited()
+
+    async def test_failed_login_responses_match_and_weak_password_cannot_login(self):
+        missing = await self.login('employee')
+        await User.create(**{**self.registration('employee'), 'password': get_password_hash('123456')})
+        wrong = await self.login('employee')
+        weak = await self.client.post('/base/auth/access_token', json={'username': 'employee', 'password': '123456'})
+        self.reserve.return_value = 0
+        locked = await self.login('employee')
+        self.assertEqual(missing.json()['status'], 'failure')
+        for result in (wrong, weak, locked):
+            self.assertEqual((result.status_code, result.json()), (missing.status_code, missing.json()))
+        self.record_login.assert_not_awaited()
+
+    async def test_weak_registration_is_rejected(self):
+        result = await self.client.post('/user/create', json={**self.registration('employee'), 'password': '123456'})
+        self.assertEqual(result.json()['status'], 'failure')
+        self.assertFalse(await User.all().exists())
+
+    async def test_successful_logout_revokes_only_the_presented_short_session(self):
+        from services.password import decode_session
+        await User.create(**{**self.registration('employee'), 'password': get_password_hash(self.password)})
+        first = (await self.login('employee')).json()['data']['access_token']
+        other = (await self.login('employee')).json()['data']['access_token']
+        claims = decode_session(first)
+        self.assertLessEqual(claims['exp'] - claims['iat'], 1800)
+        self.assertNotEqual(first, other)
+        revoked = set()
+
+        async def lookup(token):
+            return token in revoked
+
+        async def save(token, expires):
+            revoked.add(token)
+
+        with patch('services.token_revocation.revoke', save), patch('services.token_revocation.is_revoked', lookup):
+            logout = await self.client.post('/base/auth/logout', headers={'token': first})
+            self.assertEqual(logout.json()['status'], 'success')
+            for token, status in ((first, 'failure'), (other, 'success')):
+                result = await self.client.post('/base/auth/userinfo', headers={'token': token})
+                self.assertEqual(result.json()['status'], status)
 
     async def test_registration_checks_cs_prefix_case_insensitively(self):
         response = await self.client.post('/user/create', json=self.registration(' cs1001 '))
@@ -106,7 +158,7 @@ class CsAccountAllowlistTests(unittest.IsolatedAsyncioTestCase):
         async def private():
             return {'status': 'success'}
 
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(standalone), base_url='http://test') as wrq:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(standalone), base_url='https://test') as wrq:
             with patch('services.token_revocation.is_revoked', new=AsyncMock(return_value=False)):
                 self.assertEqual((await self.client.post('/base/auth/userinfo', headers=headers)).json()['status'],
                                  'success')

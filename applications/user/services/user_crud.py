@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 from datetime import datetime
-from typing import Optional, Union, List
+from typing import Optional, List
 
 from tortoise.exceptions import DoesNotExist
 from tortoise.expressions import F
@@ -13,13 +13,15 @@ from applications.user.services.cs_account_allowlist import require_allowed_acco
 from configure import LOGGER
 from core.exceptions import (
     NotFoundException,
-    BaseExceptions,
     DataAlreadyExistsException,
     ParameterException,
-    NoPermissionException,
 )
-from core.responses import ForbiddenResponse
+from fastapi import HTTPException
+from services.login_security import LOGIN_DENIED, login_attempt, require_strong_password, strong_password, random_password
 from services import verify_password, get_password_hash
+
+
+_DUMMY_HASH = get_password_hash(random_password())
 
 
 class UserCrud(ScaffoldCrud[User, UserCreate, UserUpdate]):
@@ -62,18 +64,14 @@ class UserCrud(ScaffoldCrud[User, UserCreate, UserUpdate]):
             raise NotFoundException(message=error_message)
         return instance
 
-    async def authenticate(self, credentials: CredentialsSchema) -> Optional[Union[BaseExceptions, User]]:
+    async def authenticate(self, credentials: CredentialsSchema) -> User:
         user = await self.model.filter(username=credentials.username).first()
-        if not user:
-            raise NotFoundException(message="用户名不存在")
-        verified = verify_password(credentials.password, user.password)
-        if not verified:
-            raise NotFoundException(message="用户名或密码错误")
-        if user.state == 1:
-            raise NoPermissionException(message="用户待岗或已离职")
-        if not user.is_active:
-            raise NoPermissionException(message="账号未激活，请联系管理员")
-        await require_allowed_account(user.username)
+        async with login_attempt(user.username if user else credentials.username):
+            verified = verify_password(credentials.password, user.password if user else _DUMMY_HASH)
+            if not (user and verified and strong_password(credentials.password)
+                    and user.state == 0 and user.is_active):
+                raise HTTPException(401, LOGIN_DENIED)
+            await require_allowed_account(user.username)
         return user
 
     async def update_last_login(self, id: int) -> None:
@@ -82,12 +80,15 @@ class UserCrud(ScaffoldCrud[User, UserCreate, UserUpdate]):
         await user.save()
 
     async def create_user(self, user_in: UserCreate) -> User:
+        if user_in.is_superuser:
+            raise HTTPException(403, "注册账号不能授予管理员权限")
         username = user_in.username
         await require_allowed_account(username)
         instances = await self.model.filter(username=username, state__not=1).first()
         if instances:
             raise DataAlreadyExistsException(message=f"用户(username={username})信息已存在")
 
+        require_strong_password(user_in.password)
         user_in.password = get_password_hash(password=user_in.password)
         instance = await self.create(user_in)
         return instance
@@ -126,12 +127,13 @@ class UserCrud(ScaffoldCrud[User, UserCreate, UserUpdate]):
 
         return instance
 
-    async def reset_password(self, user_id: int):
+    async def reset_password(self, user_id: int, new_password: str):
         instance = await self.get_by_id(user_id=user_id, on_error=True)
         if instance.is_superuser:
-            return ForbiddenResponse(message="不允许重置超级用户密码")
+            raise HTTPException(403, "不允许重置超级用户密码")
 
-        instance.password = get_password_hash(password="123456")
+        require_strong_password(new_password)
+        instance.password = get_password_hash(password=new_password)
         instance.token_version += 1  # 吊销用户所有Token
         await instance.save()
         data = await instance.to_dict(exclude_fields=["id", "password"])
@@ -146,6 +148,7 @@ class UserCrud(ScaffoldCrud[User, UserCreate, UserUpdate]):
         :return: 更新后的用户实例
         """
         instance = await self.get_by_id(user_id=user_id, on_error=True)
+        require_strong_password(new_password)
         instance.password = get_password_hash(password=new_password)
         instance.token_version += 1  # 吊销用户所有Token
         await instance.save()

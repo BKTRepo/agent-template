@@ -9,6 +9,7 @@ from applications.user.models.user_model import User
 from applications.wrq.agent.models.agent_model import DeveloperSkillClass, ResourceCategory
 from applications.wrq.database import wrq_connections
 from configure import PROJECT_CONFIG
+from services.login_security import require_strong_password
 from services import get_password_hash
 
 
@@ -35,6 +36,7 @@ async def main():
         for code, label, order in (("general", "通识类", 10), ("custom", "自定义", 20)):
             await KnowledgeTag.get_or_create(code=code, defaults={"name": label, "is_enabled": True, "sort_order": order})
         if not await User.filter(username=username).exists():
+            require_strong_password(password)
             await User.create(username=username, password=get_password_hash(password), alias="系统管理员",
                               email=f"{username}@platform.invalid", is_active=True, is_superuser=True)
         print("数据库基础表、字典和初始管理员已就绪")
