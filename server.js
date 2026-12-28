@@ -126,12 +126,7 @@ function spaFallback(res) {
   }
 }
 
-const server = https.createServer({
-  cert: fs.readFileSync(process.env.PLATFORM_TLS_CERT || '/run/platform-tls/fullchain.pem'),
-  key: fs.readFileSync(process.env.PLATFORM_TLS_KEY || '/run/platform-tls/privkey.pem'),
-  minVersion: 'TLSv1.2',
-}, (req, res) => {
-  res.setHeader('Strict-Transport-Security', 'max-age=31536000')
+const server = http.createServer((req, res) => {
   let pathname
   try {
     pathname = decodeURIComponent(new URL(req.url, 'http://localhost').pathname)
@@ -170,7 +165,7 @@ server.listen(PORT, () => {
   const line = '-'.repeat(56)
   console.log(line)
   console.log('[znfwdd] 前端静态资源目录 :', DIST)
-  console.log(`[znfwdd] 前端访问地址     : https://localhost:${PORT}`)
+  console.log(`[znfwdd] 前端访问地址     : http://localhost:${PORT}`)
   console.log(`[znfwdd] 后端接口代理     : ${PROXY_PREFIXES.join(', ')}  ->  ${BACKEND}`)
   console.log(line)
 })

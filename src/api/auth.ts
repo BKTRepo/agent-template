@@ -1,3 +1,4 @@
+import { encryptLoginPassword } from '@/lib/loginEncryption'
 import { authFetch } from './authFetch'
 import type { AuthSession } from '@/stores/authStore'
 
@@ -8,11 +9,18 @@ export function formatAuthErrorMessage(message: string): string {
 }
 
 export async function login(username: string, password: string, signal?: AbortSignal): Promise<AuthSession> {
-  if (window.location.protocol !== 'https:') throw new Error('请使用 HTTPS 地址登录平台。')
   let response: Response
   try {
+    const account = username.trim()
+    const keyResponse = await fetch('/base/auth/password-key', { method: 'POST', signal,
+      headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: account }) })
+    const keyBody = await keyResponse.json().catch(() => null)
+    if (!keyResponse.ok || keyBody?.status !== 'success' || !keyBody.data) {
+      throw new Error('无法获取登录加密信息，请稍后重试。')
+    }
+    const credentials = encryptLoginPassword(account, password, keyBody.data)
     response = await fetch('/base/auth/access_token', { method: 'POST', signal, headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ username: username.trim(), password }) })
+      body: JSON.stringify(credentials) })
   } catch (error) {
     if (signal?.aborted) throw error
     throw new Error('无法连接登录服务，请稍后重试。')
