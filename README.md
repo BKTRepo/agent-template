@@ -527,9 +527,9 @@ DATABASE_NAME=rag_system
 
 ### 测试分支的登录和退出
 
-部署时按 deploy/docker-compose.yml 更新 web 和 backend。将平台域名（使用 IP 时须包含 IP SAN）的可信证书链 fullchain.pem 和私钥 privkey.pem 放入宿主机专用目录，通过 PLATFORM_TLS_DIR 指定该目录。用 HTTPS 和原平台端口访问。web 终止 TLS，经同一网络命名空间的回环地址代理到后端。前端本地开发可用 PLATFORM_TLS_CERT 和 PLATFORM_TLS_KEY 指定开发证书。仅后端代理的回环地址受信任。
+部署时按 deploy/docker-compose.yml 更新 web 和 backend，使用 HTTP 和平台端口访问。
 
-POST /base/auth/access_token 继续使用 JSON 中的 username 和 password。每账号 15 分钟内连续失败 5 次后，锁定 15 分钟。登录失败统一返回认证失败，成功清除计数。已有弱口令须由管理员在 HTTPS 下调用 POST /user/reset_password，JSON 请求体包含 user_id、new_password。创建及修改口令须为 12 至 128 字符，至少包含大小写字母、数字、符号四类中的三类，支持部署工具生成的高熵十六进制口令。超级管理员通过受控运维流程轮换。
+POST /base/auth/access_token 继续使用 JSON 中的 username 和 password。每账号 15 分钟内连续失败 5 次后，锁定 15 分钟。登录失败统一返回认证失败，成功清除计数。已有弱口令须由管理员调用 POST /user/reset_password，JSON 请求体包含 user_id、new_password。创建及修改口令须为 12 至 128 字符，至少包含大小写字母、数字、符号四类中的三类，支持部署工具生成的高熵十六进制口令。超级管理员通过受控运维流程轮换。
 
 登录令牌最长 30 分钟。启用后旧版缺少签发时间的令牌须重新登录。POST /base/auth/logout 通过 token 请求头注销当前令牌，返回成功后客户端清除会话。登录限制和注销记录均使用后端 Redis。
 

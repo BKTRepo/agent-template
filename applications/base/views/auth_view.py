@@ -73,7 +73,7 @@ async def technical_test_login(body: TechnicalTestLogin):
     return SuccessResponse(data={'access_token': token, 'username': user.username, 'alias': user.alias})
 
 
-@auth_public.post("/password-key", summary="获取HTTPS登录的一次性AES密钥")
+@auth_public.post("/password-key", summary="获取登录的一次性AES密钥")
 async def get_password_key(body: PasswordKeyRequest):
     response = SuccessResponse(data=await issue_password_key(body.username))
     response.headers["Cache-Control"] = "no-store"

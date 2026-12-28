@@ -65,11 +65,11 @@ class CsAccountAllowlistTests(unittest.IsolatedAsyncioTestCase):
             'username': username, 'password': self.password,
         })
 
-    async def test_http_credentials_rejected_before_authentication(self):
+    async def test_http_credentials_reach_authentication(self):
         result = await self.client.post('http://test/base/auth/access_token', json={
             'username': 'employee', 'password': self.password})
-        self.assertEqual(result.status_code, 403)
-        self.reserve.assert_not_awaited()
+        self.assertEqual(result.json()["status"], "failure")
+        self.reserve.assert_awaited()
 
     async def test_failed_login_responses_match_and_weak_password_cannot_login(self):
         missing = await self.login('employee')

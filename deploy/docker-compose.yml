@@ -184,8 +184,6 @@ services:
     <<: *platform
     command: ["node", "/opt/platform-web/server.mjs"]
     network_mode: "service:backend"
-    volumes:
-      - "${PLATFORM_TLS_DIR:?Set PLATFORM_TLS_DIR to the certificate directory}:/run/platform-tls:ro"
     environment:
       BACKEND_URL: http://127.0.0.1:8519
     depends_on:
