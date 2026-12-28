@@ -250,6 +250,50 @@ class ImportTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(rows[0]['fileId'],other_rows[0]['fileId'])
         self.assertEqual((await Source.get(id=other_rows[0]['fileId'])).create_user_login_name,'other')
 
+    async def test_new_import_publishes_and_is_idempotent(self):
+        batch = await self.prepare([('skill.md', b'---\nname: simple-skill\ndescription: A skill\n---\nBody')], 'file')
+        request = self.selection(batch)
+        first = await self.service.confirm(request, self.user)
+        item = first['items'][0]
+        self.assertEqual(item['status'], 'SUCCEEDED', item['errors'])
+        skill = await Skill.get(id=item['skill_id'])
+        version = await SkillVersion.get(id=skill.published_version_id)
+        self.assertEqual(skill.display_status, 'ONLINE')
+        self.assertEqual(version.id, skill.current_version_id)
+        self.assertTrue(version.build_id)
+        await SkillPackageService().get(skill.id, version.build_id, self.user, verify=True)
+        second = await self.service.confirm(request, self.user)
+        self.assertEqual(second['items'][0]['skill_id'], skill.id)
+        from applications.wrq.agent.models.agent_model import SkillPublication
+        self.assertEqual(await SkillPublication.filter(skill_id=skill.id, action='PUBLISH').count(), 1)
+
+    async def test_failed_publication_reuses_completed_build(self):
+        from applications.wrq.agent.models.agent_model import SkillPublication
+        batch = await self.prepare([('skill.md', b'---\nname: simple-skill\ndescription: A skill\n---\nBody')], 'file')
+        request = self.selection(batch)
+        with patch.object(SkillPublication, 'create', AsyncMock(side_effect=RuntimeError('temporary'))):
+            result = await self.service.confirm(request, self.user)
+        self.assertEqual(result['items'][0]['status'], 'FAILED')
+        skill = await Skill.get(id=result['items'][0]['skill_id'])
+        version = await SkillVersion.get(id=skill.current_version_id)
+        self.assertTrue(version.build_id)
+        result = await self.service.confirm(request, self.user)
+        self.assertEqual(result['items'][0]['status'], 'SUCCEEDED', result['items'][0]['errors'])
+        self.assertEqual(await SkillPublication.filter(skill_id=skill.id).count(), 1)
+
+    async def test_failed_build_can_retry_without_duplicate(self):
+        batch = await self.prepare([('skill.md', b'---\nname: simple-skill\ndescription: A skill\n---\nBody')], 'file')
+        request = self.selection(batch)
+        with patch.object(self.service, 'publish_import', AsyncMock(side_effect=RuntimeError('temporary'))):
+            result = await self.service.confirm(request, self.user)
+        self.assertEqual(result['items'][0]['status'], 'FAILED')
+        item_id = result['items'][0]['skill_id']
+        result = await self.service.confirm(request, self.user)
+        self.assertEqual(result['items'][0]['status'], 'SUCCEEDED', result['items'][0]['errors'])
+        self.assertEqual(result['items'][0]['skill_id'], item_id)
+        self.assertEqual(await Skill.all().count(), 1)
+
+
     async def test_single_markdown_no_attachments(self):
         result = await self.prepare([('skill.md', b'---\nname: simple-skill\ndescription: A skill\n---\nDo the work')], 'file')
         self.assertTrue(result['items'][0]['valid'])

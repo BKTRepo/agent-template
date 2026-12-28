@@ -557,8 +557,57 @@ class SkillImportService:
         if len(ids) != len(request.items):
             raise DeveloperError("候选技能不属于当前批次")
         for selection in request.items:
-            await self.import_one(request.import_id, selection, user, change_source=change_source)
+            item = await SkillImportItem.get(id=selection.item_id, batch_id=request.import_id)
+            pending = item.payload.get('auto_publish_pending') and item.skill_id
+            if not pending:
+                await self.import_one(request.import_id, selection, user, change_source=change_source)
+                item = await SkillImportItem.get(id=selection.item_id, batch_id=request.import_id)
+            if change_source == 'local_import' and item.payload.get('auto_publish_pending') and item.skill_id:
+                try:
+                    if any(item.selection.get(k) != getattr(selection, k) for k in ('name', 'class_id', 'application_paso')):
+                        raise DeveloperError('已保存的技能归属信息发生改变，请在开发者中心修改后重新操作', 409)
+                    await self.publish_import(item.skill_id, user)
+                    item.payload = {**item.payload, 'auto_publish_pending': False}
+                    item.status, item.errors = 'SUCCEEDED', []
+                except Exception as exc:
+                    LOGGER.exception('导入技能构建或发布失败，技能编号 {}', item.skill_id)
+                    item.status = 'FAILED'
+                    item.errors = [str(exc) if isinstance(exc, (DeveloperError, SkillPackageError, ValueError)) else '构建或上线失败，请联系管理员查看日志']
+                await item.save(update_fields=['status', 'errors', 'payload'])
         return await self.status(request.import_id, user)
+
+    async def publish_import(self, skill_id, user):
+        from .skill_package_service import SkillPackageService
+        from .developer_service_v2 import next_public_version
+        from .version_service import version_and_form
+        from applications.wrq.agent.models.agent_model import SkillPublication, SkillVersion
+        from applications.wrq.agent.schemas.skill_package_schema import SkillDeveloperForm
+
+        skill = await self.crud.get(skill_id, user)
+        if self.crud.status_value(skill.display_status) == 'ONLINE':
+            return
+        row = await self.crud.output(skill, user, knowledge_update_count=0)
+        form = SkillDeveloperForm(skill_id=skill.id, skill_name=row['name'], description=row['description'],
+            instructions=row['instructions'], skill_class_id=row['class_id'], application_paso=row['application_paso'],
+            compatibility=row['compatibility'], resource_usage=row['resource_usage'], knowledge_base_ids=row['resource_ids'],
+            resource_categories=[], expected_version=row['version'], skill_markdown=row['skill_markdown'] or None)
+        built = await SkillPackageService().build_form(form, user, [])
+        async with in_transaction() as db:
+            current = await self.crud.get(skill_id, user, db)
+            version, _ = await version_and_form(current.current_version_id, db)
+            if not version or version.build_id != built['build_id'] or current.current_revision != skill.current_revision:
+                raise DeveloperError('技能内容已更新，请重新导入', 409)
+            if self.crud.status_value(current.display_status) != 'DRAFT':
+                raise DeveloperError('技能状态已变更，请刷新后重试', 409)
+            previous = await SkillVersion.get_or_none(id=current.published_version_id).using_db(db) if current.published_version_id else None
+            version.version = next_public_version(previous.version if previous else None)
+            await version.save(using_db=db, update_fields=['version', 'updated_time'])
+            current.display_status, current.published_at, current.published_version_id = 'ONLINE', datetime.now(), version.id
+            current.update_user_login_name = user_login_name(user)
+            await current.save(using_db=db, update_fields=['display_status', 'published_at', 'published_version_id',
+                'update_user_login_name', 'updated_time'])
+            await SkillPublication.create(using_db=db, skill_id=current.id, skill_version_id=version.id,
+                version=version.version, action='PUBLISH', operator_login_name=user_login_name(user))
 
     async def import_one(self, batch_id, selection, user, *, full_update=False, client_request_id=None, change_source='local_import'):
         new_paths, definitions = [], []
@@ -591,7 +640,10 @@ class SkillImportService:
                 if item.skill_id and not item.payload.get('replace_content'):
                     await self.update_existing(item, selection, user, db, definitions, change_source=change_source)
                     item.status, item.errors, item.selection = 'SUCCEEDED', [], selection.model_dump()
-                    await item.save(using_db=db, update_fields=['status', 'errors', 'selection'])
+                    if change_source == 'local_import':
+                        item.status = 'PUBLISHING'
+                        item.payload = {**item.payload, 'auto_publish_pending': True}
+                    await item.save(using_db=db, update_fields=['status', 'errors', 'selection', 'payload'])
                     return
                 category = await ResourceCategory.filter(code="custom", is_enabled=True).using_db(db).first()
                 if not category:
@@ -648,6 +700,9 @@ class SkillImportService:
                 else:
                     skill = await self.crud.create_in_transaction(user, form, db, artifacts=definitions, definition_origin="import", change_source=change_source)
                 item.status, item.skill_id, item.errors, item.selection = "SUCCEEDED", skill.id, [], selection.model_dump()
+                if not full_update and change_source == 'local_import':
+                    item.status = 'PUBLISHING'
+                    item.payload = {**item.payload, 'auto_publish_pending': True}
                 if full_update:
                     item.payload = {**item.payload, 'client_request_id': client_request_id,
                         'applied_revision': skill.current_revision, 'applied_version_id': skill.current_version_id}
