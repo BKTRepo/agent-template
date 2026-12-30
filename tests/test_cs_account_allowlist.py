@@ -24,12 +24,6 @@ class CsAccountAllowlistTests(unittest.IsolatedAsyncioTestCase):
     password = 'test-password-123'
 
     async def asyncSetUp(self):
-        simulated_redis = patch('services.login_security.Redis.from_url')
-        redis = simulated_redis.start()
-        self.addCleanup(simulated_redis.stop)
-        self.reserve = AsyncMock(return_value=1)
-        redis.return_value.__aenter__.return_value.eval = self.reserve
-        redis.return_value.__aenter__.return_value.delete = AsyncMock()
         await Tortoise.init(db_url='sqlite://:memory:', modules={
             'models': ['applications.user.models.user_model'],
         })
@@ -69,19 +63,25 @@ class CsAccountAllowlistTests(unittest.IsolatedAsyncioTestCase):
         result = await self.client.post('http://test/base/auth/access_token', json={
             'username': 'employee', 'password': self.password})
         self.assertEqual(result.json()["status"], "failure")
-        self.reserve.assert_awaited()
 
-    async def test_failed_login_responses_match_and_weak_password_cannot_login(self):
+    async def test_existing_weak_password_can_login_and_wrong_password_fails(self):
         missing = await self.login('employee')
         await User.create(**{**self.registration('employee'), 'password': get_password_hash('123456')})
         wrong = await self.login('employee')
         weak = await self.client.post('/base/auth/access_token', json={'username': 'employee', 'password': '123456'})
-        self.reserve.return_value = 0
-        locked = await self.login('employee')
+        self.assertEqual(weak.json()['status'], 'success')
         self.assertEqual(missing.json()['status'], 'failure')
-        for result in (wrong, weak, locked):
+        for result in (wrong,):
             self.assertEqual((result.status_code, result.json()), (missing.status_code, missing.json()))
-        self.record_login.assert_not_awaited()
+        self.record_login.assert_awaited_once()
+
+    async def test_repeated_wrong_password_does_not_lock_account(self):
+        await User.create(**{**self.registration('employee'), 'password': get_password_hash('123456')})
+        for _ in range(6):
+            response = await self.login('employee')
+            self.assertEqual(response.json()['status'], 'failure')
+        response = await self.client.post('/base/auth/access_token', json={'username': 'employee', 'password': '123456'})
+        self.assertEqual(response.json()['status'], 'success')
 
     async def test_weak_registration_is_rejected(self):
         result = await self.client.post('/user/create', json={**self.registration('employee'), 'password': '123456'})

@@ -17,7 +17,7 @@ from core.exceptions import (
     ParameterException,
 )
 from fastapi import HTTPException
-from services.login_security import LOGIN_DENIED, login_attempt, require_strong_password, strong_password, random_password
+from services.login_security import LOGIN_DENIED, require_strong_password, random_password
 from services import verify_password, get_password_hash
 
 
@@ -66,12 +66,10 @@ class UserCrud(ScaffoldCrud[User, UserCreate, UserUpdate]):
 
     async def authenticate(self, credentials: CredentialsSchema) -> User:
         user = await self.model.filter(username=credentials.username).first()
-        async with login_attempt(user.username if user else credentials.username):
-            verified = verify_password(credentials.password, user.password if user else _DUMMY_HASH)
-            if not (user and verified and strong_password(credentials.password)
-                    and user.state == 0 and user.is_active):
-                raise HTTPException(401, LOGIN_DENIED)
-            await require_allowed_account(user.username)
+        verified = verify_password(credentials.password, user.password if user else _DUMMY_HASH)
+        if not (user and verified and user.state == 0 and user.is_active):
+            raise HTTPException(401, LOGIN_DENIED)
+        await require_allowed_account(user.username)
         return user
 
     async def update_last_login(self, id: int) -> None:

@@ -529,8 +529,8 @@ DATABASE_NAME=rag_system
 
 部署时按 deploy/docker-compose.yml 更新 web 和 backend，使用 HTTP 和平台端口访问。
 
-POST /base/auth/access_token 继续使用 JSON 中的 username 和 password。每账号 15 分钟内连续失败 5 次后，锁定 15 分钟。登录失败统一返回认证失败，成功清除计数。已有弱口令须由管理员调用 POST /user/reset_password，JSON 请求体包含 user_id、new_password。创建及修改口令须为 12 至 128 字符，至少包含大小写字母、数字、符号四类中的三类，支持部署工具生成的高熵十六进制口令。超级管理员通过受控运维流程轮换。
+POST /base/auth/access_token 继续使用 JSON 中的 username 和 password。登录失败统一返回认证失败，成功清除计数。已有用户可继续使用原密码登录。管理员可调用 POST /user/reset_password 重置密码，JSON 请求体包含 user_id、new_password。创建及修改口令须为 12 至 128 字符，至少包含大小写字母、数字、符号四类中的三类，支持部署工具生成的高熵十六进制口令。超级管理员通过受控运维流程轮换。
 
-登录令牌最长 30 分钟。启用后旧版缺少签发时间的令牌须重新登录。POST /base/auth/logout 通过 token 请求头注销当前令牌，返回成功后客户端清除会话。登录限制和注销记录均使用后端 Redis。
+登录令牌最长 30 分钟。启用后旧版缺少签发时间的令牌须重新登录。POST /base/auth/logout 通过 token 请求头注销当前令牌，返回成功后客户端清除会话。注销记录使用后端 Redis。
 
 悬浮窗的文件工具只可访问本任务工作区、产物、已挂载的附件与技能资料。使用固定工具读写 XLSX、DOCX、PDF 和打包技能 ZIP。悬浮窗可生成脚本供下载，不能运行任意 shell、自定义脚本或安装依赖。
