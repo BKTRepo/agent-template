@@ -22,7 +22,7 @@ SDK AskUserQuestion 通过 can_use_tool 等待；SQL 保存问题及答案，Red
 
 ## 统一格式校验和自动修正
 
-格式规则唯一来源为 `builtin_skills/skill-creator/scripts/platform_validation.py`；平台通过 `common.skill_validation` 引用，`quick_validate.py` 和沙箱程序使用同一模块。`sync_platform_rules.py` 从代码生成 SKILL.md 中的字段要求、空值写法和标准模板；`--check` 用于检查规则说明是否过期。name、description、正文必填，compatibility 可省略或为空字符串，但不能为 null，最长500字符。
+格式规则唯一来源为 `builtin_skills/skill-creator/scripts/platform_validation.py`；平台通过 `common.skill_validation` 引用，`quick_validate.py` 和沙箱程序使用同一模块。`sync_platform_rules.py` 从代码生成 SKILL.md 中的字段要求、空值写法和标准模板；`--check` 用于检查规则说明是否过期。name、description、正文必填，平台内部 compatibility 可省略或为空字符串，但不能为 null，最长5000字符。线下包导入支持将字典、列表或 null 适配为文本后再执行同一套格式校验；AI 生成的包仍应直接输出规范文本。
 
 AI 生成 `/output/skill.zip` 后，沙箱程序实际执行校验，将具体错误反馈给同一个 SDK 会话，最多修正两轮，每轮重新读取 ZIP 校验。讨论轮没有 ZIP 时不伪造产物。重试共享原任务超时和权限；修正中发生异常时保留原 ZIP 和已有部分产物。平台按原始字节独立复核，不信任模型输出或 `_creator_validation.json` 中的“通过”声明。
 

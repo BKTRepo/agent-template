@@ -2,6 +2,7 @@
 import asyncio
 from datetime import timedelta
 import hashlib
+import json
 import os
 from pathlib import Path, PurePosixPath
 import shutil
@@ -24,6 +25,7 @@ from tortoise.transactions import in_transaction
 
 from configure import PROJECT_CONFIG, LOGGER
 from common.skill_resource_limits import MAX_SKILL_UPLOAD_FILES
+from common.skill_validation import normalize_import_definition, import_dependency_warnings
 from applications.wrq.auth import user_login_name
 from applications.wrq.markdown_storage import discard_markdown, read_markdown
 from applications.wrq.agent.models.agent_model import SkillImportBatch, SkillImportItem, Source, ResourceCategory, SkillForm, SkillResourceBinding, Skill
@@ -178,7 +180,8 @@ def inspect_skills(entries, directory, limits, ensure_space=None):
             raw = (directory / definition["storage"]).read_bytes().decode("utf-8-sig")
             if len(raw) > 200000:
                 raise DeveloperError("SKILL.md不能超过200000字符")
-            header, body = parse_definition(raw)
+            _, header, body, warnings, original_compatibility = normalize_import_definition(raw)
+            warnings.extend(import_dependency_warnings(original_compatibility, {f['relative_path'] for f in files}))
             technical = header.get("name", "")
             if technical and (not isinstance(technical, str) or len(technical) > 64 or not NAME_RE.fullmatch(technical) or technical.upper() in RESERVED_NAMES):
                 raise DeveloperError("name需使用小写英文、数字和单个连字符，最长64字符")
@@ -202,6 +205,7 @@ def inspect_skills(entries, directory, limits, ensure_space=None):
             item["payload"] = {"markdown_storage": definition["storage"], "markdown_hash": definition["sha256"],
                                "description": header["description"], "technical_name": technical, "instructions": body,
                                "compatibility": header.get("compatibility", ""),
+                               "warnings": warnings,
                                "source_path": definition.get("source_path", definition["path"]),
                                "source_size": definition.get("source_size", definition["size"]),
                                "attachments": [f for f in files if f["path"] != definition["path"]]}
@@ -256,6 +260,7 @@ class SkillImportService:
         directory.mkdir(parents=True, mode=0o700)
         ensure_space = lambda size: self.temp.prune(required=size, protected={batch_id})
         entries, seen, total = [], set(), 0
+        original_uploads = []
         committed = False
 
         def register(path, storage, size, digest):
@@ -290,6 +295,7 @@ class SkillImportService:
                         await stream.write(chunk)
                 register(path, storage, size, digest.hexdigest())
                 entries[-1].update(source_path=path,source_size=size)
+                original_uploads.append(dict(entries[-1]))
             invalid = []
             budget = {'bytes': total, 'files': len(entries)}
             while True:
@@ -318,7 +324,8 @@ class SkillImportService:
                     for item in extracted:
                         register(prefix + item['path'], item['storage'], item['size'], item['sha256'])
                         entries[-1].update(source_path=container.get('source_path',container['path']),source_size=container.get('source_size',container['size']))
-                    (directory / container['storage']).unlink(missing_ok=True)
+                    if container['storage'] not in {entry['storage'] for entry in original_uploads}:
+                        (directory / container['storage']).unlink(missing_ok=True)
             if manifest.selected_root is not None:
                 root = manifest.selected_root
                 if root != '.':
@@ -336,6 +343,12 @@ class SkillImportService:
             candidates = await asyncio.to_thread(inspect_skills, entries, directory, limits, ensure_space)
             if not candidates:
                 raise DeveloperError('未找到可识别的技能文件，请选择包含SKILL.md的目录或ZIP')
+            for candidate in candidates:
+                if candidate['status'] != 'READY':
+                    continue
+                payload = candidate['payload']
+                source_paths = {payload['source_path'], *(entry.get('source_path', entry['path']) for entry in payload['attachments'])}
+                payload['original_uploads'] = [entry for entry in original_uploads if entry['path'] in source_paths]
             # When SKILL.md sits directly inside a contained ZIP, use its archive stem as the display name.
             for item in candidates:
                 if item['status'] == 'READY' and item['root_path'] == item['payload'].get('source_path') and item['root_path'].lower().endswith('.zip'):
@@ -348,6 +361,7 @@ class SkillImportService:
                     if candidate['status'] == 'READY':
                         accepted_files.add(candidate['payload']['markdown_storage'])
                         accepted_files.update(item['storage'] for item in candidate['payload']['attachments'])
+                        accepted_files.update(item['storage'] for item in candidate['payload'].get('original_uploads', []))
                 for path in directory.iterdir():
                     if path.is_file() and len(path.name) == 32 and all(char in '0123456789abcdef' for char in path.name) and path.name not in accepted_files:
                         path.unlink()
@@ -523,6 +537,7 @@ class SkillImportService:
         return {"import_id": batch.id, "expires_at": batch.expires_at, "expired": batch.expires_at < now(), "limits": import_limits(),
                 "items": [{"item_id": row.id, "root_path": row.root_path, "default_name": row.default_name,
                            "description": row.payload.get("description", ""),
+                           "warnings": row.payload.get("warnings", []),
                            "source_path": row.payload.get("source_path", row.root_path), "source_size": row.payload.get("source_size", 0), "valid": row.status != "INVALID", "status": row.status,
                            "attachments": [{"path": f["relative_path"], "size": f["size"]} for f in row.payload.get("attachments", [])],
                            "errors": row.errors, "selection": row.selection, "skill_id": row.skill_id, "revision": revisions.get(row.skill_id)} for row in rows]}
@@ -611,6 +626,7 @@ class SkillImportService:
 
     async def import_one(self, batch_id, selection, user, *, full_update=False, client_request_id=None, change_source='local_import'):
         new_paths, definitions = [], []
+        snapshot = None
         try:
             async with in_transaction() as db:
                 # Batch lock also serializes same-batch retries, regardless of HTTP request order.
@@ -653,6 +669,7 @@ class SkillImportService:
                 if not raw_path.is_file() or await asyncio.to_thread(file_hash, raw_path) != item.payload["markdown_hash"]:
                     raise DeveloperError("暂存定义文件缺失或已改变，请重新上传")
                 raw = raw_path.read_bytes().decode("utf-8-sig")
+                raw, _, _, _, _ = normalize_import_definition(raw)
                 if full_update:
                     from .skill_class_service import require_available_class, published_content
                     from .skill_contract_validation import validate_declared_schemas
@@ -699,6 +716,29 @@ class SkillImportService:
                         import_definition=full_update, change_source=change_source)
                 else:
                     skill = await self.crud.create_in_transaction(user, form, db, artifacts=definitions, definition_origin="import", change_source=change_source)
+                # Keep original uploads outside the executable build, including
+                # byte-for-byte ZIPs. Build hashes only describe the adapted copy.
+                snapshot = self.root / 'import-originals' / uuid.uuid4().hex
+                snapshot.mkdir(parents=True)
+                originals = item.payload.get('original_uploads') or [
+                    {'path': 'SKILL.md', 'storage': item.payload['markdown_storage'], 'sha256': item.payload['markdown_hash']}]
+                archived = []
+                for index, entry in enumerate(originals):
+                    source = directory / entry['storage']
+                    if not source.is_file() or await asyncio.to_thread(file_hash, source) != entry['sha256']:
+                        raise DeveloperError('原始上传内容缺失或已改变，请重新上传')
+                    target = snapshot / str(index)
+                    new_paths.append(target)
+                    await asyncio.to_thread(shutil.copyfile, source, target)
+                    archived.append({'path': entry['path'], 'sha256': entry['sha256'],
+                                     'storage_key': target.relative_to(self.root).as_posix()})
+                provenance = {'owner_login': user_login_name(user), 'skill_id': skill.id,
+                              'skill_version_id': skill.current_version_id, 'files': archived,
+                              'warnings': item.payload.get('warnings', [])}
+                manifest = snapshot / 'manifest.json'
+                new_paths.append(manifest)
+                manifest.write_text(json.dumps(provenance, ensure_ascii=False, indent=2), encoding='utf-8')
+                item.payload = {**item.payload, 'original_snapshot': manifest.relative_to(self.root).as_posix()}
                 item.status, item.skill_id, item.errors, item.selection = "SUCCEEDED", skill.id, [], selection.model_dump()
                 if not full_update and change_source == 'local_import':
                     item.status = 'PUBLISHING'
@@ -710,6 +750,11 @@ class SkillImportService:
         except BaseException as exc:
             for path in new_paths:
                 path.unlink(missing_ok=True)
+            if snapshot is not None:
+                try:
+                    snapshot.rmdir()
+                except OSError:
+                    pass
             for relative in definitions:
                 discard_markdown(relative)
             if not isinstance(exc, Exception):

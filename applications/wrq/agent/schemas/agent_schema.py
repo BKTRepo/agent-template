@@ -3,6 +3,7 @@ from datetime import datetime
 from typing import Annotated, Any, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+from common.skill_validation import COMPATIBILITY_LIMIT
 
 
 class SkillBase(BaseModel):
@@ -46,7 +47,7 @@ class SkillOut(BaseModel):
 SkillDescription = str
 SkillInstructions = Annotated[str, Field(max_length=100000)]
 SkillResourceUsage = Annotated[str, Field(max_length=10000)]
-SkillCompatibility = Annotated[str, Field(max_length=500)]
+SkillCompatibility = Annotated[str, Field(max_length=COMPATIBILITY_LIMIT)]
 
 
 class SkillPolishFields(BaseModel):

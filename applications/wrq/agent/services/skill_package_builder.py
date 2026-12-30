@@ -152,7 +152,7 @@ class SkillPackageBuilder:
         if isinstance(old_metadata, dict):
             metadata = {**old_metadata, **metadata}
         header.update({"name": source.name, "description": source.description})
-        if source.compatibility:
+        if source.compatibility or "compatibility" in header:
             header["compatibility"] = source.compatibility
         header["metadata"] = metadata
         frontmatter = yaml.safe_dump(header, allow_unicode=True, sort_keys=False)

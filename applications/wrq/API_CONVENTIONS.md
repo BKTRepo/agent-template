@@ -288,6 +288,14 @@ APPLICATION_CATALOG_CACHE_SECONDS 默认 3600 秒（1 小时）。原 WRQ_PORTAL
 
 ## Skill 一键导入
 
+### 外部运行环境说明兼容
+
+`compatibility` 在平台内部仍为字符串，表单保存、构建、AI 润色和技能定义校验的上限统一为 5000 字符。导入的字段可以是文本、字典、列表或 null；字典/列表按原顺序转换为 YAML 文本，null 转为空文本，布尔值和数字不自动猜测含义。转换后超长则返回错误，不截断。其他必填项、静态链接和文件安全校验保持有效。
+
+stage/prepare/status/confirm 的每个候选新增 `warnings: string[]`；覆盖更新 prepare 也返回 warnings。转换说明、compatibility.scripts/references 中缺失的包内文件、工具声明及额外工程要求作为提示，允许先保存草稿。文件清单只核验包内资源是否存在，不代表运行环境或依赖安装验证成功；工具声明不自动赋权，本地工程不自动上传或挂载。已有 Markdown 本地链接缺失仍报错。
+
+成功导入时在 `SKILL_BUILD_DIR/import-originals/<随机编号>/` 留存涉及该技能的原始上传文件与 manifest.json，ZIP 保留上传原始字节。导入明细 payload.original_snapshot 关联清单，清单记录技能版本、来源路径和 SHA256；原始快照不加入执行包，不被临时文件清理任务回收。平台技能定义和构建使用转换后的独立副本，构建清单和哈希按实际生成文件计算。该调整复用现有 TEXT/JSON 字段，不需要数据库迁移；存储运维需将原始快照纳入容量管理和备份。
+
 上线前显式执行 `python -m applications.wrq.migrations.skill_import --apply`，不带 `--apply` 只查询结构并打印待执行 SQL。迁移增加导入批次/明细、附件相对路径及自定义资源分类，并调整附件唯一索引。MySQL DDL 不支持整组事务回滚，应按部署流程备份并在维护窗口执行。
 
 - `GET /skills/import/get-limits` 查询上传限制。
