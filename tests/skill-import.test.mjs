@@ -4,6 +4,17 @@ import { prepareSkillImport, confirmSkillImport, restartSkillImport, checkSkillI
 import { useAuthStore } from '../src/stores/authStore.ts'
 import { copySkillForm } from '../src/lib/skillModel.ts'
 import { SkillImportNavigation } from '../src/components/developer/SkillImportDialog.tsx'
+import React from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import ImportWarnings from '../src/components/developer/ImportWarnings.tsx'
+
+test('导入提示以文本展示，不执行包内内容或隐藏缺失依赖',()=>{
+  assert.equal(renderToStaticMarkup(React.createElement(ImportWarnings)), '')
+  const html=renderToStaticMarkup(React.createElement(ImportWarnings,{warnings:['缺少 scripts/a.py','<script>alert(1)</script>']}))
+  assert.match(html,/缺少 scripts\/a.py/)
+  assert.match(html,/&lt;script&gt;/)
+  assert.doesNotMatch(html,/<script>/)
+})
 
 const success = data => new Response(JSON.stringify({ status: 'success', data }), { headers: { 'Content-Type': 'application/json' } })
 function session() { useAuthStore.getState().setSession({ token: 'test-import-token', username: 'tester', alias: 'Tester' }) }

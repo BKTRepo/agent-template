@@ -4,7 +4,7 @@ export interface CachedSkill {
   id: string; rootPath: string; sourceName: string; sourceSize: number; fileCount: number
   files: ImportUpload[]; mode: 'file' | 'directory' | 'zip'; archiveRoot?: string
   name: string; classId: string; application: string
-  status: 'READY' | 'SUCCEEDED' | 'FAILED'; errors: string[]
+  status: 'READY' | 'SUCCEEDED' | 'FAILED'; errors: string[]; warnings?: string[]
   skillId?: number; revision?: number
   receipt?: { importId: string; itemId: string }; uploaded: boolean; baseImportId?: string
   validated?: boolean

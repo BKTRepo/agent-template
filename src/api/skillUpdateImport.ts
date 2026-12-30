@@ -7,6 +7,7 @@ export interface UpdateCandidate {
   version: string | null
   expires_at: string
   files: { path: string; size: number }[]
+  warnings?: string[]
 }
 export async function prepareSkillUpdate(skillId: string, revision: number, files: ImportUpload[], limits: ImportLimits) {
   if (!files.length) throw new Error('请选择完整技能文件、文件夹或 ZIP。')

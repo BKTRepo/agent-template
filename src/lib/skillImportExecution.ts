@@ -10,10 +10,10 @@ export async function validateCachedSkill(source: CachedSkill, isCurrent = () =>
     if (staged.items.length !== 1) throw new Error('无法唯一确定技能目录，请分别选择技能文件夹重试。')
     const item = staged.items[0]
     if (!item.valid) throw new Error(item.errors.join('；') || '不符合Skill标准格式。')
-    return {...source,validated:true,uploaded:true,status:'READY',errors:[],fileCount:item.attachments.length+1,
+    return {...source,validated:true,uploaded:true,status:'READY',errors:[],warnings:item.warnings ?? [],fileCount:item.attachments.length+1,
       receipt:{importId:staged.import_id,itemId:item.item_id},skillId:item.skill_id ?? source.skillId,revision:source.revision ?? item.revision}
   } catch (error) {
-    return {...source,validated:false,uploaded:false,status:'FAILED',errors:[(error as Error).message || '上传校验失败，请重试。']}
+    return {...source,validated:false,uploaded:false,status:'FAILED',warnings:[],errors:[(error as Error).message || '上传校验失败，请重试。']}
   }
 }
 
@@ -49,7 +49,7 @@ export async function executeCachedSkill(source: CachedSkill, onProgress: (row: 
   let submitted = false
   function guard() { if (!isCurrent()) throw new Error('账号已变更，已停止当前导入。') }
   function accept(item: ImportItem): CachedSkill {
-    return {...row,status:'SUCCEEDED',errors:[],skillId:item.skill_id ?? row.skillId,revision:item.revision ?? row.revision,
+    return {...row,status:'SUCCEEDED',errors:[],warnings:item.warnings ?? row.warnings ?? [],skillId:item.skill_id ?? row.skillId,revision:item.revision ?? row.revision,
       fileCount:item.attachments.length + 1,uploaded:true}
   }
   try {

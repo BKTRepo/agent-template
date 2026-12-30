@@ -78,4 +78,6 @@ test('只读详情仍允许打开更新历史，表单输入保持禁用', () =>
   const button = output.match(/<button[^>]*class="skill-history-button"[^>]*>/)?.[0]
   assert.ok(button)
   assert.ok(!button.includes('disabled'))
+  const compatibility = output.match(/<textarea[^>]*maxlength="5000"[^>]*>/i)?.[0]
+  assert.ok(compatibility, '运行环境要求输入框应允许5000字符')
 })
