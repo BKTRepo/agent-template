@@ -4,7 +4,7 @@ export interface ImportLimits { max_batch_bytes: number; max_file_bytes: number;
 export interface ImportSelection { item_id: string; name: string; class_id: number; application_paso: string; expected_revision?: number }
 export interface ImportItem {
   item_id: string; source_path?: string; source_size?: number; root_path: string; default_name: string; description: string; valid: boolean
-  status: 'READY' | 'INVALID' | 'SUCCEEDED' | 'FAILED'; errors: string[]; skill_id: number | null; revision?: number
+  status: 'READY' | 'INVALID' | 'SUCCEEDED' | 'FAILED'; errors: string[]; warnings?: string[]; skill_id: number | null; revision?: number
   attachments: { path: string; size: number }[]; selection: Partial<ImportSelection>
 }
 export interface ImportBatch { import_id: string; expires_at: string; expired: boolean; limits: ImportLimits; items: ImportItem[] }

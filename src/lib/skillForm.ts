@@ -34,7 +34,7 @@ export function validateSkillForm(form: ImplementationForm, existing: { id: stri
   if (!id && !(form.applicationIds?.[0] || '').trim()) errors.applicationIds = '请选择所属应用'
   if ((form.applicationIds?.length ?? 0) > 1) errors.applicationIds = '请选择一个所属应用'
   if ((form.resourceUsage?.length ?? 0) > 10000) errors.resourceUsage = '资源使用说明最长 10000 个字符'
-  if ((form.compatibility?.length ?? 0) > 500) errors.compatibility = '运行环境要求最长 500 个字符'
+  if ((form.compatibility?.length ?? 0) > 5000) errors.compatibility = '运行环境要求最长 5000 个字符'
   return errors
 }
 export function validateResourceFiles(files: File[], existing: UploadedResource[], extensions = resourceExtensions, limits = skillResourceLimits) {

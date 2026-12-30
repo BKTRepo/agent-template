@@ -75,6 +75,23 @@ test('替换浏览器缓存保留原技能编号及归属，移除不会删除�
 })
 
 function candidate(overrides={}) {return {item_id:'server-item',valid:true,status:'READY',errors:[],skill_id:null,attachments:[],selection:{},...overrides}}
+test('依赖提示不阻止导入草稿，并在确认及响应恢复后保留',async()=>{
+  session();const original=globalThis.fetch
+  const warnings=['运行环境要求已转换为文本','技能包缺少声明的脚本：scripts/a.py，请补齐后再调试']
+  globalThis.fetch=async url=>{
+    if(url.endsWith('/stage')) return response({import_id:'adapted',items:[candidate({warnings})]})
+    if(url.endsWith('/confirm')) throw new TypeError('connection lost')
+    if(url.includes('/status?')) return response({items:[candidate({status:'SUCCEEDED',skill_id:71,warnings})]})
+    throw new Error(url)
+  }
+  try {
+    const row=filled((await cacheSkillFiles([upload('SKILL.md','body')],false,limits))[0])
+    const ready=await validateCachedSkill(row)
+    assert.equal(ready.validated,true);assert.deepEqual(ready.errors,[]);assert.deepEqual(ready.warnings,warnings)
+    const saved=await executeCachedSkill(ready,()=>{})
+    assert.equal(saved.status,'SUCCEEDED');assert.deepEqual(saved.warnings,warnings)
+  } finally {globalThis.fetch=original}
+})
 test('上传时校验可部分成功，只有点击开始导入才调用确认接口',async()=>{
   session();const original=globalThis.fetch;const calls=[]
   globalThis.fetch=async(url,options)=>{

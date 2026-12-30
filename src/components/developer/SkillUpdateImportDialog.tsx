@@ -6,6 +6,7 @@ import { confirmSkillUpdate, prepareSkillUpdate, type UpdateCandidate } from '@/
 import type { Implementation } from '@/types/developer'
 import { applicationText } from '@/lib/access'
 import { useDeveloperStore } from '@/stores/developerStore'
+import ImportWarnings from './ImportWarnings'
 
 const sizeText = (size: number) => size < 1024 ? `${size} B` : `${(size / 1024).toFixed(1)} KB`
 export default function SkillUpdateImportDialog({ value, onClose, onUpdated }: { value: Implementation; onClose: () => void; onUpdated: (name: string) => Promise<void> }) {
@@ -53,6 +54,7 @@ export default function SkillUpdateImportDialog({ value, onClose, onUpdated }: {
     }}><strong>拖入完整技能文件，或选择文件／文件夹</strong><p>支持 SKILL.md、ZIP 技能包及完整技能目录，保留包内相对路径。</p><div className="section-actions"><button className="button" disabled={busy || !limits || !skill.revision} onClick={() => fileInput.current?.click()}>选择文件</button><button className="button" disabled={busy || !limits || !skill.revision} onClick={() => folderInput.current?.click()}>选择文件夹</button></div></div>
     {!!files.length && <section><p>已选 {files.length} 个文件 · 来自 {directories.size} 个目录</p><div className="creator-file-list">{files.map(row => <div key={row.path}><code>{row.file.name.split('.').pop()?.toUpperCase()}</code><span>{row.file.name}<small>{row.path.includes('/') ? row.path.slice(0, row.path.lastIndexOf('/')) : '根目录'}</small></span><small>{sizeText(row.file.size)}</small></div>)}</div></section>}
     {candidate && <p className="helper-text">校验通过，识别到 {candidate.files.length} 个包内文件；将覆盖当前技能，不新建其他技能。</p>}
+    <ImportWarnings warnings={candidate?.warnings}/>
     {error && <p className="error-banner" role="alert">{error}</p>}
   </Dialog>
 }
