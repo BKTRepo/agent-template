@@ -15,7 +15,7 @@ from markdown_it import MarkdownIt
 NAME_RE = re.compile(r'^[a-z0-9]+(?:-[a-z0-9]+)*$')
 RESERVED_NAMES = {'CON', 'PRN', 'AUX', 'NUL', *[f'COM{i}' for i in range(1, 10)],
                   *[f'LPT{i}' for i in range(1, 10)]}
-NAME_LIMIT, DESCRIPTION_LIMIT, COMPATIBILITY_LIMIT, BODY_LIMIT = 64, 1024, 500, 100000
+NAME_LIMIT, DESCRIPTION_LIMIT, COMPATIBILITY_LIMIT, BODY_LIMIT = 64, 1024, 5000, 100000
 MAX_BYTES, MAX_FILES = 50 * 1024 * 1024, 51
 
 
@@ -85,7 +85,7 @@ def _mapping(loader, node, deep=False):
 UniqueLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _mapping)
 
 
-def parse_definition(raw):
+def _definition_parts(raw):
     raw = raw.lstrip('\ufeff').replace('\r\n', '\n')
     if len(raw) > 200000:
         raise ValueError('SKILL.md不能超过200000字符')
@@ -100,6 +100,11 @@ def parse_definition(raw):
         raise ValueError('SKILL.md 的 YAML 格式无效') from exc
     if not isinstance(header, dict):
         raise ValueError('SKILL.md 的 YAML 必须是字段对象')
+    return header, match[2].strip()
+
+
+def parse_definition(raw):
+    header, body = _definition_parts(raw)
     name = header.get('name')
     if (not isinstance(name, str) or len(name) > NAME_LIMIT or not NAME_RE.fullmatch(name)
             or name.upper() in RESERVED_NAMES):
@@ -115,10 +120,72 @@ def parse_definition(raw):
         raise ValueError(f'SKILL.md 的 compatibility 超过{COMPATIBILITY_LIMIT}字符，请缩短文本')
     if 'metadata' in header and not isinstance(header['metadata'], dict):
         raise ValueError('SKILL.md 的 metadata 必须为字段对象；无内容时请省略或写 metadata: {}')
-    body = match[2].strip()
     if not body or len(body) > BODY_LIMIT:
         raise ValueError(f'SKILL.md 正文必须非空且不超过{BODY_LIMIT}字符')
     return header, body
+
+
+def normalize_import_definition(raw):
+    """Adapt external metadata, keeping the internal format and all other rules strict.
+
+    The caller must retain the original upload separately. This function never
+    truncates instructions or dependency declarations and never grants tools.
+    """
+    header, body = _definition_parts(raw)
+    value = header.get('compatibility', '')
+    warnings = []
+    if value is None:
+        text = ''
+    elif isinstance(value, str):
+        text = value
+    elif isinstance(value, (dict, list)):
+        try:
+            text = yaml.safe_dump(value, allow_unicode=True, sort_keys=False).rstrip()
+        except (yaml.YAMLError, RecursionError) as exc:
+            raise ValueError('compatibility 结构过深或包含无法转换的内容，请整理为文本') from exc
+    else:
+        raise ValueError('compatibility 仅支持文本、字典、列表或空值')
+    if not isinstance(value, str):
+        warnings.append('运行环境要求已转换为文本，原始上传内容另行保留；请在调试前核对依赖说明。')
+        header['compatibility'] = text
+        raw = '---\n' + yaml.safe_dump(header, allow_unicode=True, sort_keys=False) + '---\n\n' + body + '\n'
+    parsed, body = parse_definition(raw)
+    return raw, parsed, body, warnings, value
+
+
+def import_dependency_warnings(value, files):
+    """Check declarations without executing scripts or trusting declared tools."""
+    # Normalized packages keep declarations as YAML text; reimport must retain
+    # the same dependency hints. Ordinary prose remains an opaque description.
+    if isinstance(value, str):
+        try:
+            if any(isinstance(token, (yaml.tokens.AliasToken, yaml.tokens.AnchorToken)) for token in yaml.scan(value)):
+                return []
+            value = yaml.load(value, Loader=UniqueLoader)
+        except (ValueError, yaml.YAMLError, RecursionError):
+            return []
+    if not isinstance(value, dict):
+        return []
+    warnings = []
+    for field, label in (('scripts', '脚本'), ('references', '参考资料')):
+        declared = value.get(field, [])
+        paths = declared if isinstance(declared, list) else [declared]
+        for path in paths:
+            if not isinstance(path, str):
+                warnings.append(f'{label}依赖不是文件路径，请在调试前确认：{field}')
+                continue
+            try:
+                relative = safe_relative_path(path)
+            except ValueError:
+                warnings.append(f'{label}依赖位于包外或路径无效，请在调试前确认：{path}')
+                continue
+            if relative not in files:
+                warnings.append(f'技能包缺少声明的{label}：{path}。可先导入草稿，请补齐后再调试。')
+    if value.get('tools'):
+        warnings.append('工具列表仅作为需求说明，实际可用工具由平台配置，不会因导入自动授权。')
+    if value.get('requirements'):
+        warnings.append('技能声明了额外环境或本地工程要求，请在调试前确认工程、依赖和运行环境是否齐全。')
+    return warnings
 
 
 def validate_files(files, expected_name=None):

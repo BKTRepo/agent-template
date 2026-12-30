@@ -4,6 +4,7 @@ from typing import Annotated, Literal
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, StringConstraints
 
 from common.skill_resource_limits import MAX_SKILL_UPLOAD_FILES
+from common.skill_validation import COMPATIBILITY_LIMIT
 
 SKILL_CLASS_IDS = {"SKILL-POINT-005", "SKILL-CASE-001", "SKILL-BUG-004",
                    "SKILL-REPORT-006", "SKILL-DATA-002", "SKILL-UI-007"}
@@ -35,7 +36,7 @@ class SkillPackageSource(BaseModel):
     description: str = Field(default="")
     instructions: str = Field(default="", max_length=100_000)
     compatibility: str = Field(
-        default="", max_length=500,
+        default="", max_length=COMPATIBILITY_LIMIT,
         description="选填运行环境要求，如 Python 版本、依赖包、网络要求；为空时不输出到 SKILL.md")
     # None 表示旧合同；新表单使用独立的统一说明，不再拼进 instructions。
     resource_usage: str | None = Field(default=None, max_length=10_000)
@@ -87,7 +88,7 @@ class SkillDeveloperForm(BaseModel):
     knowledge_base_ids: list[int | Annotated[str, StringConstraints(min_length=1, max_length=64)]] = Field(
         default_factory=list, max_length=100)
     resource_usage: str = Field(default="", max_length=10_000)
-    compatibility: str = Field(default="", max_length=500)
+    compatibility: str = Field(default="", max_length=COMPATIBILITY_LIMIT)
 
     @property
     def application(self):

@@ -303,7 +303,7 @@ FORM_DESC={
 'instructions':'执行指令→forms.instructions；1～100000字符。',
 'resource_ids':'知识库编号列表→resource_bindings 的 knowledge_base 来源；当前库缺少知识库业务表，见待完成项。',
 'resource_usage':'统一资源使用说明→forms.resource_usage；有挂载时必填，最长10000。',
-'compatibility':'可选运行环境要求→forms.compatibility，最长500。',
+'compatibility':'可选运行环境要求→forms.compatibility，最长5000。',
 'technical_name':'技术名→forms.technical_name；不填由后端生成，最长128。',
 'uploaded_resources':'资源上传返回的元数据对象数组；实际校验 sourceId、sourceVersionId、category，不能只传浏览器文件名。',
 'knowledge_bases':'兼容页面展示对象；真实挂载验证以 resource_ids 为准。',

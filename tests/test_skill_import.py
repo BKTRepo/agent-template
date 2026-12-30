@@ -58,6 +58,11 @@ class ImportTests(unittest.IsolatedAsyncioTestCase):
         await ResourceCategory.create(code='custom', name='自定义资源')
         self.user = SimpleNamespace(username='user1', id=1, alias='User')
         self.service = SkillImportService(self.root)
+        # Draft/edit/retry tests isolate the dev branch's post-import publisher.
+        # Dedicated publication tests below stop this patch and run it for real.
+        self.publication_patch = patch.object(SkillImportService, 'publish_import', AsyncMock())
+        self.publication_patch.start()
+        self.addCleanup(self.publication_patch.stop)
 
     async def asyncTearDown(self):
         await Tortoise.close_connections()
@@ -76,6 +81,115 @@ class ImportTests(unittest.IsolatedAsyncioTestCase):
 
     def staged_directories(self):
         return [path for path in self.service.staging.iterdir() if path.is_dir() and len(path.name)==32]
+
+    async def test_structured_compatibility_import_edit_debug_publish_and_roundtrip(self):
+        from common.skill_validation import parse_definition, validate_files, read_directory
+        from applications.wrq.agent.models.agent_model import SkillImportItem
+        from applications.wrq.agent.services.skill_catalog_service import SkillCatalogService
+        original = RAW.replace(b'compatibility: Python 3', (
+            'compatibility:\n  tools: Read, Write, Bash\n'
+            '  scripts:\n    - scripts/helper.py\n    - scripts/missing.py\n'
+            '  references:\n    - data/config.json\n'
+            '  requirements: 需要本地 istui_script 完整工程，必须保留此说明。').encode())
+        uploaded = package([('external/SKILL.md', original), ('external/data/config.json', b'{}'),
+                            ('external/scripts/helper.py', b'print("not executed")')])
+        batch = await self.prepare([('offline.zip', uploaded)], 'zip', defer_persistence=True)
+        item = batch['items'][0]
+        self.assertTrue(item['valid'], item['errors'])
+        self.assertTrue(any('scripts/missing.py' in text for text in item['warnings']))
+        self.assertTrue(any('不会因导入自动授权' in text for text in item['warnings']))
+        self.assertFalse(any('缺少' in text and 'data/config.json' in text for text in item['warnings']))
+        result = await self.service.confirm(self.selection(batch), self.user)
+        self.assertEqual(result['items'][0]['status'], 'SUCCEEDED', result)
+        skill = await Skill.get(id=result['items'][0]['skill_id'])
+        saved = await SkillForm.get(skill_version_id=skill.current_version_id)
+        self.assertIsInstance(saved.compatibility, str)
+        self.assertIn('istui_script', saved.compatibility)
+        parse_definition(read_markdown(saved.skill_markdown_path))
+        record = await SkillImportItem.get(id=item['item_id'])
+        provenance = json.loads((self.root / record.payload['original_snapshot']).read_text(encoding='utf-8'))
+        self.assertEqual(provenance['skill_id'], skill.id)
+        self.assertEqual((self.root / provenance['files'][0]['storage_key']).read_bytes(), uploaded)
+        # Editing values above the old limit must remain lossless through build,
+        # debug registration, publication, public package validation and reimport.
+        bindings = await SkillResourceBinding.filter(skill_version_id=skill.current_version_id).order_by('sort_order')
+        resources = [{'fileId': row.file_id, 'relativePath': row.relative_path, 'category': '自定义资源'} for row in bindings]
+        compatibility = saved.compatibility + '\n' + '环境要求' * 160
+        form = DeveloperSkillForm(name=saved.name, class_id=1, application_paso='app',
+            expected_revision=skill.current_revision, description=saved.description, instructions=saved.instructions,
+            technical_name=saved.technical_name, compatibility=compatibility,
+            resource_usage=saved.resource_usage, uploaded_resources=resources)
+        await self.service.crud.save(skill.id, self.user, form)
+        await skill.refresh_from_db()
+        build = await SkillPackageService().build_form(SkillDeveloperForm(skill_id=skill.id, skill_name=form.name,
+            description=form.description, instructions=form.instructions, skill_class_id=1, application_paso='app',
+            resource_usage=form.resource_usage, compatibility=compatibility), self.user, [])
+        header, _ = validate_files(read_directory(build['skill_directory']))
+        self.assertEqual(header['compatibility'], compatibility)
+        self.assertNotIn('import-originals', '\n'.join(entry['path'] for entry in build['files']))
+        run = DeveloperDebugResult(run_id='compatibility-debug', skill_version_id=skill.current_version_id, build_id=build['build_id'])
+        self.user.is_superuser = False
+        with patch('applications.zhaoyunlong.services.online_debug_run_service.OnlineDebugRunService.get_authorized_run', AsyncMock()), \
+             patch.object(self.service.crud.sandbox, 'get', AsyncMock(return_value={'status': 'PASSED'})):
+            debugged = await self.service.crud.record_debug_result(skill.id, self.user, run)
+            published = await self.service.crud.publish(skill.id, self.user)
+        self.assertEqual(debugged.display_status, 'DEBUG_SUCCESS')
+        self.assertEqual(published.display_status, 'ONLINE')
+        catalog = SkillCatalogService()
+        _, public_build, version = await catalog.package(skill.id, build['build_id'], online=True)
+        download, _ = SkillPackageService()._published_archive(public_build, version.version)
+        reimported = await self.prepare([('download.zip', download)], 'zip')
+        self.assertTrue(reimported['items'][0]['valid'], reimported)
+        confirmed = await self.service.confirm(self.selection(reimported, 'Reimported'), self.user)
+        self.assertEqual(confirmed['items'][0]['status'], 'SUCCEEDED', confirmed)
+        copy = await Skill.get(id=confirmed['items'][0]['skill_id'])
+        self.assertEqual((await SkillForm.get(skill_version_id=copy.current_version_id)).compatibility, compatibility)
+
+    async def test_compatibility_lists_and_null_are_import_only_adaptations(self):
+        for index, value in enumerate(('null', '[]', '[Python, Docker]', '{}')):
+            with self.subTest(value=value):
+                raw = SIMPLE.replace(b'---\nBody', ('compatibility: ' + value + '\n---\nBody').encode())
+                batch = await self.prepare([('SKILL.md', raw)], 'file')
+                self.assertTrue(batch['items'][0]['valid'], batch)
+                result = await self.service.confirm(self.selection(batch, f'Adapted {index}'), self.user)
+                self.assertEqual(result['items'][0]['status'], 'SUCCEEDED', result)
+
+    async def test_structured_compatibility_preserves_dev_auto_publication(self):
+        self.publication_patch.stop()
+        from common.skill_validation import read_archive, validate_files
+        raw = SIMPLE.replace(b'---\nBody', b'compatibility: [Python, Docker]\n---\nBody')
+        batch = await self.prepare([('SKILL.md', raw)], 'file')
+        result = await self.service.confirm(self.selection(batch), self.user)
+        self.assertEqual(result['items'][0]['status'], 'SUCCEEDED', result)
+        skill = await Skill.get(id=result['items'][0]['skill_id'])
+        self.assertEqual(skill.display_status, 'ONLINE')
+        version = await SkillVersion.get(id=skill.published_version_id)
+        built = await SkillPackageService().get(skill.id, version.build_id, self.user, verify=True)
+        download, _ = SkillPackageService()._published_archive(built, version.version)
+        header, _ = validate_files(read_archive(download))
+        self.assertIsInstance(header['compatibility'], str)
+        self.assertIn('Python', header['compatibility'])
+        self.assertIn('Docker', header['compatibility'])
+
+    async def test_oversized_adapted_metadata_never_truncates_or_creates_draft(self):
+        for value in ('x' * 5001, '{requirements: ' + 'x' * 5000 + '}'):
+            raw = SIMPLE.replace(b'---\nBody', ('compatibility: ' + value + '\n---\nBody').encode())
+            batch = await self.prepare([('SKILL.md', raw)], 'file')
+            self.assertFalse(batch['items'][0]['valid'])
+            self.assertIn('5000', batch['items'][0]['errors'][0])
+        self.assertEqual(await Skill.all().count(), 0)
+
+    async def test_original_upload_tamper_rolls_back_draft(self):
+        from applications.wrq.agent.models.agent_model import SkillImportItem
+        uploaded = package([('s/SKILL.md', SIMPLE)])
+        batch = await self.prepare([('original.zip', uploaded)], 'zip')
+        item = await SkillImportItem.get(id=batch['items'][0]['item_id'])
+        original = self.service.directory(batch['import_id']) / item.payload['original_uploads'][0]['storage']
+        original.write_bytes(b'tampered')
+        result = await self.service.confirm(self.selection(batch), self.user)
+        self.assertEqual(result['items'][0]['status'], 'FAILED')
+        self.assertEqual(await Skill.all().count(), 0)
+        self.assertEqual(list((self.root / 'import-originals').rglob('manifest.json')), [])
 
     async def test_directory_import_edit_build_and_retry(self):
         batch = await self.prepare([('bundle/skill/SKILL.md', RAW), ('bundle/skill/data/config.json', b'{}'),
@@ -251,6 +365,7 @@ class ImportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await Source.get(id=other_rows[0]['fileId'])).create_user_login_name,'other')
 
     async def test_new_import_publishes_and_is_idempotent(self):
+        self.publication_patch.stop()
         batch = await self.prepare([('skill.md', b'---\nname: simple-skill\ndescription: A skill\n---\nBody')], 'file')
         request = self.selection(batch)
         first = await self.service.confirm(request, self.user)
@@ -268,6 +383,7 @@ class ImportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await SkillPublication.filter(skill_id=skill.id, action='PUBLISH').count(), 1)
 
     async def test_failed_publication_reuses_completed_build(self):
+        self.publication_patch.stop()
         from applications.wrq.agent.models.agent_model import SkillPublication
         batch = await self.prepare([('skill.md', b'---\nname: simple-skill\ndescription: A skill\n---\nBody')], 'file')
         request = self.selection(batch)
@@ -282,6 +398,7 @@ class ImportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await SkillPublication.filter(skill_id=skill.id).count(), 1)
 
     async def test_failed_build_can_retry_without_duplicate(self):
+        self.publication_patch.stop()
         batch = await self.prepare([('skill.md', b'---\nname: simple-skill\ndescription: A skill\n---\nBody')], 'file')
         request = self.selection(batch)
         with patch.object(self.service, 'publish_import', AsyncMock(side_effect=RuntimeError('temporary'))):
@@ -503,7 +620,7 @@ class ImportTests(unittest.IsolatedAsyncioTestCase):
                  b'---\nname: simple-skill\ndescription: 123\n---\nBody', b'---\nname: simple-skill\ndescription: ""\n---\nBody',
                  b'---\nname: simple-skill\ndescription: Test\n---\n  ', b'---\nname: simple-skill\ndescription: &a Test\nother: *a\n---\nBody',
                  b'---\nname: simple-skill\ndescription: Test\nname: Invalid_Name\n---\nBody',
-                 b'---\nname: simple-skill\ndescription: Test\ncompatibility: []\n---\nBody', b'\xff\xfeBad',
+                 b'---\nname: simple-skill\ndescription: Test\ncompatibility: false\n---\nBody', b'\xff\xfeBad',
                  ('---\nname: simple-skill\ndescription: ' + 'x'*1025 + '\n---\nBody').encode(),
                  ('---\nname: simple-skill\ndescription: Test\n---\n' + 'x'*100001).encode()]
         for index, raw in enumerate(cases):

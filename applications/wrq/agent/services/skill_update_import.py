@@ -41,7 +41,7 @@ class SkillUpdateImportService:
         files = [{'path': 'SKILL.md', 'size': (self.importer.directory(batch['import_id']) / row.payload['markdown_storage']).stat().st_size}]
         files.extend({'path': f['relative_path'], 'size': f['size']} for f in row.payload['attachments'])
         return {'update_token': batch['import_id'], 'target': target, 'version': version.version,
-                'expires_at': batch['expires_at'], 'files': files}
+                'expires_at': batch['expires_at'], 'files': files, 'warnings': row.payload.get('warnings', [])}
 
     async def confirm(self, body, user):
         batch = await SkillImportBatch.get_or_none(id=body.update_token, owner_login=user_login_name(user))

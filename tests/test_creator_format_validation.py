@@ -32,8 +32,8 @@ class FormatTests(unittest.TestCase):
                  (RAW.replace('compatibility: ""', 'compatibility: false'), False),
                  (RAW.replace('compatibility: ""', 'compatibility: []'), False),
                  (RAW.replace('compatibility: ""', 'compatibility: 0'), False),
-                 (RAW.replace('compatibility: ""', 'compatibility: ' + 'x' * 500), True),
-                 (RAW.replace('compatibility: ""', 'compatibility: ' + 'x' * 501), False)]
+                 (RAW.replace('compatibility: ""', 'compatibility: ' + 'x' * 5000), True),
+                 (RAW.replace('compatibility: ""', 'compatibility: ' + 'x' * 5001), False)]
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'skill.zip'
             for raw, valid in cases:

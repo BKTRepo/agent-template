@@ -11,3 +11,6 @@ rules_markdown = _rules.rules_markdown
 safe_relative_path = _rules.safe_relative_path
 NAME_RE = _rules.NAME_RE
 RESERVED_NAMES = _rules.RESERVED_NAMES
+COMPATIBILITY_LIMIT = _rules.COMPATIBILITY_LIMIT
+normalize_import_definition = _rules.normalize_import_definition
+import_dependency_warnings = _rules.import_dependency_warnings

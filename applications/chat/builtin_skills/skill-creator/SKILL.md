@@ -55,7 +55,7 @@ description: 创建新 Skill、修改和优化现有 Skill，并衡量 Skill 的
 | --- | --- | --- | --- |
 | name | 是 | 非空字符串，最多 64 字符；小写英文、数字、单个连字符；不能使用系统保留名 | 不允许为空 |
 | description | 是 | 非空字符串，最多 1024 字符 | 不允许为空 |
-| compatibility | 否 | 字符串，最多 500 字符 | 省略字段或写 `compatibility: ""`；不能写 null、~ 或只写冒号 |
+| compatibility | 否 | 字符串，最多 5000 字符 | 省略字段或写 `compatibility: ""`；不能写 null、~ 或只写冒号 |
 | metadata | 否 | YAML 字段对象，可放平台归属建议 | 省略或写 `metadata: {}` |
 | 正文 | 是 | 非空 Markdown，最多 100000 字符 | 不允许为空 |
 
