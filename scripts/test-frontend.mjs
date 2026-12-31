@@ -6,9 +6,9 @@ import path from 'node:path'
 const directory = await mkdtemp(path.join(tmpdir(), 'znfwdd-tests-'))
 try {
   const outputs = []
-  for (const filename of ['assistant-spreadsheet', 'assistant-text', 'assistant-time', 'assistant-diagnostics', 'skill-history', 'skill-creator', 'application-directory', 'asset-stages', 'skill-classes', 'skill-client', 'skill-form', 'frontend-integration', 'realtime-debug', 'knowledge-integration', 'skill-catalog', 'skill-import', 'skill-import-local']) {
+  for (const filename of ['auth-expiry', 'assistant-spreadsheet', 'assistant-text', 'assistant-time', 'assistant-diagnostics', 'skill-history', 'skill-creator', 'application-directory', 'asset-stages', 'skill-classes', 'skill-client', 'skill-form', 'frontend-integration', 'realtime-debug', 'knowledge-integration', 'skill-catalog', 'skill-import', 'skill-import-local']) {
     const outfile = path.join(directory, `${filename}.mjs`)
-    const storageSetup = "import { createRequire } from 'node:module'; const require = createRequire(import.meta.url); for (const key of ['localStorage','sessionStorage']) { const values = new Map(); Object.defineProperty(globalThis, key, { configurable: true, value: { getItem: name => values.get(name) ?? null, setItem: (name,value) => values.set(name,String(value)), removeItem: name => values.delete(name) } }); } globalThis.window = { localStorage: globalThis.localStorage };"
+    const storageSetup = "import { createRequire } from 'node:module'; const require = createRequire(import.meta.url); for (const key of ['localStorage','sessionStorage']) { const values = new Map(); Object.defineProperty(globalThis, key, { configurable: true, value: { getItem: name => values.get(name) ?? null, setItem: (name,value) => values.set(name,String(value)), removeItem: name => values.delete(name) } }); } globalThis.window = { localStorage: globalThis.localStorage, location: { replace: () => {} } };"
     const urlAssets = { name: 'vite-url-assets', setup(builder) {
       builder.onResolve({ filter: /\?url$/ }, args => ({ path: args.path, namespace: 'url-asset' }))
       builder.onLoad({ filter: /.*/, namespace: 'url-asset' }, args => ({ contents: `export default ${JSON.stringify(args.path)}`, loader: 'js' }))

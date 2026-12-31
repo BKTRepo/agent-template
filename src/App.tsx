@@ -9,6 +9,7 @@ import SkillsPage from '@/pages/SkillsPage'
 import { useDeveloperStore } from '@/stores/developerStore'
 import { useAccessStore } from '@/stores/accessStore'
 import { currentUser } from '@/api/auth'
+import { redirectToIam } from '@/api/iamRedirect'
 import { sessionIdleKey, useAuthStore, type AuthSession } from '@/stores/authStore'
 import { useKnowledgeStore } from '@/stores/knowledgeStore'
 import LoginPage from '@/pages/LoginPage'
@@ -32,7 +33,6 @@ const navigation = [
 ]
 
 const IDLE_LIMIT_MS = 60 * 60 * 1000
-const IAM_LOGIN_URL = 'http://iam.bosc/iamgate/login.jsp'
 
 function useIdleLogout(session: AuthSession | null) {
   const token = session?.token
@@ -62,7 +62,7 @@ function useIdleLogout(session: AuthSession | null) {
         if (isCurrentSession()) {
           useAuthStore.getState().clearSession()
           if (localStorage.getItem(key) === lastActivity) localStorage.removeItem(key)
-          window.location.replace(import.meta.env.DEV ? '/' : IAM_LOGIN_URL)
+          redirectToIam()
         }
       }
     }
