@@ -22,6 +22,7 @@ from core.initializations import (
     init_database_table,
 )
 from core.responses import SuccessResponse
+from services.sandbox_handoff import watch_sandboxes, stop_followers
 from applications.conversation.services.asset_cleanup import register_asset_cleanup
 from applications.zhaoyunlong.services.online_debug_cleanup_scheduler import (
     create_online_debug_cleanup_scheduler,
@@ -39,6 +40,7 @@ except ImportError:
 async def lifespan(app: FastAPI):
     online_debug_scheduler = None
     chat_cleanup_task = None
+    sandbox_watcher = None
     skill_import_cleanup_task = None
     try:
         try:
@@ -48,6 +50,7 @@ async def lifespan(app: FastAPI):
         await init_database_table(app)
 
         from applications.chat.services.cleanup import cleanup_loop
+        sandbox_watcher = asyncio.create_task(watch_sandboxes(), name="sandbox-handoff")
         chat_cleanup_task = asyncio.create_task(cleanup_loop(), name="chat-cleanup")
         from applications.wrq.agent.services.skill_import_cleanup import cleanup_loop as import_cleanup_loop
         skill_import_cleanup_task = asyncio.create_task(import_cleanup_loop(), name="skill-import-cleanup")
@@ -67,11 +70,13 @@ async def lifespan(app: FastAPI):
                 await skill_import_cleanup_task
         from applications.chat.services.model_health import close_health_cache
         from applications.chat.services.history_files import close_history_workers
-        await close_health_cache()
         if chat_cleanup_task is not None:
             chat_cleanup_task.cancel()
             with suppress(asyncio.CancelledError):
                 await chat_cleanup_task
+        if sandbox_watcher is not None:
+            await stop_followers(sandbox_watcher)
+        await close_health_cache()
         if online_debug_scheduler is not None:
             online_debug_scheduler.shutdown(wait=False)
         await close_history_workers()

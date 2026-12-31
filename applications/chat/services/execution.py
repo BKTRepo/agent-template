@@ -40,6 +40,7 @@ from applications.zhaoyunlong.services import debug_retry
 from configure import LOGGER, PROJECT_CONFIG
 from services.model_gateway import fallback_model_fields, initial_model_fields, sandbox_model_environment
 from services.docker_paths import docker_source
+from services.sandbox_handoff import HandoffPending, SandboxSession, claim, save_json
 from services.sandbox_agents import DEFAULT_MODEL_OUTPUT_TOKENS, safe_error_text
 from applications.chat.services.task_diagnostics import TaskDiagnostics, capture_container, drain_stderr, record_event
 
@@ -57,7 +58,7 @@ SHARED_ARTIFACT_ROOT = Path('/data/chat-results')
 
 def sandbox_command(name, sandbox, input_dir, output_dir, environment, history_mounts=()):
     # Keep exit/OOM evidence until finally/recovery explicitly removes the container.
-    command = ['docker', 'run', '-i', '--name', name, '--read-only',
+    command = ['docker', 'create', '--name', name, '--read-only',
                '--security-opt', 'no-new-privileges:true', '--cap-drop', 'ALL',
                '--pids-limit', '128', '--memory', '1g', '--memory-swap', '1g', '--cpus', '1',
                '--network', os.environ.get('PLATFORM_SANDBOX_NETWORK', 'bridge'),
@@ -324,17 +325,38 @@ async def _reply_to_reselection(process, task, event, refresh_routes, diagnostic
     await process.stdin.drain()
 
 
+class ReplyFiles:
+    """Publish replies atomically under the read-only input mount, keyed by tool call."""
+    def __init__(self, directory):
+        self.directory = directory
+
+    def write(self, data):
+        value = json.loads(data)
+        key = value.get('question_id') or value['call_id']
+        if not re.fullmatch(r'[a-f0-9]{32}', key):
+            raise RuntimeError('沙箱交互标识无效')
+        path = self.directory / f'reply-{key}.json'
+        if not path.exists():
+            save_json(path, value, mode=0o644)
+
+    async def drain(self):
+        pass
+
+
 async def _read_events(process, task, assistant_id, skill_ids, user_id, input_dir=None, task_timeout=None,
                        diagnostics=None, retries=None, refresh_routes=None):
     retries = retries or debug_retry.DebugRetries()
     last_selection = retries.used
     result, response, flushed_response, last_flush = None, '', '', 0.0
     fallback_count = 0
+    cursor = input_dir.parent / 'events.json' if input_dir and getattr(process.stdin, "directory", None) == input_dir else None
+    replay_until = json.loads(cursor.read_text())['line'] if cursor and cursor.exists() else 0
+    position = checkpoint = 0
     assistant_message = ChatMessage.filter(id=assistant_id)
 
     async def flush_response():
         nonlocal flushed_response, last_flush
-        if response == flushed_response:
+        if position <= replay_until or response == flushed_response:
             return
         snapshot = response
         written = False
@@ -348,17 +370,24 @@ async def _read_events(process, task, assistant_id, skill_ids, user_id, input_di
         if written:
             schedule_history(user_id, task.conversation_id)
         # Discard dirty state after stop/clear as well, avoiding a zero-delay retry loop.
+        if cursor and written:
+            save_json(cursor, {'line': checkpoint})
         flushed_response = snapshot
         last_flush = time.monotonic()
 
     def next_flush():
-        return last_flush + _REPLY_FLUSH_INTERVAL if response != flushed_response else None
+        return last_flush + _REPLY_FLUSH_INTERVAL if position > replay_until and response != flushed_response else None
 
     try:
         async with aclosing(_event_lines(process.stdout, flush_response, next_flush)) as lines:
             async for line in lines:
+                if position == replay_until:
+                    flushed_response = response
+                checkpoint = position
+                position += 1
+                replay = position <= replay_until
                 raw = line.decode('utf-8', errors='replace').strip()
-                if diagnostics:
+                if diagnostics and not replay:
                     diagnostics.append('stdout.log', raw + '\n')
                 if not raw.startswith(_prefix):
                     continue
@@ -366,6 +395,16 @@ async def _read_events(process, task, assistant_id, skill_ids, user_id, input_di
                     event = json.loads(raw[len(_prefix):])
                 except (ValueError, TypeError):
                     continue
+                kind = event.get('type')
+                # Reconstruct in-memory text/metrics from the log without replaying writes.
+                if replay and kind not in ('delta', 'model_retry', 'model_fallback', 'execution_trace',
+                                            'creator_validation', 'result'):
+                    continue
+                if kind in ('skill_call', 'question', 'model_reselect', 'clarification') and cursor:
+                    key = event.get('call_id') or event.get('id')
+                    if isinstance(key, str) and re.fullmatch('[a-f0-9]{32}', key) and (
+                            input_dir / f'reply-{key}.json').is_file():
+                        continue
                 if event.get('type') == 'error':
                     message = str(event.get('message') or '沙箱未提供错误详情')
                     if diagnostics:
@@ -378,6 +417,7 @@ async def _read_events(process, task, assistant_id, skill_ids, user_id, input_di
                         if len(response) + len(text) > 500000:
                             raise RuntimeError('回复超过长度上限')
                         response += text
+                        checkpoint = position
                         if not flushed_response or time.monotonic() - last_flush >= _REPLY_FLUSH_INTERVAL:
                             await flush_response()
                 elif event.get('type') == 'skill_call' and event.get('skill_id') in skill_ids:
@@ -448,13 +488,14 @@ async def _read_events(process, task, assistant_id, skill_ids, user_id, input_di
                     number = event.get('number')
                     if type(number) is not int or number != retries.used + 1 or retries.exhausted:
                         continue
-                    delay = _record_retry(retries, str(event.get('reason', '')), diagnostics)
+                    delay = _record_retry(retries, str(event.get('reason', '')), None if replay else diagnostics)
                     if task_timeout and task_timeout.when() is not None:
                         task_timeout.reschedule(task_timeout.when() + delay)
                     # 保留前面已完成的工具轮。新正文从失败请求开始的位置继续展示。
                     rollback = event.get('rollback')
                     if type(rollback) is int and 0 < rollback <= len(response):
                         response = response[:-rollback]
+                        checkpoint = position
                         await flush_response()
                 elif event.get('type') == 'model_reselect':
                     number, call_id = event.get('number'), event.get('call_id')
@@ -470,6 +511,8 @@ async def _read_events(process, task, assistant_id, skill_ids, user_id, input_di
                     if not fields:
                         continue
                     fallback_count = fields['fallback_count']
+                    if replay:
+                        continue
                     if diagnostics:
                         previous_route = diagnostics.summary.get('model_route')
                         diagnostics.update(**fields, model_fallback_reason=fields['fallback_reason'],
@@ -507,6 +550,9 @@ async def _read_events(process, task, assistant_id, skill_ids, user_id, input_di
                                 current.summary_message_id = until
                                 await current.save(using_db=conn, update_fields=['summary_message_id'])
                         schedule_history(user_id, task.conversation_id)
+                if cursor and not replay and kind in ('summary', 'question_ack', 'model_fallback', 'session'):
+                    await flush_response()
+                    save_json(cursor, {'line': position})
     except (Exception, asyncio.CancelledError):
         # Preserve already received text on errors, without replacing the original cause.
         try:
@@ -578,13 +624,13 @@ def _watcher_finished(watcher, process, task_id):
             pass
 
 
-async def _remove_container(name):
+async def _remove_container(name, *, container_id=None):
     cleanup = None
     try:
         await capture_container(name, logs=True)
         await capture_container(name)
         async with asyncio.timeout(20):
-            cleanup = await asyncio.create_subprocess_exec('docker', 'rm', '--force', name,
+            cleanup = await asyncio.create_subprocess_exec('docker', 'rm', '--force', container_id or name,
                 stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
             _, stderr = await cleanup.communicate()
         TaskDiagnostics(int(name.rsplit('-', 1)[1])).event('container_remove_finished', returncode=cleanup.returncode,
@@ -616,6 +662,9 @@ async def recover_stale_tasks():
         # Stale DB timestamps alone do not prove a local executor has died.
         # Explicit cancellation and incomplete cleanup must still be recovered.
         if row.status in ('running', 'waiting_input') and worker is not None and not worker.done():
+            continue
+        if row.status in ('running', 'waiting_input', 'cancelling') and _recoverable(row):
+            start_task(row.id)
             continue
         if row.status != 'recovering':
             updates = {'status': 'recovering'}
@@ -765,17 +814,55 @@ def _generated_artifact_kind(file, declared_kind):
     return 'test_case'
 
 
+def _workspace(task):
+    key = getattr(task, 'workspace_key', None)
+    if not key or not re.fullmatch(rf'chat_work/task-{task.id}-[a-z0-9_]+', key):
+        return None
+    directory = Path(PROJECT_CONFIG.OUTPUT_DATAGRAM_DIR).resolve() / key
+    if not directory.is_symlink() and directory.is_dir():
+        return directory
+    return None
+
+
+def _recoverable(task):
+    workspace = _workspace(task)
+    if workspace and (workspace / 'container.json').is_file():
+        return True
+    if getattr(task, 'conversation_id', None) and task.status in ('running', 'cancelling'):
+        info = TaskDiagnostics(task.id).summary
+        return info.get('preparing') is True and info.get('conversation_id') == task.conversation_id
+    return False
+
+
+async def resume_tasks():
+    rows = await ChatTask.filter(status__in=['running', 'waiting_input', 'cancelling'],
+                                 worker_host=socket.gethostname())
+    for row in rows:
+        if row.id not in _active_workers and _recoverable(row):
+            start_task(row.id)
+
+
 async def execute_task(task_id):
-    task = await ChatTask.get_or_none(id=task_id)
-    if not task or (task.worker_host and task.worker_host != socket.gethostname()):
-        return
-    expects_uploads = bool(task.worker_host)
-    if not await ChatTask.filter(id=task_id, status='pending').update(
-            status='running', started_at=datetime.now(), heartbeat_at=datetime.now(), worker_host=socket.gethostname()):
-        return
-    await task.refresh_from_db()
-    async with ModelReservation(task.model, f'chat:{task.assistant_message_id}') as reservation:
-        await _execute_claimed_task(task, expects_uploads, reservation)
+    diagnostics = TaskDiagnostics(task_id)
+    with claim(diagnostics.root) as acquired:
+        if not acquired:
+            return
+        task = await ChatTask.get_or_none(id=task_id)
+        if not task or (task.worker_host and task.worker_host != socket.gethostname()):
+            return
+        expects_uploads = bool(task.worker_host)
+        if task.status == 'pending':
+            diagnostics.update(preparing=True, expects_uploads=expects_uploads, conversation_id=task.conversation_id)
+            if not await ChatTask.filter(id=task_id, status='pending').update(
+                    status='running', started_at=datetime.now(), heartbeat_at=datetime.now(), worker_host=socket.gethostname()):
+                return
+            await task.refresh_from_db()
+        elif task.status not in ('running', 'waiting_input', 'cancelling') or not _recoverable(task):
+            return
+        else:
+            expects_uploads = diagnostics.summary.get('expects_uploads', True)
+        async with ModelReservation(task.model, f'chat:{task.assistant_message_id}') as reservation:
+            await _execute_claimed_task(task, expects_uploads, reservation)
 
 
 async def _prepare_model(task, auto_model, reservation, retries, diagnostics):
@@ -806,13 +893,15 @@ async def _prepare_model(task, auto_model, reservation, retries, diagnostics):
 async def _execute_claimed_task(task, expects_uploads, reservation):
     retries = debug_retry.DebugRetries()
     task_id = task.id
-    process = watcher = None
+    process = watcher = session = None
+    detached = False
     name = None
     temporary = None
     final_dir = None
     diagnostics = None
     stderr_reader = None
     succeeded = False
+    returncode = None
     phase = 'prepare_request'
     try:
         diagnostics = TaskDiagnostics(task_id)
@@ -822,81 +911,105 @@ async def _execute_claimed_task(task, expects_uploads, reservation):
                            worker_host=socket.gethostname())
         conversation = await ChatConversation.get(id=task.conversation_id)
         diagnostics.update(owner_user_id=conversation.user_id)
+        name = f'floating-chat-{task.id}'
+        temporary = _workspace(task)
+        if temporary:
+            session = SandboxSession(temporary, name)
+            if not session.record or ('id' not in session.record and await session.inspect() is None):
+                # The previous owner never started a container. Restage only these inputs.
+                await asyncio.to_thread(shutil.rmtree, temporary)
+                temporary = session = None
         if conversation.state or conversation.generation != task.generation:
             raise RuntimeError('会话已清空')
-        if expects_uploads and not task_upload_dir(task.id).is_dir():
-            raise RuntimeError('附件已失效，请重新上传')
-        request, packages = await build_request(task, conversation)
-        phase = 'select_model'
-        environment = await _prepare_model(task, request.get('auto_model'), reservation, retries, diagnostics)
-        request['retries_used'] = retries.used
-        diagnostics.set_secrets(environment)
-        fields = initial_model_fields(environment)
-        await ChatTask.filter(id=task.id, status='running').update(**fields)
-        diagnostics.update(model=environment.get('OPENAI_MODEL'), **fields,
-                           output_token_limit=environment.get('AGENT_MAX_OUTPUT_TOKENS', str(DEFAULT_MODEL_OUTPUT_TOKENS)),
-                           execution_timeout_seconds=PROJECT_CONFIG.CHAT_SANDBOX_TIMEOUT_SECONDS)
-        for variable, setting in (('PIP_INDEX_URL', PROJECT_CONFIG.CHAT_PIP_INDEX_URL),
-                                  ('PIP_TRUSTED_HOST', PROJECT_CONFIG.CHAT_PIP_TRUSTED_HOST),
-                                  ('NPM_CONFIG_REGISTRY', PROJECT_CONFIG.CHAT_NPM_REGISTRY)):
-            if value := setting.strip():
-                environment[variable] = value
-        request['model'] = environment['OPENAI_MODEL']
+        if task.status == 'cancelling':
+            raise RuntimeError('任务已取消')
+        if temporary:
+            input_dir, output_dir = temporary / 'input', temporary / 'output'
+            request = json.loads((input_dir / 'request.json').read_text(encoding='utf8'))
+            retries = debug_retry.DebugRetries(request.get('retries_used', 0))
+            retries.history = session.record['history']
+            command = environment = None
+            diagnostics.event('sandbox_reattached', container=name)
+        else:
+            if expects_uploads and not task_upload_dir(task.id).is_dir():
+                raise RuntimeError('附件已失效，请重新上传')
+            request, packages = await build_request(task, conversation)
+            phase = 'select_model'
+            environment = await _prepare_model(task, request.get('auto_model'), reservation, retries, diagnostics)
+            request['retries_used'] = retries.used
+            diagnostics.set_secrets(environment)
+            fields = initial_model_fields(environment)
+            await ChatTask.filter(id=task.id, status='running').update(**fields)
+            diagnostics.update(model=environment.get('OPENAI_MODEL'), **fields,
+                               output_token_limit=environment.get('AGENT_MAX_OUTPUT_TOKENS', str(DEFAULT_MODEL_OUTPUT_TOKENS)),
+                               execution_timeout_seconds=PROJECT_CONFIG.CHAT_SANDBOX_TIMEOUT_SECONDS)
+            for variable, setting in (('PIP_INDEX_URL', PROJECT_CONFIG.CHAT_PIP_INDEX_URL),
+                                      ('PIP_TRUSTED_HOST', PROJECT_CONFIG.CHAT_PIP_TRUSTED_HOST),
+                                      ('NPM_CONFIG_REGISTRY', PROJECT_CONFIG.CHAT_NPM_REGISTRY)):
+                if value := setting.strip():
+                    environment[variable] = value
+            request['model'] = environment['OPENAI_MODEL']
+
+            phase = 'prepare_sandbox'
+            work_root = Path(PROJECT_CONFIG.OUTPUT_DATAGRAM_DIR).resolve() / 'chat_work'
+            work_root.mkdir(parents=True, exist_ok=True)
+            temporary = Path(tempfile.mkdtemp(prefix=f'task-{task.id}-', dir=work_root))
+            input_dir, output_dir = temporary / 'input', temporary / 'output'
+            input_dir.mkdir(); output_dir.mkdir()
+            runtime = Path(__file__).resolve().parents[3] / 'services' / 'sandbox_agents.py'
+            shutil.copyfile(runtime, input_dir / 'keenrobot_sandbox_agents.py')
+            shutil.copyfile(debug_retry.__file__, input_dir / 'keenrobot_debug_retry.py')
+            from .creator_service import stage_creator
+            await asyncio.to_thread(stage_creator, task.runtime_context, input_dir)
+            await ChatTask.filter(id=task.id, status='running').update(workspace_key=temporary.relative_to(Path(PROJECT_CONFIG.OUTPUT_DATAGRAM_DIR).resolve()).as_posix(), runtime_context=task.runtime_context)
+            await asyncio.to_thread(stage_skill_packages, packages, input_dir)
+            request['attachments'] = await stage_attachments(task, input_dir)
+            request['previous_artifacts'], history_mounts = await stage_previous_artifacts(task, input_dir)
+            from applications.chat.services.page_context import request_snapshots
+            snapshot_events = await asyncio.to_thread(history_store().read, conversation.user_id, conversation.id)
+            snapshots = request_snapshots(snapshot_events, task.generation)
+            expected = snapshots.get(task.id, {}).get('attachments', [])
+            if Counter(entry['file_name'] for entry in request['attachments']) != Counter(expected):
+                raise RuntimeError('附件已失效，请重新上传')
+            request['previous_attachments'], attachment_mounts = await stage_previous_attachments(task, input_dir, snapshots)
+            history_mounts.extend(attachment_mounts)
+            (input_dir / 'request.json').write_text(json.dumps(request, ensure_ascii=False), encoding='utf-8')
+            diagnostics.append('request.json', json.dumps(request, ensure_ascii=False, default=str))
+            diagnostics.update(workspace_key=temporary.relative_to(Path(PROJECT_CONFIG.OUTPUT_DATAGRAM_DIR).resolve()).as_posix())
+            await asyncio.to_thread(prepare_sandbox_permissions, input_dir, output_dir)
+            sandbox = Path(__file__).resolve().parents[1] / 'sandbox'
+            if os.environ.get('DOCKER_SHARED_HOST_DIR'):
+                sandbox = Path(shutil.copytree(sandbox, temporary / 'skill'))
+            command = sandbox_command(name, sandbox, input_dir, output_dir, environment, history_mounts) if history_mounts else sandbox_command(name, sandbox, input_dir, output_dir, environment)
+            session = SandboxSession(temporary, name)
+            session.prepare(vision=environment.get('AGENT_USE_VISION') == 'true', history=retries.history)
 
         async def refresh_routes(failed):
-            return await reservation.reselect(failed, sandbox_model_environment,
-                                              vision=environment.get('AGENT_USE_VISION') == 'true')
+            return await reservation.reselect(failed, sandbox_model_environment, vision=session.record['vision'])
 
-        phase = 'prepare_sandbox'
-        work_root = Path(PROJECT_CONFIG.OUTPUT_DATAGRAM_DIR).resolve() / 'chat_work'
-        work_root.mkdir(parents=True, exist_ok=True)
-        temporary = Path(tempfile.mkdtemp(prefix=f'task-{task.id}-', dir=work_root))
-        input_dir, output_dir = temporary / 'input', temporary / 'output'
-        input_dir.mkdir(); output_dir.mkdir()
-        runtime = Path(__file__).resolve().parents[3] / 'services' / 'sandbox_agents.py'
-        shutil.copyfile(runtime, input_dir / 'keenrobot_sandbox_agents.py')
-        shutil.copyfile(debug_retry.__file__, input_dir / 'keenrobot_debug_retry.py')
-        from .creator_service import stage_creator
-        await asyncio.to_thread(stage_creator, task.runtime_context, input_dir)
-        await ChatTask.filter(id=task.id, status='running').update(workspace_key=temporary.relative_to(Path(PROJECT_CONFIG.OUTPUT_DATAGRAM_DIR).resolve()).as_posix(), runtime_context=task.runtime_context)
-        await asyncio.to_thread(stage_skill_packages, packages, input_dir)
-        request['attachments'] = await stage_attachments(task, input_dir)
-        request['previous_artifacts'], history_mounts = await stage_previous_artifacts(task, input_dir)
-        from applications.chat.services.page_context import request_snapshots
-        snapshot_events = await asyncio.to_thread(history_store().read, conversation.user_id, conversation.id)
-        snapshots = request_snapshots(snapshot_events, task.generation)
-        expected = snapshots.get(task.id, {}).get('attachments', [])
-        if Counter(entry['file_name'] for entry in request['attachments']) != Counter(expected):
-            raise RuntimeError('附件已失效，请重新上传')
-        request['previous_attachments'], attachment_mounts = await stage_previous_attachments(task, input_dir, snapshots)
-        history_mounts.extend(attachment_mounts)
-        (input_dir / 'request.json').write_text(json.dumps(request, ensure_ascii=False), encoding='utf-8')
-        diagnostics.append('request.json', json.dumps(request, ensure_ascii=False, default=str))
-        diagnostics.update(workspace_key=temporary.relative_to(Path(PROJECT_CONFIG.OUTPUT_DATAGRAM_DIR).resolve()).as_posix())
-        await asyncio.to_thread(prepare_sandbox_permissions, input_dir, output_dir)
-        sandbox = Path(__file__).resolve().parents[1] / 'sandbox'
-        if os.environ.get('DOCKER_SHARED_HOST_DIR'):
-            sandbox = Path(shutil.copytree(sandbox, temporary / 'skill'))
-        name = f'floating-chat-{task.id}'
-        command = sandbox_command(name, sandbox, input_dir, output_dir, environment, history_mounts) if history_mounts else sandbox_command(name, sandbox, input_dir, output_dir, environment)
-        if not await ChatTask.filter(id=task.id, status='running').exists():
+        if not await ChatTask.filter(id=task.id, status__in=['running', 'waiting_input']).exists():
             raise RuntimeError('任务已取消')
-        process = await asyncio.create_subprocess_exec(*command, stdout=asyncio.subprocess.PIPE,
-            stdin=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env={**os.environ, **environment},
-            limit=4 * 1024 * 1024)
+        process = await session.follow(command, environment)
+        diagnostics.update(container_cleanup_ok=False, preparing=False)
+        process.stdin = ReplyFiles(input_dir)
         phase = 'model_execution'
         diagnostics.event('docker_client_started', container=name, pid=process.pid)
-        diagnostics.update(container_cleanup_ok=False)
         stderr_reader = asyncio.create_task(drain_stderr(process.stderr, diagnostics))
         watcher = asyncio.create_task(_watch_cancel(process, task.id, name))
         watcher.add_done_callback(lambda completed: _watcher_finished(completed, process, task.id))
         try:
-            async with asyncio.timeout(PROJECT_CONFIG.CHAT_SANDBOX_TIMEOUT_SECONDS) as task_timeout:
+            budget = None if getattr(session, 'finished', False) else PROJECT_CONFIG.CHAT_SANDBOX_TIMEOUT_SECONDS
+            if budget is not None:
+                waited = (getattr(task, 'waiting_duration_ms', 0) or 0) / 1000
+                if getattr(task, 'waiting_since', None):
+                    waited += (datetime.now(task.waiting_since.tzinfo) - task.waiting_since).total_seconds()
+                budget = max(1, budget - session.elapsed + waited)
+            async with asyncio.timeout(budget) as task_timeout:
                 answer = await _read_events(process, task, task.assistant_message_id,
                                             {s['id'] for s in request['skills']}, conversation.user_id,
                                             input_dir=input_dir, task_timeout=task_timeout, diagnostics=diagnostics,
                                             retries=retries, refresh_routes=refresh_routes if request.get('auto_model') else None)
-                returncode = await process.wait()
+                returncode = await session.exit_code(process)
                 diagnostics.event('docker_client_finished', returncode=returncode, result_received=answer is not None)
                 diagnostics.update(docker_exit_code=returncode, result_received=answer is not None)
         except TimeoutError:
@@ -909,13 +1022,14 @@ async def _execute_claimed_task(task, expects_uploads, reservation):
         excluded_paths = {'skill.zip'} if task.runtime_context else set()
         files = await asyncio.to_thread(_collect_artifact_files, output_dir, excluded_paths)
         final_dir = artifact_root() / 'conversations' / conversation.id / str(task.generation) / str(task.id)
-        final_dir.mkdir(parents=True, exist_ok=False)
+        # Files are still private until the task and artifact rows commit together.
+        final_dir.mkdir(parents=True, exist_ok=True)
         staged = []
         for file, declared_kind in files:
             filename = file.name
             kind = await asyncio.to_thread(_generated_artifact_kind, file, declared_kind)
             suffix = file.suffix.lower()
-            safe_name = uuid.uuid4().hex
+            safe_name = uuid.uuid5(uuid.NAMESPACE_URL, file.relative_to(output_dir).as_posix()).hex
             if len(os.fsencode(suffix)) <= 255 - len(safe_name):
                 safe_name += suffix
             shutil.copyfile(file, final_dir / safe_name)
@@ -961,17 +1075,23 @@ async def _execute_claimed_task(task, expects_uploads, reservation):
         for artifact_id in generated_artifact_ids:
             await prepare_generated_case_groups(artifact_id)
         schedule_history(conversation.user_id, conversation.id)
-    except asyncio.CancelledError as exc:
+    except (asyncio.CancelledError, HandoffPending) as exc:
+        detached = True
         if diagnostics:
-            diagnostics.exception(exc, phase)
-            diagnostics.update(status='interrupted')
-        raise
+            diagnostics.event('backend_detached', phase=phase, reason=type(exc).__name__)
+        if not session and not succeeded:
+            await ChatTask.filter(id=task_id, status='running').update(
+                status='pending', worker_host=socket.gethostname() if expects_uploads else None, workspace_key=None)
+            if temporary:
+                shutil.rmtree(temporary, ignore_errors=True)
+        if isinstance(exc, asyncio.CancelledError):
+            raise
     except Exception as exc:
         detail = str(exc) or type(exc).__name__
         context = [f'任务ID={task_id}', f'阶段={phase}']
         if diagnostics:
             diagnostics.exception(exc, phase)
-            diagnostics.update(status='postprocess_failed' if succeeded else 'failed')
+            diagnostics.update(status='postprocess_failed' if succeeded else 'failed', preparing=False)
             if phase == 'model_execution':
                 route = diagnostics.summary.get('model_route')
                 model = diagnostics.summary.get('actual_model') or diagnostics.summary.get('model')
@@ -991,6 +1111,8 @@ async def _execute_claimed_task(task, expects_uploads, reservation):
             await ChatTask.filter(id=task_id, status__in=['running', 'waiting_input']).update(
                 status='failed', error=error[:3000], finished_at=datetime.now())
         except Exception as db_exc:
+            # Retain an exited sandbox until we can commit the terminal state.
+            detached = bool(session and session.record and session.record.get('id'))
             if diagnostics:
                 diagnostics.exception(db_exc, 'save_failure_status')
     finally:
@@ -1006,10 +1128,10 @@ async def _execute_claimed_task(task, expects_uploads, reservation):
             except (ProcessLookupError, TimeoutError):
                 pass
         cleanup_ok = True
-        if process and name:
+        if not detached and session and session.record and session.record.get('id'):
             if diagnostics:
                 diagnostics.event('container_cleanup_requested', source='execute_task_finally', succeeded=succeeded)
-            cleanup_ok = await _remove_container(name)
+            cleanup_ok = await _remove_container(name, container_id=session.record['id'])
         if stderr_reader:
             try:
                 await asyncio.wait_for(asyncio.shield(stderr_reader), timeout=3)
@@ -1018,46 +1140,52 @@ async def _execute_claimed_task(task, expects_uploads, reservation):
                     diagnostics.event('stderr_reader_incomplete', error_type=type(exc).__name__, message=str(exc))
                 stderr_reader.cancel()
                 await asyncio.gather(stderr_reader, return_exceptions=True)
-        preserved = succeeded
-        if diagnostics:
-            diagnostics.update(container_cleanup_ok=cleanup_ok,
-                               docker_exit_code=process.returncode if process else None)
-        if not succeeded and cleanup_ok and diagnostics:
-            try:
-                if temporary:
-                    await asyncio.to_thread(diagnostics.preserve_output, temporary)
-                preserved = diagnostics.healthy
-                from .creator_failures import publish_failed_outputs
-                await publish_failed_outputs(task, diagnostics)
-                LOGGER.info('失败任务现场已留存: task_id={}, directory={}', task_id, diagnostics.root)
-            except Exception as exc:
-                diagnostics.exception(exc, 'preserve_failed_output')
-                preserved = False
-        if not cleanup_ok or not preserved:
-            # Do not move live output, or delete the only copy when persistence failed.
-            if diagnostics:
-                diagnostics.event('workspace_retained', workspace=str(temporary), cleanup_ok=cleanup_ok)
-                diagnostics.update(output_retention_pending=not succeeded)
-            temporary = None
-            final_dir = None
+        if not detached:
+            await _finalize_task(task, diagnostics, succeeded, cleanup_ok, temporary, final_dir, returncode)
+
+
+async def _finalize_task(task, diagnostics, succeeded, cleanup_ok, temporary, final_dir, returncode):
+    task_id = task.id
+    preserved = succeeded
+    if diagnostics:
+        diagnostics.update(container_cleanup_ok=cleanup_ok,
+                           docker_exit_code=returncode)
+    if not succeeded and cleanup_ok and diagnostics:
         try:
-            await asyncio.to_thread(retain_task_uploads, task_id)
-            from applications.chat.models.creator_model import ChatUserQuestion
-            await ChatUserQuestion.filter(task_id=task_id, status__in=['pending', 'submitted']).update(status='cancelled')
-            if cleanup_ok:
-                cancelled = await ChatTask.filter(id=task_id, status='cancelling').update(status='cancelled', error=None, finished_at=datetime.now())
-                if cancelled and diagnostics:
-                    diagnostics.update(status='cancelled')
-            else:
-                query = ChatTask.filter(id=task_id)
-                recovery = dict(status='recovering', heartbeat_at=datetime.now() - timedelta(minutes=3),
-                                worker_host=socket.gethostname())
-                await query.filter(status='cancelling').update(**recovery, error=STOP_REQUESTED)
-                await query.filter(status='failed').update(**recovery)
+            if temporary:
+                await asyncio.to_thread(diagnostics.preserve_output, temporary)
+            preserved = diagnostics.healthy
+            from .creator_failures import publish_failed_outputs
+            await publish_failed_outputs(task, diagnostics)
+            LOGGER.info('失败任务现场已留存: task_id={}, directory={}', task_id, diagnostics.root)
         except Exception as exc:
-            if diagnostics:
-                diagnostics.exception(exc, 'finalize_database_cleanup')
-        if final_dir and final_dir.exists():
-            shutil.rmtree(final_dir, ignore_errors=True)
-        if temporary and temporary.exists():
-            shutil.rmtree(temporary, ignore_errors=True)
+            diagnostics.exception(exc, 'preserve_failed_output')
+            preserved = False
+    if not cleanup_ok or not preserved:
+        # Do not move live output, or delete the only copy when persistence failed.
+        if diagnostics:
+            diagnostics.event('workspace_retained', workspace=str(temporary), cleanup_ok=cleanup_ok)
+            diagnostics.update(output_retention_pending=not succeeded)
+        temporary = None
+        final_dir = None
+    try:
+        await asyncio.to_thread(retain_task_uploads, task_id)
+        from applications.chat.models.creator_model import ChatUserQuestion
+        await ChatUserQuestion.filter(task_id=task_id, status__in=['pending', 'submitted']).update(status='cancelled')
+        if cleanup_ok:
+            cancelled = await ChatTask.filter(id=task_id, status='cancelling').update(status='cancelled', error=None, finished_at=datetime.now())
+            if cancelled and diagnostics:
+                diagnostics.update(status='cancelled')
+        else:
+            query = ChatTask.filter(id=task_id)
+            recovery = dict(status='recovering', heartbeat_at=datetime.now() - timedelta(minutes=3),
+                            worker_host=socket.gethostname())
+            await query.filter(status='cancelling').update(**recovery, error=STOP_REQUESTED)
+            await query.filter(status='failed').update(**recovery)
+    except Exception as exc:
+        if diagnostics:
+            diagnostics.exception(exc, 'finalize_database_cleanup')
+    if final_dir and final_dir.exists():
+        shutil.rmtree(final_dir, ignore_errors=True)
+    if temporary and temporary.exists():
+        shutil.rmtree(temporary, ignore_errors=True)

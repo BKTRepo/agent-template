@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import re
+import secrets
+import shutil
+import time
 import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -11,12 +16,13 @@ from typing import Any
 
 from applications.zhaoyunlong.models.online_debug_run_model import OnlineDebugRun as OnlineDebugRunModel
 from configure import LOGGER
+from services.sandbox_handoff import HandoffPending, claim, save_json
 from services.generation_errors import public_debug_error
 from services.sandbox_agents import safe_error_text
 
-from .debug_retry import DebugRetries
+from .debug_retry import DebugRetries, RETRY_DELAYS
 from .online_debug_service import (
-    DEFAULT_RESULT_RETENTION_SECONDS, MAX_DEBUG_ERROR_CHARS, OnlineDebugError, OnlineDebugService,
+    MAX_DEBUG_ERROR_CHARS, OnlineDebugError, OnlineDebugService,
 )
 
 
@@ -25,9 +31,79 @@ class OnlineDebugRunNotFoundError(OnlineDebugError):
 
 
 class OnlineDebugRunService:
-    """使用进程内后台任务执行沙箱，并将运行状态写入数据库。"""
+    """共享卷保存待执行输入，数据库决定任务是否仍有效。"""
 
-    _tasks: set[asyncio.Task[None]] = set()
+    _tasks: dict[str, asyncio.Task] = {}
+
+    @staticmethod
+    def stage(run_id, payload, owner_id):
+        """Stage immutable validated files outside all mounts before publishing the queue row."""
+        if not re.fullmatch('[a-f0-9]{32}', run_id):
+            raise OnlineDebugError('调试任务编号格式不正确')
+        service = OnlineDebugService()
+        service._validate_payload(payload)
+        job = service.data_dir / '.jobs' / run_id
+        job.mkdir(mode=0o700, parents=True)
+        try:
+            source = job / 'source'
+            source.mkdir(mode=0o700)
+            service._write_input(source, payload, refresh_routes=True)
+            save_json(job / 'job.json', {'owner': owner_id, 'skill': int(payload['skill_id']),
+                                         'knowledge': bool(payload.get('_knowledge_token'))})
+        except BaseException:
+            shutil.rmtree(job, ignore_errors=True)
+            raise
+
+    @classmethod
+    def start(cls, run_id):
+        if run_id in cls._tasks:
+            return
+        work = asyncio.create_task(cls._claim(run_id), name=f'online-debug-{run_id}')
+        cls._tasks[run_id] = work
+        work.add_done_callback(lambda _: cls._tasks.pop(run_id, None))
+
+    @classmethod
+    async def resume_tasks(cls):
+        root = OnlineDebugService().data_dir / '.jobs'
+        for path in root.glob('*/job.json'):
+            if re.fullmatch('[a-f0-9]{32}', path.parent.name) and not path.parent.is_symlink():
+                cls.start(path.parent.name)
+
+    @classmethod
+    async def _claim(cls, run_id):
+        service = OnlineDebugService()
+        job = service.data_dir / '.jobs' / run_id
+        try:
+            with claim(job) as acquired:
+                if not acquired:
+                    return
+                record = await OnlineDebugRunModel.get_or_none(run_id=run_id)
+                if not record:
+                    # An uncommitted catalog transaction is invisible to other workers.
+                    if time.time() - (job / 'job.json').stat().st_mtime > 86400:
+                        shutil.rmtree(job)
+                    return
+                info = json.loads((job / 'job.json').read_text())
+                if (record.owner_id, record.skill_id) != (info['owner'], info['skill']):
+                    raise OnlineDebugError('调试任务与接管信息不一致')
+                if record.status in ('queued', 'running'):
+                    await cls._execute(record, service, job, info)
+                    await record.refresh_from_db()
+                if record.status in ('completed', 'failed'):
+                    from applications.wrq.models.knowledge_execution_model import KnowledgeExecution
+                    await KnowledgeExecution.filter(run_id=run_id).update(active=False)
+                    await cls._cleanup(service, run_id, record.status == 'completed')
+                    shutil.rmtree(job)
+        except Exception as exc:
+            LOGGER.warning('在线调试等待接管: run_id={}, type={}', run_id, type(exc).__name__)
+
+    @staticmethod
+    async def _cleanup(service, run_id, keep_result=False):
+        session = service.session(run_id)
+        await session.remove()
+        for path in [session.path.parent] + ([] if keep_result else [service.runs_dir / run_id]):
+            if path.exists():
+                await asyncio.to_thread(shutil.rmtree, path)
 
     @classmethod
     async def create_and_start(
@@ -45,140 +121,128 @@ class OnlineDebugRunService:
         token = await prepare_execution(payload, identity, run_id)
         if token:
             payload['_knowledge_token'] = token
+        await asyncio.to_thread(cls.stage, run_id, payload, owner_id)
         record = await OnlineDebugRunModel.create(
             skill_id=int(payload["skill_id"]),
             run_id=run_id,
             status="queued",
             debugger=debugger[:64], owner_id=owner_id,
         )
-        task = asyncio.create_task(
-            cls._execute(record.id, run_id, payload, owner_id),
-            name=f"online-debug-{run_id}",
-        )
-        cls._tasks.add(task)
-        task.add_done_callback(cls._tasks.discard)
+        cls.start(run_id)
         return await cls.as_response(record)
 
     @staticmethod
-    async def _run_sandbox(sandbox, record_id, run_id, payload, owner_id, model_id, order, retries):
-        """容器通过 stdout 请求重新选模，健康查询、负载占位和落库都在主事件循环执行。"""
+    async def _run_sandbox(sandbox, record, payload, model_id, order, retries):
         from applications.chat.services.model_health import ModelReservation
-        loop = asyncio.get_running_loop()
-        updates = asyncio.Queue()
-        reservation = f'debug:{run_id}'
-        loads = ModelReservation(model_id, reservation)
+        loads = ModelReservation(model_id, f'debug:{record.run_id}')
 
-        def refresh_routes(failed):
-            future = asyncio.run_coroutine_threadsafe(loads.reselect(failed, sandbox._model_environment), loop)
+        async def refresh_routes(failed):
+            async with asyncio.timeout(8):
+                return await loads.reselect(failed, sandbox._model_environment)
+
+        async def report(fields):
             try:
-                return future.result(timeout=8)
-            except TimeoutError:
-                future.cancel()
-                raise
-
-        def report(fields):
-            loop.call_soon_threadsafe(updates.put_nowait, fields)
-
-        async def persist():
-            while (fields := await updates.get()) is not None:
-                try:
-                    await OnlineDebugRunModel.filter(id=record_id, status='running').update(**fields)
-                except Exception as exc:
-                    LOGGER.warning('调试模型链路记录失败: run_id={}, type={}', run_id, type(exc).__name__)
+                await OnlineDebugRunModel.filter(id=record.id, status='running').update(**fields)
+            except Exception as exc:
+                LOGGER.warning('调试模型链路记录失败: run_id={}, type={}', record.run_id, type(exc).__name__)
 
         async with loads:
-            await OnlineDebugRunModel.filter(id=record_id, model__isnull=True).update(model=model_id)
-            writer = asyncio.create_task(persist())
-            try:
-                return await asyncio.to_thread(sandbox.run, payload, owner_id, run_id,
-                                               model_id=model_id, direct_order=order, on_model_update=report,
-                                               refresh_routes=refresh_routes, retries=retries)
-            finally:
-                updates.put_nowait(None)
-                await writer
+            await OnlineDebugRunModel.filter(id=record.id, model__isnull=True).update(model=model_id)
+            return await sandbox.run(payload, record.owner_id, record.run_id, model_id=model_id,
+                                     direct_order=order, on_model_update=report,
+                                     refresh_routes=refresh_routes, retries=retries)
 
     @classmethod
-    async def _execute(
-        cls,
-        record_id: int,
-        run_id: str,
-        payload: dict[str, Any],
-        owner_id: int,
-    ) -> None:
-        """在线程中执行阻塞的 Docker 调用，再回到事件循环更新任务状态。"""
-        started_at = datetime.now()
-        await OnlineDebugRunModel.filter(id=record_id).update(
-            status="running",
-            started_at=started_at,
-            error_message=None,
-        )
-        retries = DebugRetries()
-        retention_seconds = DEFAULT_RESULT_RETENTION_SECONDS
+    async def _execute(cls, record, sandbox, job, info):
+        run_id = record.run_id
+        active = OnlineDebugRunModel.filter(id=record.id, status='running')
+        if record.status == 'queued':
+            if not await OnlineDebugRunModel.filter(id=record.id, status='queued').update(
+                    status='running', started_at=datetime.now(), error_message=None):
+                return
+        state_path = job / 'retry.json'
+        state = json.loads(state_path.read_text()) if state_path.exists() else {}
+        retries = DebugRetries(state.get('used', 0))
+        retries.history = state.get('history', [])
+        model_id = state.get('model')
+        payload = {}
         result = None
-        model_id = None
         verified = False
-        try:
-            while True:
-                try:
-                    if result is None:
-                        phase = 'prepare_debug'
-                        sandbox = OnlineDebugService()
-                        retention_seconds = sandbox.retention_seconds
+        while True:
+            if state.get('discard'):
+                # Durable intent precedes cleanup, so a restart cannot replay the failed attempt.
+                await cls._cleanup(sandbox, run_id)
+                state['discard'] = False
+                save_json(state_path, state)
+            await asyncio.sleep(max(0, state.get('after', 0) - time.time()))
+            if not await active.exists():
+                return
+            try:
+                if result is None:
+                    order = None
+                    if not sandbox.session(run_id).record:
                         phase = 'select_model'
                         from applications.chat.services.model_health import direct_order, health, select_model
                         samples = await health()
-                        reservation = f'debug:{run_id}'
                         alternatives = [s for s in samples if s['model'] != model_id
                                         and s['status'] == 'healthy' and not s['stale']] if model_id else []
-                        model_id = await select_model(samples=alternatives or samples, reservation=reservation)
+                        model_id = await select_model(samples=alternatives or samples, reservation=f'debug:{run_id}')
                         if model_id is None:
                             states = [f'{item["model"]}={item["status"]}' +
                                       (f' (HTTP {item["http_status"]})' if item.get('http_status') else '')
                                       for item in samples[:8]]
                             detail = '、'.join(states) or '没有发现模型'
                             raise OnlineDebugError(f'当前没有可用的健康模型；健康检查记录={detail}')
-                        phase = 'run_sandbox'
-                        result = await cls._run_sandbox(sandbox, record_id, run_id, payload, owner_id,
-                                                        model_id, direct_order(samples), retries)
-                    if not verified:
-                        phase = 'verify_knowledge'
-                        from applications.wrq.knowledge import verify_evidence
-                        await verify_evidence(run_id, payload.get('_knowledge_receipts', []),
-                                              required=bool(payload.get('_knowledge_token')))
-                        verified = True
-                    phase = 'save_result'
-                    finished_at = datetime.now()
-                    await OnlineDebugRunModel.filter(id=record_id, status='running').update(
-                        status="completed", result_file_path=str(result.result_dir), finished_at=finished_at,
-                        expires_at=finished_at + timedelta(seconds=retention_seconds), error_message=None,
-                    )
-                    return
-                except Exception as exc:
-                    context = f'运行ID={run_id}；阶段={phase}'
-                    if model_id:
-                        context += f'；选用模型={model_id}'
-                    detail = str(exc) if isinstance(exc, OnlineDebugError) else f'{type(exc).__name__}：{exc}'
-                    error = safe_error_text(f'{context}；{detail}', limit=MAX_DEBUG_ERROR_CHARS - 1200,
-                                            secrets=(payload.get('_knowledge_token'),))
-                    if not await retries.wait(error):
-                        break
-                    if not await OnlineDebugRunModel.filter(id=record_id, status='running').exists():
-                        return
-                    # 文件已归档时只重试校验或保存，不能重复执行成功的技能。
-                    if result is None:
-                        payload.pop('_knowledge_receipts', None)
-                        payload.pop('_knowledge_search_ids', None)
-            finished_at = datetime.now()
-            if retries.history:
-                error += '；重试记录：' + '；'.join(retries.history)
-            await OnlineDebugRunModel.filter(id=record_id, status='running').update(
-                status="failed", finished_at=finished_at,
-                expires_at=finished_at + timedelta(seconds=retention_seconds),
-                error_message=error[:MAX_DEBUG_ERROR_CHARS],
-            )
-        finally:
-            from applications.wrq.models.knowledge_execution_model import KnowledgeExecution
-            await KnowledgeExecution.filter(run_id=run_id).update(active=False)
+                        if info['knowledge']:
+                            # A new container gets a fresh credential within the original scope
+                            # and expiry. A running container retains its existing token.
+                            from applications.wrq.models.knowledge_execution_model import KnowledgeExecution
+                            token = secrets.token_urlsafe(32)
+                            issued = await KnowledgeExecution.filter(
+                                run_id=run_id, owner_id=record.owner_id, active=True, expires_at__gt=datetime.now()
+                            ).update(token_hash=hashlib.sha256(token.encode()).hexdigest())
+                            if not issued:
+                                raise OnlineDebugError('知识库运行凭据无效或已过期')
+                            payload['_knowledge_token'] = token
+                        order = direct_order(samples)
+                        state['model'] = model_id
+                        save_json(state_path, state)
+                    phase = 'run_sandbox'
+                    result = await cls._run_sandbox(sandbox, record, payload, model_id, order, retries)
+                if not verified:
+                    phase = 'verify_knowledge'
+                    from applications.wrq.knowledge import verify_evidence
+                    await verify_evidence(run_id, payload.get('_knowledge_receipts', []),
+                                          required=info['knowledge'])
+                    verified = True
+                phase = 'save_result'
+                finished_at = datetime.now()
+                await active.update(status="completed", result_file_path=str(result.result_dir), finished_at=finished_at,
+                                    expires_at=finished_at + timedelta(seconds=sandbox.retention_seconds),
+                                    error_message=None)
+                return
+            except HandoffPending:
+                raise
+            except Exception as exc:
+                context = f'运行ID={run_id}；阶段={phase}'
+                if model_id:
+                    context += f'；选用模型={model_id}'
+                detail = str(exc) if isinstance(exc, OnlineDebugError) else f'{type(exc).__name__}：{exc}'
+                error = safe_error_text(f'{context}；{detail}', limit=MAX_DEBUG_ERROR_CHARS - 1200,
+                                        secrets=(payload.get('_knowledge_token'),))
+                if retries.exhausted:
+                    break
+                delay = RETRY_DELAYS[retries.used]
+                retries.record(retries.used + 1, error)
+                state = {'after': time.time() + delay, 'discard': result is None, 'model': model_id,
+                         'used': retries.used, 'history': retries.history}
+                save_json(state_path, state)
+        finished_at = datetime.now()
+        if retries.history:
+            error += '；重试记录：' + '；'.join(retries.history)
+        await active.update(status="failed", finished_at=finished_at,
+                            expires_at=finished_at + timedelta(seconds=sandbox.retention_seconds),
+                            error_message=error[:MAX_DEBUG_ERROR_CHARS])
 
     @classmethod
     async def get_run(

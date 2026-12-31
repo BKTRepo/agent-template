@@ -196,7 +196,8 @@ class ChatGeneratedArtifactTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(execution, 'stage_attachments', new=AsyncMock(return_value=[])),
                 patch.object(execution, 'history_store', return_value=Mock(read=Mock(return_value=[]))),
                 patch.object(execution, 'sandbox_command', side_effect=write_sandbox_output),
-                patch.object(execution.asyncio, 'create_subprocess_exec', new=AsyncMock(return_value=Mock(
+                patch.object(execution.SandboxSession, 'exit_code', new=AsyncMock(return_value=0)),
+                patch.object(execution.SandboxSession, 'follow', new=AsyncMock(return_value=Mock(
                     pid=100, stderr=stderr, returncode=0, wait=AsyncMock(return_value=0),
                 ))),
                 patch.object(execution, '_watch_cancel', new=AsyncMock()),

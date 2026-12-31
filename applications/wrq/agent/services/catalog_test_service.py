@@ -105,13 +105,12 @@ async def create_catalog_test(data, documents, user):
                 request_document_count=len(documents), resource_manifest_hash=version.manifest_hash,
                 create_user_login_name=user_login_name(user))
             await Skill.filter(id=skill.id).using_db(db).update(call_count=F('call_count') + 1)
+            await asyncio.to_thread(OnlineDebugRunService.stage, task.run_id, payload, int(user.id))
     except IntegrityError as exc:
         previous = await existing_run(data, user)
         if previous:
             return await OnlineDebugRunService.as_response(previous)
         raise DeveloperError('调用编号冲突，请重新提交', 409) from exc
     # 必须在提交后创建后台任务，避免新任务继承尚未提交的事务连接上下文。
-    work = asyncio.create_task(OnlineDebugRunService._execute(task.id, task.run_id, payload, int(user.id)), name=f'catalog-debug-{task.run_id}')
-    OnlineDebugRunService._tasks.add(work)
-    work.add_done_callback(OnlineDebugRunService._tasks.discard)
+    OnlineDebugRunService.start(task.run_id)
     return await OnlineDebugRunService.as_response(task)

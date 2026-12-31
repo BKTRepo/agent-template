@@ -906,7 +906,8 @@ class CreatorWorkflowTests(unittest.IsolatedAsyncioTestCase):
             async def wait(self): self.returncode = 0; return 0
             def kill(self): self.returncode = -1; self.stdout.feed_eof()
         process = FakeProcess()
-        async def launch(*command, **kwargs):
+        async def launch(session, command, environment):
+            session.record['id'] = 'mocked'
             output_mount = next(value for value in command if 'dst=/output' in str(value))
             process.output_dir = Path(output_mount.split('src=', 1)[1].split(',dst=', 1)[0])
             if stop_during_question:
@@ -919,7 +920,9 @@ class CreatorWorkflowTests(unittest.IsolatedAsyncioTestCase):
              patch.object(execution, 'sandbox_model_environment', return_value={
                  'OPENAI_MODEL': 'test', 'OPENAI_BASE_URL': 'http://gateway.test/v1'}), \
              patch.object(execution, '_remove_container', AsyncMock(return_value=cleanup_ok)), \
-             patch.object(execution.asyncio, 'create_subprocess_exec', side_effect=launch):
+             patch.object(execution.SandboxSession, 'follow', launch), \
+             patch.object(execution.SandboxSession, 'exit_code', return_value=0), \
+             patch.object(execution, 'ReplyFiles', return_value=process):
             worker = asyncio.create_task(execution.execute_task(self.task.id))
             try:
                 for _ in range(100):

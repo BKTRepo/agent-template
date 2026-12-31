@@ -67,3 +67,22 @@ docker compose up -d --no-deps backend web knowledge-parse knowledge-delete sche
 ```
 
 新启动的 Skill 沙箱也使用该应用镜像标签。数据库、文档转换和 CCR 沿用原有镜像及数据目录。
+
+
+## 发版时保留运行中的沙箱
+
+首次部署支持接管的版本前，建议等旧版任务结束。新版创建的悬浮窗和在线调试任务可在同一台 Docker 宿主机上跨后端重启继续执行。更换镜像后保留 Compose 项目名、后端 hostname、数据目录挂载、沙箱网络和数据库。只更新应用服务，例如在更新 `PLATFORM_IMAGE` 后执行以下命令。
+
+```bash
+docker compose up -d --no-deps backend web
+```
+
+已经启动的沙箱继续使用原镜像。新后端启动后立即扫描，每 5 秒再检查一次，按原任务编号接管运行中的容器，或读取已退出容器的结果。多进程通过共享目录的排他文件锁协调，挂载需要支持文件锁和原子重命名。前端会自动重连，短暂断开时无需重复提交。
+
+接管依赖 Docker 保留的容器及日志、`/data/output/datagram/chat_work`、`/data/output/datagram/chat_diagnostics`、`/data/debug/.jobs` 和 `/data/debug/.work`。发版时请保留这些目录和 `floating-chat-*`、`online-debug-*` 容器，包括尚未归档的已退出容器。可在宿主机查看待接管容器。
+
+```bash
+docker ps -a --filter label=keenrobot.session --format '{{.Names}} {{.Status}}'
+```
+
+接管仅覆盖应用进程替换。宿主机重启、Docker 清理、切换数据卷或上游服务中断仍可能影响执行。任务原有超时和知识库授权期限继续生效。

@@ -14,29 +14,23 @@ PREFIX = "CHAT_EVENT="
 
 
 class InputRouter:
-    """One stdin reader: skill acknowledgements and user answers cannot steal each other."""
-    def __init__(self):
+    """Replies survive a backend replacement and are private to this task."""
+    def __init__(self, directory=Path('/input')):
+        self.directory = directory
         self.pending = {}
 
     async def read(self):
-        reader = asyncio.StreamReader(limit=1024 * 1024)
-        protocol = asyncio.StreamReaderProtocol(reader)
-        transport, _ = await asyncio.get_running_loop().connect_read_pipe(lambda: protocol, sys.stdin)
-        try:
-            await self.dispatch(reader)
-        finally:
-            transport.close()
-
-    async def dispatch(self, reader):
-        while line := await reader.readline():
-            value = json.loads(line)
-            key = value.get('question_id') or value.get('call_id')
-            future = self.pending.get(key)
-            if future is not None and not future.done():
-                future.set_result(value)
-        for future in self.pending.values():
-            if not future.done():
-                future.set_exception(RuntimeError('平台连接已结束'))
+        while True:
+            for key, future in list(self.pending.items()):
+                if future.done():
+                    continue
+                try:
+                    value = json.loads((self.directory / f'reply-{key}.json').read_text(encoding='utf8'))
+                except FileNotFoundError:
+                    continue
+                if (value.get('question_id') or value.get('call_id')) == key:
+                    future.set_result(value)
+            await asyncio.sleep(0.1)
 
     def expect(self, key):
         future = asyncio.get_running_loop().create_future()
@@ -155,7 +149,7 @@ async def run_conversation(client, router, request, *, work_dir=Path('/work')):
         call_id = uuid.uuid4().hex
         future = router.expect(call_id)
         emit({'type': 'model_reselect', 'call_id': call_id, 'number': number, 'failed': failed})
-        reply = await router.receive(call_id, future, timeout=15)
+        reply = await router.receive(call_id, future, timeout=180)
         return reply['plan']
 
     retries = DebugRetries(request.get('retries_used', 0), report_retry)
@@ -219,7 +213,7 @@ async def _run_conversation(model, router, request, work_dir):
         future = router.expect(call_id)
         emit({'type': 'skill_call', 'skill_id': skill['id'], 'call_id': call_id})
         try:
-            ack = await router.receive(call_id, future, timeout=15)
+            ack = await router.receive(call_id, future, timeout=180)
         except (ValueError, asyncio.TimeoutError):
             raise RuntimeError('技能派发记录失败') from None
         if ack.get('call_id') != call_id:

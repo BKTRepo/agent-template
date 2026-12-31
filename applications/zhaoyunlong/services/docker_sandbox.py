@@ -5,16 +5,14 @@
 
 from __future__ import annotations
 
-import logging
+import asyncio
 import os
 import subprocess
-import time
-import uuid
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Mapping
+from typing import Awaitable, Callable, Mapping
 from services.docker_paths import docker_source
+from services.sandbox_handoff import SandboxSession, disconnect
 
 
 class SandboxValidationError(ValueError):
@@ -37,7 +35,7 @@ class SandboxConfig:
     cpus: float = 1.0
     network: str = "bridge"
     max_output_bytes: int = 200_000
-    on_stdout_line: Callable[[str], None] | None = None
+    on_stdout_line: Callable[[str], Awaitable[None]] | None = None
     # 宿主机按已发生的后台重试核算等待时长，不能由模型指定延长秒数。
     retry_wait_seconds: Callable[[], int] | None = None
 
@@ -74,27 +72,19 @@ def _overlap(left: Path, right: Path) -> bool:
     return left == right or left.is_relative_to(right) or right.is_relative_to(left)
 
 
-def _read_output(stream, limit, on_line=None):
-    """持续排空管道，日志达到保留上限后仍传递实时事件。"""
+async def _read_output(stream, limit, on_line=None):
+    """Drain both streams even when diagnostic text has reached the retention cap."""
     data = bytearray()
-    with stream:
-        continued = False
-        while line := stream.readline(256 * 1024):
-            if on_line and not continued:
-                try:
-                    on_line(line)
-                except Exception as exc:
-                    logging.getLogger(__name__).warning("沙箱输出通知失败: %s", type(exc).__name__)
-            continued = not line.endswith('\n')
-            if len(data) <= limit:
-                data.extend(line.encode('utf-8')[:limit + 1 - len(data)])
-    if len(data) > limit:
-        return data[:limit].decode('utf-8', errors='ignore') + '\n[日志已截断]'
-    return data.decode('utf-8')
+    while line := await stream.readline():
+        if on_line:
+            await on_line(line.decode(errors='replace'))
+        if len(data) <= limit:
+            data.extend(line[:limit + 1 - len(data)])
+    return data[:limit].decode(errors='replace') + ('\n[日志已截断]' if len(data) > limit else '')
 
 
 class DockerSandboxRunner:
-    """以最小权限同步运行一次 Docker 容器，并保证清理。"""
+    """启动最小权限沙箱并读取可回放的容器日志。"""
 
     def __init__(self, docker_bin: str = "docker") -> None:
         self.docker_bin = docker_bin
@@ -113,8 +103,7 @@ class DockerSandboxRunner:
         if result.returncode != 0:
             raise RuntimeError(f"Docker 守护进程不可用：{result.stderr.strip()}")
 
-    def run(self, config: SandboxConfig) -> SandboxResult:
-        """同步运行容器；超时后停止容器，任何路径最终都会强制清理。"""
+    def command(self, config: SandboxConfig, container_name: str):
         skill_dir = _validate_directory(config.skill_dir, label="Skill 目录", require_skill=True)
         input_dir = _validate_directory(config.input_dir, label="输入目录")
         output_dir = _validate_directory(config.output_dir, label="输出目录")
@@ -132,19 +121,8 @@ class DockerSandboxRunner:
             raise SandboxValidationError("模型环境变量名称或值不合法")
 
         self.ensure_available()
-        container_name = f"sandbox-{uuid.uuid4().hex[:16]}"
-        started = time.monotonic()
-        status = "setup_error"
-        error: str | None = None
-        exit_code: int | None = None
-        stdout = stderr = ""
-        cleanup_succeeded = True
-        process: subprocess.Popen[str] | None = None
-
-        # 密钥只放进 Docker 子进程的环境，命令行中仅出现变量名，避免通过 ps 泄露。
-        child_env = {**os.environ, **dict(config.environment)}
         args = [
-            self.docker_bin, "run", "--rm", "--name", container_name,
+            self.docker_bin, "create", "--name", container_name,
             "--read-only", "--security-opt", "no-new-privileges:true",
             "--cap-drop", "ALL", "--pids-limit", "128",
             "--memory", config.memory, "--cpus", str(config.cpus),
@@ -164,58 +142,42 @@ class DockerSandboxRunner:
             args.extend(["--env", name])
         args.extend([config.image, *config.command])
 
-        try:
-            process = subprocess.Popen(
-                args, text=True, encoding='utf-8', errors='replace',
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=child_env
-            )
-            # 两个管道必须并行读取，避免大量 stderr 阻塞 stdout 的切换通知。
-            with ThreadPoolExecutor(max_workers=2) as readers:
-                output = readers.submit(_read_output, process.stdout, config.max_output_bytes, config.on_stdout_line)
-                errors = readers.submit(_read_output, process.stderr, config.max_output_bytes)
-                try:
-                    timeout, credited = config.timeout_seconds, 0
-                    while True:
-                        try:
-                            exit_code = process.wait(timeout=timeout)
-                            break
-                        except subprocess.TimeoutExpired:
-                            waited = config.retry_wait_seconds() if config.retry_wait_seconds else 0
-                            if waited <= credited:
-                                raise
-                            timeout, credited = waited - credited, waited
-                    status = "succeeded" if exit_code == 0 else "failed"
-                except subprocess.TimeoutExpired:
-                    try:
-                        self._docker("stop", "--time", "0", container_name, timeout=10)
-                    except Exception:
-                        pass
-                    try:
-                        exit_code = process.wait(timeout=15)
-                    except subprocess.TimeoutExpired:
-                        process.kill()
-                        exit_code = process.wait()
-                    status = "timed_out"
-                    error = f"执行超过 {config.timeout_seconds:g} 秒"
-                stdout, stderr = output.result(), errors.result()
-        except Exception as exc:
-            error = str(exc)
-        finally:
-            # --rm 负责正常场景；rm --force 覆盖 Docker 客户端异常、超时等残留路径。
-            try:
-                cleaned = self._docker("rm", "--force", container_name, timeout=15)
-                if cleaned.returncode not in (0, 1):
-                    cleanup_succeeded = False
-            except Exception:
-                cleanup_succeeded = False
+        return args
 
-        return SandboxResult(
-            status=status,
-            exit_code=exit_code,
-            stdout=stdout,
-            stderr=stderr,
-            duration_ms=round((time.monotonic() - started) * 1000),
-            container_name=container_name,
-            cleanup_succeeded=cleanup_succeeded,
-            error=error,
-        )
+    async def run(self, config: SandboxConfig, session: SandboxSession) -> SandboxResult:
+        """A reconnect follows the original container, even if the image tag has changed."""
+        command = None
+        if not session.record:
+            command = await asyncio.to_thread(self.command, config, session.name)
+            session.prepare(timeout=config.timeout_seconds)
+        process = await session.follow(command, config.environment)
+        output = asyncio.create_task(_read_output(process.stdout, config.max_output_bytes, config.on_stdout_line))
+        errors = asyncio.create_task(_read_output(process.stderr, config.max_output_bytes))
+        timeout = None if session.finished else session.record['timeout']
+        code = error = None
+        stdout = stderr = ''
+        try:
+            pending = {output, errors}
+            while pending:
+                # Replayed retry events restore the original timeout allowance.
+                waited = config.retry_wait_seconds() if config.retry_wait_seconds else 0
+                remaining = None if timeout is None else max(0.1, timeout + waited - session.elapsed)
+                done, pending = await asyncio.wait(pending, timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
+                for reader in done:
+                    reader.result()
+                if not done and (not config.retry_wait_seconds or config.retry_wait_seconds() <= waited):
+                    status = 'timed_out'
+                    error = f'执行超过 {timeout:g} 秒'
+                    break
+            else:
+                code = await session.exit_code(process)
+                stdout, stderr = output.result(), errors.result()
+                status = 'succeeded' if code == 0 else 'failed'
+        finally:
+            for reader in (output, errors):
+                reader.cancel()
+            await asyncio.gather(output, errors, return_exceptions=True)
+            await disconnect(process)
+        # Only the owner may remove the container, after result commit or before a retry.
+        return SandboxResult(status, code, stdout, stderr, round(session.elapsed * 1000),
+                             session.name, False, error)

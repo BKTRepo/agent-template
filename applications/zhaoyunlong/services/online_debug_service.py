@@ -1,21 +1,22 @@
-"""开发者中心在线调试的同步 Docker 沙箱服务。"""
+"""开发者中心在线调试的 Docker 沙箱服务。"""
 
 from __future__ import annotations
 
+import asyncio
 import json
 import mimetypes
 import os
 import re
 import shutil
 import time
-import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Any, Callable, Iterable
+from typing import Any, Awaitable, Callable, Iterable
 from urllib.parse import quote
 
 from configure import LOGGER, PROJECT_CONFIG
+from services.sandbox_handoff import HandoffPending, SandboxSession
 from services.model_gateway import default_model, fallback_model_fields, initial_model_fields, sandbox_model_environment
 from services.sandbox_agents import safe_error_text
 
@@ -105,60 +106,46 @@ class OnlineDebugService:
         self.retention_seconds = self._read_retention_seconds()
         self.runs_dir.mkdir(parents=True, exist_ok=True)
 
-    def run(self, payload: dict[str, Any], owner_id: int, run_id: str | None = None,
+    async def run(self, payload: dict[str, Any], owner_id: int, run_id: str,
             *, model_id: str | None = None, direct_order: list[str] | None = None,
-            on_model_update: Callable[[dict], None] | None = None,
-            refresh_routes: Callable[[set], dict | None] | None = None,
+            on_model_update: Callable[[dict], Awaitable[None]] | None = None,
+            refresh_routes: Callable[[set], Awaitable[dict | None]] | None = None,
             retries: DebugRetries | None = None) -> OnlineDebugRun:
-        """同步运行容器，并保留 Skill 在本次运行目录中生成的最终文件。"""
-        self._validate_payload(payload)
-        self.cleanup_expired_runs()
-        model_environment = self._model_environment(model_id, direct_order=direct_order)
-        secrets = (model_environment.get('OPENAI_API_KEY'), model_environment.get('AGENT_FALLBACK_API_KEY'),
-                   payload.get('_knowledge_token'))
-        if not (self.skill_dir / "SKILL.md").is_file() or not (self.skill_dir / "run.py").is_file():
-            raise OnlineDebugError("在线调试容器入口文件不完整")
-
-        run_id = run_id or uuid.uuid4().hex
+        """启动或接管原任务。临时目录和容器保留到终态落库。"""
         if not _RUN_ID_PATTERN.fullmatch(run_id):
             raise OnlineDebugError("调试任务编号格式不正确")
         run_dir = self.runs_dir / run_id
-        if run_dir.exists():
-            raise OnlineDebugError("调试任务编号已存在")
-        # Docker 执行器要求 Skill、输入和输出挂载目录彼此独立。容器工作目录
-        # 只在本次执行期间存在；通过校验后的最终文件才会搬入 runs/{run_id}。
         work_dir = self.data_dir / ".work" / run_id
         input_dir, output_dir = work_dir / "input", work_dir / "output"
-        run_dir.mkdir(mode=0o700)
-        input_dir.mkdir(mode=0o700, parents=True)
-        output_dir.mkdir(mode=0o700)
+        session = self.session(run_id)
+        model_environment = {}
+        secrets = (payload.get('_knowledge_token'),)
         phase = 'prepare_sandbox'
         result = skill_result = scan = None
         try:
             previous_retries = retries.used if retries else 0
-            if previous_retries:
-                # 同一 run_id 重建沙箱时，只保留最终失败现场。中间错误已存入重试记录。
-                (self.diagnostics_dir / f'{run_id}.json').unlink(missing_ok=True)
-            self._write_input(input_dir, payload, previous_retries, refresh_routes=refresh_routes is not None)
-            runtime = Path(__file__).resolve().parents[3] / 'services' / 'sandbox_agents.py'
-            shutil.copyfile(runtime, input_dir / 'keenrobot_sandbox_agents.py')
-            shutil.copyfile(Path(__file__).with_name('debug_artifacts.py'), input_dir / 'keenrobot_debug_artifacts.py')
-            shutil.copyfile(Path(__file__).with_name('debug_retry.py'), input_dir / 'keenrobot_debug_retry.py')
             skill_dir = self.skill_dir
-            if os.environ.get('DOCKER_SHARED_HOST_DIR'):
-                skill_dir = work_dir / 'skill'
-                shutil.copytree(self.skill_dir, skill_dir)
-            if payload.get('_knowledge_token'):
-                bridge = Path(__file__).resolve().parents[2] / 'wrq' / 'knowledge_mcp.py'
-                shutil.copyfile(bridge, input_dir / 'knowledge_mcp.py')
-                model_environment['KNOWLEDGE_RUN_TOKEN'] = payload['_knowledge_token']
-                model_environment['KNOWLEDGE_SEARCH_URL'] = os.environ.get('KNOWLEDGE_SEARCH_URL', 'http://host.docker.internal:8519/skills/knowledge/search')
+            if not session.record:
+                model_environment = await asyncio.to_thread(self._model_environment, model_id, direct_order=direct_order)
+                secrets += (model_environment.get('OPENAI_API_KEY'), model_environment.get('AGENT_FALLBACK_API_KEY'))
+                if not (self.skill_dir / 'run.py').is_file():
+                    raise OnlineDebugError("在线调试容器入口文件不完整")
+                # No launch marker means only the staging step could have been interrupted.
+                if work_dir.exists():
+                    await asyncio.to_thread(shutil.rmtree, work_dir)
+                input_dir.mkdir(mode=0o700, parents=True)
+                output_dir.mkdir(mode=0o700)
+                skill_dir = await asyncio.to_thread(self._stage, work_dir, input_dir, payload,
+                                                    previous_retries, refresh_routes is not None)
+                if payload.get('_knowledge_token'):
+                    model_environment['KNOWLEDGE_RUN_TOKEN'] = payload['_knowledge_token']
+                    model_environment['KNOWLEDGE_SEARCH_URL'] = os.environ.get('KNOWLEDGE_SEARCH_URL', 'http://host.docker.internal:8519/skills/knowledge/search')
             phase = 'sandbox_execution'
-            if on_model_update:
-                on_model_update(initial_model_fields(model_environment))
+            if on_model_update and model_environment:
+                await on_model_update(initial_model_fields(model_environment))
             fallback_count = 0
 
-            def on_stdout_line(line):
+            async def on_stdout_line(line):
                 nonlocal fallback_count
                 if refresh_routes and retries and line.startswith(RESELECT_PREFIX):
                     try:
@@ -174,7 +161,7 @@ class OnlineDebugService:
                     failed = {tuple(pair) for pair in event['failed'] if isinstance(pair, list)
                               and len(pair) == 2 and pair[0] in ('direct', 'ccr') and isinstance(pair[1], str)}
                     try:
-                        environment = refresh_routes(failed)
+                        environment = await refresh_routes(failed)
                         plan = route_plan(environment) if environment else {'unavailable': True}
                     except Exception as exc:
                         LOGGER.warning('调试重选模型失败，重新使用已有候选: run_id={}, type={}', run_id, type(exc).__name__)
@@ -201,9 +188,9 @@ class OnlineDebugService:
                 fields = fallback_model_fields(event, fallback_count, secrets=secrets)
                 if fields:
                     fallback_count = fields['fallback_count']
-                    on_model_update(fields)
+                    await on_model_update(fields)
 
-            result = self.runner.run(SandboxConfig(
+            result = await self.runner.run(SandboxConfig(
                 skill_dir=skill_dir,
                 input_dir=input_dir,
                 output_dir=output_dir,
@@ -214,12 +201,7 @@ class OnlineDebugService:
                 timeout_seconds=self.execution_timeout_seconds,
                 on_stdout_line=on_stdout_line if on_model_update or retries else None,
                 retry_wait_seconds=(lambda: sum(RETRY_DELAYS[previous_retries:retries.used])) if retries else None,
-            ))
-            # 兼容只返回 stdout 的执行器；重复的重试序号会被忽略。
-            if retries:
-                for line in result.stdout.splitlines():
-                    if line.startswith(RETRY_PREFIX):
-                        on_stdout_line(line)
+            ), session)
             _, skill_result = self._extract_skill_result(result.stdout)
             if result.status != 'succeeded' or (skill_result and skill_result.get('status') == 'failed'):
                 if (result.status == 'failed' and skill_result and
@@ -231,21 +213,22 @@ class OnlineDebugService:
                 info = self._result_error(result, skill_result)
                 raise OnlineDebugError(f'容器未按在线调试协议返回执行结果；{info}')
             phase = 'validate_artifacts'
-            scan = scan_output(output_dir)
+            scan = await asyncio.to_thread(scan_output, output_dir)
             documents = self._collect_documents(output_dir, scan=scan)
             summary = skill_result.get('summary', {})
             payload['_knowledge_search_ids'] = summary.get('knowledge_search_ids', [])
             payload['_knowledge_receipts'] = summary.get('knowledge_receipts', [])
             phase = 'persist_artifacts'
-            documents = self._persist_result_files(documents, run_dir)
+            run_dir.mkdir(mode=0o700, exist_ok=True)
+            documents = await asyncio.to_thread(self._persist_result_files, documents, run_dir)
             expires_at = time.time() + self.retention_seconds
             self._write_metadata(run_dir, run_id, owner_id, result, documents, expires_at)
-            # 上传内容和容器输出工作目录都是临时文件；最终文件已位于 run_id 目录。
-            shutil.rmtree(work_dir, ignore_errors=True)
             return OnlineDebugRun(
                 run_id=run_id, result_dir=run_dir, duration_ms=result.duration_ms,
                 expires_at=self._format_timestamp(expires_at), documents=documents,
             )
+        except HandoffPending:
+            raise
         except Exception as exc:
             detail = str(exc) if isinstance(exc, OnlineDebugError) else f'{type(exc).__name__}：{exc}'
             if phase == 'validate_artifacts' and skill_result:
@@ -258,10 +241,33 @@ class OnlineDebugService:
                                                 output_dir, scan, secrets)
             except Exception as diagnostic_error:
                 LOGGER.warning('在线调试诊断记录失败: run_id={}, type={}', run_id, type(diagnostic_error).__name__)
-            finally:
-                shutil.rmtree(run_dir, ignore_errors=True)
-                shutil.rmtree(work_dir, ignore_errors=True)
             raise OnlineDebugError(f'步骤={phase}；{detail}') from exc
+
+    def session(self, run_id):
+        return SandboxSession(self.data_dir / '.work' / run_id, f'online-debug-{run_id}')
+
+    def _stage(self, work_dir, input_dir, payload, previous_retries, refresh_routes):
+        if previous_retries:
+            # 同一 run_id 重建沙箱时，只保留最终失败现场。中间错误已存入重试记录。
+            (self.diagnostics_dir / f'{run_id}.json').unlink(missing_ok=True)
+        source = self.data_dir / '.jobs' / work_dir.name / 'source'
+        shutil.copytree(source, input_dir, dirs_exist_ok=True)
+        request = input_dir / 'online-debug-request.json'
+        data = json.loads(request.read_text())
+        data.update(retries_used=previous_retries, refresh_routes=refresh_routes)
+        request.write_text(json.dumps(data, ensure_ascii=False), encoding='utf8')
+        runtime = Path(__file__).resolve().parents[3] / 'services' / 'sandbox_agents.py'
+        shutil.copyfile(runtime, input_dir / 'keenrobot_sandbox_agents.py')
+        shutil.copyfile(Path(__file__).with_name('debug_artifacts.py'), input_dir / 'keenrobot_debug_artifacts.py')
+        shutil.copyfile(Path(__file__).with_name('debug_retry.py'), input_dir / 'keenrobot_debug_retry.py')
+        skill_dir = self.skill_dir
+        if os.environ.get('DOCKER_SHARED_HOST_DIR'):
+            skill_dir = work_dir / 'skill'
+            shutil.copytree(self.skill_dir, skill_dir)
+        if payload.get('_knowledge_token'):
+            bridge = Path(__file__).resolve().parents[2] / 'wrq' / 'knowledge_mcp.py'
+            shutil.copyfile(bridge, input_dir / 'knowledge_mcp.py')
+        return skill_dir
 
     def get_document(
         self, run_id: str, owner_id: int, is_superuser: bool, filename: str | None = None,
@@ -368,12 +374,12 @@ class OnlineDebugService:
     def _persist_result_files(
         documents: tuple[OnlineDebugDocument, ...], run_dir: Path,
     ) -> tuple[OnlineDebugDocument, ...]:
-        """将已校验的容器输出搬入最终 run_id 目录，并返回最终路径信息。"""
+        """将已校验的容器输出复制到最终 run_id 目录，并返回最终路径信息。"""
         persisted: list[OnlineDebugDocument] = []
         for document in documents:
             target = run_dir / document.filename
             # 文件名在校验阶段已限定为普通文件名，且 run_dir 为本次新建目录。
-            shutil.move(str(document.file_path), str(target))
+            shutil.copyfile(document.file_path, target)
             persisted.append(OnlineDebugDocument(
                 file_path=target,
                 filename=document.filename,
