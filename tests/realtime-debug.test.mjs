@@ -152,8 +152,18 @@ test('关闭发生在创建响应时，也完成版本登记，不把关闭当�
   })
 })
 
+test('后端发版短暂不可用时自动恢复查询原任务',async()=>{
+  const f=fixture({failPoll:3})
+  await use(f,async()=>{
+    const result=await runRealtimeDebug(f.item,input,'# Skill',[],undefined,options)
+    assert.equal(result.status,'passed')
+    assert.equal(result.monitorError,undefined)
+    assert.equal(f.calls.filter(c=>c.path==='/realtime-test-case-gen/runs').length,1)
+  })
+})
+
 test('状态查询断网保留任务，继续查询不会重启沙箱',async()=>{
-  const f=fixture({failPoll:1})
+  const f=fixture({failPoll:24})
   await use(f,async()=>{
     const result=await runRealtimeDebug(f.item,input,'# Skill',[],undefined,options)
     assert.equal(result.status,'queued');assert.match(result.monitorError,/继续查询/)

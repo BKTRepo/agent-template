@@ -16,7 +16,7 @@ export interface ClarificationQuestion { question: string; header: string; optio
 export interface Clarification { id: string; questions: ClarificationQuestion[] }
 export interface ChatTask { clarification?: Clarification | null; clarificationObservedAt?: string; clarificationAvailable?: boolean; taskId: number; status: 'pending' | 'running' | 'waiting_input' | 'cancelling' | 'recovering' | 'success' | 'failed' | 'cancelled'; messageId: number; content: string; model: string; error: string | null; finishedAt?: string | null; durationMs: number | null; artifacts: ChatArtifactReference[]; questions?: UserQuestion[]; creatorResult?: CreatorResult | null }
 export interface StartTask { taskId: number; messageId: number; status: ChatTask['status']; activityAt?: string }
-interface ApiResponse<T> { history_unavailable?: boolean; status: string; message?: string; detail?: string; data: T; total?: number }
+interface ApiResponse<T> { code?: string; history_unavailable?: boolean; status: string; message?: string; detail?: string; data: T; total?: number }
 export class AssistantApiError extends Error { constructor(message: string, public statusCode?: number) { super(message) } }
 
 function query(params: Record<string, string | number | boolean | undefined | null>) { const values = new URLSearchParams(); Object.entries(params).forEach(([key, value]) => { if (value !== undefined && value !== null && value !== '') values.set(key, String(value)) }); return values.toString() }
@@ -28,7 +28,7 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<{ da
   catch (error) { if (options.signal?.aborted) throw error; throw new AssistantApiError('无法连接后端，请检查后端服务是否已经启动。') }
   if (response.status === 401) { useAuthStore.getState().setSession(null); throw new AssistantApiError('登录已失效，请重新登录平台。', 401) }
   const result = await response.json().catch(() => null) as ApiResponse<T> | null
-  if (!response.ok || result?.status !== 'success') throw new AssistantApiError(result?.message || result?.detail || '对话服务请求失败。', response.status)
+  if (!response.ok || result?.status !== 'success') throw new AssistantApiError(result?.message || result?.detail || '对话服务请求失败。', response.ok && result?.code === '400404' ? 404 : response.status)
   return { data: result.data, total: result.total, historyUnavailable: result.history_unavailable }
 }
 function toConversation(row: { id: string | number; title: string; favorite?: boolean; generation?: number; skills?: number[]; knowledge_bases?: number[]; model?: string | null; system_skills?: string[]; workflow_context?: object; unread_count?: number; created_time?: string; updated_time?: string; activity_time?: string | null }): ChatConversation { return { id: String(row.id), title: row.title, favorite: !!row.favorite, generation: row.generation ?? 0, skills: row.skills ?? [], knowledgeBases: row.knowledge_bases ?? [], model: row.model ?? null, systemSkills: row.system_skills || [], workflowContext: row.workflow_context, unreadCount: row.unread_count ?? 0, createdAt: row.created_time ?? '', updatedAt: row.updated_time ?? '', activityAt: row.activity_time ?? row.created_time ?? '' } }
@@ -44,7 +44,7 @@ export function keepLatestConversationActivity(row: ChatConversation, previous?:
   return row
 }
 
-export async function listChatConversations(search = '', favorite?: boolean) { const result = await request<Parameters<typeof toConversation>[0][]>(`/chat/conversation/list?${query({ search, favorite, offset: 0, limit: 100 })}`); return { items: result.data.map(toConversation), total: result.total ?? result.data.length } }
+export async function listChatConversations(search = '', favorite?: boolean, offset = 0) { const result = await request<Parameters<typeof toConversation>[0][]>(`/chat/conversation/list?${query({ search, favorite, offset, limit: 100 })}`); return { items: result.data.map(toConversation), total: result.total ?? result.data.length } }
 export async function createChatConversation(title = '新对话') { return toConversation((await request<Parameters<typeof toConversation>[0]>('/chat/conversation/create', { method: 'POST', body: JSON.stringify({ title }) })).data) }
 export async function getChatConversation(conversationId: string) { return toConversation((await request<Parameters<typeof toConversation>[0]>(`/chat/conversation/detail?${query({ conversation_id: conversationId })}`)).data) }
 export async function loadChatHistory(conversationId: string) { const result = await request<{ id: number; role: AssistantRole; content: string; unread: boolean; created_time: string; finished_at?: string | null; artifacts?: ArtifactReferenceResponse[]; task_id?: number; task_status?: ChatTask['status']; error?: string | null; feedback?: 'like' | 'dislike'; feedback_reason?: string; attachments?: string[]; context?: object; questions?: UserQuestion[]; creator_result?: CreatorResult | null }[]>(`/chat/message/list?${query({ conversation_id: conversationId, limit: 100 })}`)

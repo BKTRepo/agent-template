@@ -191,9 +191,11 @@ async function taskResponse(response: Response, skillId: string): Promise<Realti
 }
 
 class MissingDebugRun extends Error {}
+class DebugTemporarilyUnavailable extends Error {}
 
 export async function getRealtimeRun(skillId: string, runId: string, signal?: AbortSignal) {
   const response = await authFetch(`${base}/runs/get?${new URLSearchParams({ run_id: runId })}`, { headers: authHeaders(), signal, cache: 'no-store' })
+  if ([502, 503, 504].includes(response.status)) throw new DebugTemporarilyUnavailable('调试服务暂时无法连接')
   if (response.status === 404) throw new MissingDebugRun('调试任务已清理或无权访问。')
   const task = await taskResponse(response, skillId)
   if (task.run_id !== runId) throw new Error('调试接口返回了其他任务编号，已停止处理。')
@@ -266,7 +268,17 @@ async function monitor(item: Implementation, first: RealtimeTask, initial: Debug
     await options.onProgress?.(debug)
     try {
       await pause(Math.max(1, options.pollIntervalMs ?? debugPollInterval), signal)
-      task = await getRealtimeRun(task.skill_id, task.run_id, signal)
+      // Retry only the status read. Reposting the original form could start another sandbox.
+      for (let attempt = 1; ; attempt++) {
+        try {
+          task = await getRealtimeRun(task.skill_id, task.run_id, signal)
+          break
+        } catch (error) {
+          aborted(signal)
+          if (attempt >= 24 || !(error instanceof DebugTemporarilyUnavailable || error instanceof TypeError)) throw error
+          await pause(Math.max(1, options.pollIntervalMs ?? debugPollInterval), signal)
+        }
+      }
     } catch (error) {
       aborted(signal)
       debug = { ...debug, monitorError: `状态查询中断：${(error as Error).message}。后台任务会继续运行，可以继续查询。` }

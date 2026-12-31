@@ -1,3 +1,5 @@
+import { lastConversation, restoreConversation } from '@/lib/assistantConversation'
+import { useAuthStore } from '@/stores/authStore'
 import { modelOption } from '@/lib/assistantModelHealth'
 import { ConversationIdentifier, FailureReason, TaskIdentifier, taskFailureHint } from './ReplyDiagnostics'
 import { applyTaskReply, mergeConversationHistory, mergePolledTasks, wouldReopenSuccessfulTask } from '@/lib/assistantReply'
@@ -23,7 +25,7 @@ import { getKnowledgeBase } from '@/api/knowledge'
 import type { Implementation, KnowledgeBase } from '@/types/developer'
 import { copyText } from '@/lib/clipboard'
 import { validateResourceFiles } from '@/lib/skillForm'
-import { answerChatClarification, listChatTasks, chatFileExtensions, chatFileLimits, clearChatConversation, compareChatConversationActivity, createChatConversation, deleteChatConversation, deleteAllChatConversations, favoriteChatConversation, getChatConversation, getChatTask, keepLatestConversationActivity, listChatConversations, loadChatHistory, listChatModelHealth, listChatModels, readChatConversation, retryChatTask, saveChatResources, sendChatFeedback, sendChatMessage, stopChatTask, streamChatTask, type AssistantMessage, type ChatArtifactReference, type ChatConversation, type ChatModel, type ChatModelHealth, type ChatTask } from '@/api/assistant'
+import { AssistantApiError, answerChatClarification, listChatTasks, chatFileExtensions, chatFileLimits, clearChatConversation, compareChatConversationActivity, createChatConversation, deleteChatConversation, deleteAllChatConversations, favoriteChatConversation, getChatConversation, getChatTask, keepLatestConversationActivity, listChatConversations, loadChatHistory, listChatModelHealth, listChatModels, readChatConversation, retryChatTask, saveChatResources, sendChatFeedback, sendChatMessage, stopChatTask, streamChatTask, type AssistantMessage, type ChatArtifactReference, type ChatConversation, type ChatModel, type ChatModelHealth, type ChatTask } from '@/api/assistant'
 
 type ReplyStatus = 'generating' | 'completed' | 'stopped' | 'failed'
 type ChatMessage = AssistantMessage & { status?: ReplyStatus; taskId?: number; feedback?: 'up' | 'down' }
@@ -63,7 +65,6 @@ function effectiveKnowledgeIds(skillIds: string[], manualKnowledgeIds: string[],
 }
 
 const manualKnowledgeStorageKey = (conversationId: string) => `assistant.manual-knowledge.${conversationId}`
-const lastConversationStorageKey = 'assistant.last-conversation'
 function readManualKnowledge(conversationId: string, availableIds: string[], automaticIds: Set<string>) {
   try {
     const stored = JSON.parse(window.localStorage.getItem(manualKnowledgeStorageKey(conversationId)) || 'null')
@@ -77,13 +78,6 @@ function storeManualKnowledge(conversationId: string, ids: string[]) {
 function removeStoredManualKnowledge(conversationId: string) {
   try { window.localStorage.removeItem(manualKnowledgeStorageKey(conversationId)) } catch { /* ignore */ }
 }
-function readLastConversation() {
-  try { return window.sessionStorage.getItem(lastConversationStorageKey) || '' } catch { return '' }
-}
-function storeLastConversation(conversationId: string) {
-  try { window.sessionStorage.setItem(lastConversationStorageKey, conversationId) } catch { /* 当前会话仍可正常使用 */ }
-}
-
 const artifactTimeFormat = new Intl.DateTimeFormat('zh-CN', {
   timeZone: 'Asia/Shanghai',
   year: 'numeric', month: '2-digit', day: '2-digit',
@@ -98,6 +92,8 @@ function ArtifactTime({ value }: { value?: string }) {
 }
 
 export default function FloatingAssistant({ contextLabel = '当前页面', contextModule = 'developer' }: { contextLabel?: string; contextModule?: AssistantModule }) {
+  const account = useAuthStore(state => state.session?.userId || state.session?.username || '')
+  const remembered = lastConversation(account)
   const progressPaused = useRef<Record<number, number>>({})
   const [catalog, setCatalog] = useState<Implementation[]>([])
   const [knowledgeBases, setKnowledgeBases] = useState<KnowledgeBase[]>([])
@@ -182,7 +178,13 @@ export default function FloatingAssistant({ contextLabel = '当前页面', conte
 
   useEffect(() => { taskRef.current = runningTasks }, [runningTasks])
   useEffect(() => () => Object.values(taskRef.current).forEach(item => item.controller.abort()), [])
-  useEffect(() => { if (activeId) storeLastConversation(activeId) }, [activeId])
+  useEffect(() => () => { conversationLoadVersion.current++ }, [])
+  useEffect(() => {
+    if (!activeId) return
+    const saved = lastConversation(account)
+    if (activeId === unavailableId) saved.forget(activeId)
+    else saved.save(activeId)
+  }, [account, activeId, unavailableId])
   useEffect(() => { if (open) bottom.current?.scrollIntoView({ block: 'nearest' }) }, [open, activeId, activeMessages.length, task, clarification?.id])
   useEffect(() => { if (!notice) return; const timer = window.setTimeout(() => setNotice(''), 2200); return () => window.clearTimeout(timer) }, [notice])
   useEffect(() => {
@@ -225,14 +227,15 @@ export default function FloatingAssistant({ contextLabel = '当前页面', conte
   }, [])
   useEffect(() => { if (geometry.degrade && portalTarget) { setOpen(false); setMaximized(false) } }, [geometry.degrade, portalTarget])
   useEffect(() => {
-    let disposed = false, polling = false
+    let disposed = false, polling = false, failures = 0
     const refresh = async () => {
       if (polling) return
       polling = true
       try {
         const [history, tasks] = await Promise.all([listChatConversations(), listChatTasks()])
         if (disposed) return
-        replaceSessionList(history.items); setTaskRows(previous => mergePolledTasks(previous, tasks))
+        failures = 0
+        replaceSessionList(history.items, history.total); setTaskRows(previous => mergePolledTasks(previous, tasks))
         for (const row of tasks) {
           applyTask(row.conversationId, String(row.messageId), row)
           if (open && !historyUnavailable && row.conversationId === activeId && history.items.find(item => item.id === activeId)?.unreadCount) {
@@ -240,7 +243,9 @@ export default function FloatingAssistant({ contextLabel = '当前页面', conte
             setSessions(items => items.map(item => item.id === activeId ? { ...item, unreadCount: 0 } : item))
           }
         }
-      } catch (reason) { if (!disposed) setError((reason as Error).message) } finally { polling = false }
+      } catch (reason) {
+        if (!disposed && (!temporaryDisconnect(reason) || ++failures >= 40)) setError((reason as Error).message)
+      } finally { polling = false }
     }
     void refresh(); const timer = window.setInterval(() => void refresh(), 3000)
     return () => { disposed = true; window.clearInterval(timer) }
@@ -264,10 +269,14 @@ export default function FloatingAssistant({ contextLabel = '当前页面', conte
     window.addEventListener(creatorLaunchEvent, launch)
     return () => window.removeEventListener(creatorLaunchEvent, launch)
   }, [])
-  function replaceSessionList(rows: ChatConversation[]) {
+  function replaceSessionList(rows: ChatConversation[], total: number) {
     setSessions(items => {
       const existing = new Map(items.map(item => [item.id, item]))
-      return rows.map(row => keepLatestConversationActivity(row, existing.get(row.id))).sort(compareChatConversationActivity)
+      const next = rows.map(row => keepLatestConversationActivity(row, existing.get(row.id)))
+      // 轮询只取首页，保留从搜索或后续分页打开的会话。
+      const current = existing.get(activeId)
+      if (current && total > rows.length && !next.some(row => row.id === activeId)) next.push(current)
+      return next.sort(compareChatConversationActivity)
     })
   }
   function patchSession(row: ChatConversation) {
@@ -282,13 +291,37 @@ export default function FloatingAssistant({ contextLabel = '当前页面', conte
   }
   function updateMessages(conversationId: string, update: (items: ChatMessage[]) => ChatMessage[]) { setMessages(current => ({ ...current, [conversationId]: update(current[conversationId] ?? []) })) }
   function updateMessage(conversationId: string, messageId: string, update: (message: ChatMessage) => ChatMessage) { updateMessages(conversationId, items => items.map(item => item.id === messageId ? update(item) : item)) }
-  async function loadConversation(conversationId: string) {
+  function resetSelection() {
+    setActiveId(''); setUnavailableId(undefined); setSkillIds([]); setManualKnowledgeIds([]); setModel(null)
+    setCatalog([]); setKnowledgeBases([]); setFiles([]); setText(''); setResendSource(undefined)
+  }
+  async function loadConversation(selectedId?: string) {
     const version = ++conversationLoadVersion.current
     const isCurrent = () => conversationLoadVersion.current === version
     setLoading(true); setError('')
     try {
-      const [conversation, history] = await Promise.all([getChatConversation(conversationId), loadChatHistory(conversationId)])
+      let conversation: ChatConversation
+      let history: Awaited<ReturnType<typeof loadChatHistory>>
+      if (selectedId) {
+        [conversation, history] = await Promise.all([getChatConversation(selectedId), loadChatHistory(selectedId)])
+      } else {
+        const page = await listChatConversations()
+        if (!isCurrent()) return
+        replaceSessionList(page.items, page.total)
+        const preferred = remembered.read()
+        const restored = await restoreConversation(page, preferred, isCurrent)
+        if (!isCurrent()) return
+        if (!restored) {
+          remembered.forget(preferred)
+          if (activeId) resetSelection()
+          // 没有可用历史时保留空白输入框，首次发送才创建会话。
+          return
+        }
+        conversation = restored.conversation
+        history = restored.history
+      }
       if (!isCurrent()) return
+      const conversationId = conversation.id
       const durations = new Map(taskRows.map(item => [String(item.messageId), item.durationMs]))
       const messagesWithDurations = history.messages.map(item => ({ ...item, durationMs: durations.get(item.id) }))
       setUnavailableId(history.unavailable ? conversationId : undefined)
@@ -306,17 +339,11 @@ export default function FloatingAssistant({ contextLabel = '当前页面', conte
   }
   async function openPanel() {
     setOpen(true); setError('')
-    if (loaded.current && sessions.some(item => item.id === activeId)) return
-    setLoading(true)
-    try {
-      // 首次打开预热缓存，菜单展开后单独读取最新结果。
-      void listChatModelHealth().catch(() => undefined)
-      const [history, availableModels] = await Promise.all([listChatConversations(), listChatModels()])
-      loaded.current = true; replaceSessionList(history.items); setModels(availableModels)
-      const lastConversationId = readLastConversation()
-      const conversation = history.items.find(item => item.id === lastConversationId) ?? history.items[0]
-      if (conversation) await loadConversation(conversation.id)
-    } catch (reason) { setError((reason as Error).message) } finally { setLoading(false) }
+    if (loaded.current && active && !historyUnavailable) return
+    loaded.current = true
+    void listChatModelHealth().catch(() => undefined)
+    void listChatModels().then(setModels).catch(() => {})
+    await loadConversation()
   }
   function close() { setOpen(false); setModelOpen(false); setMaximized(false); setDrawer(false); setArtifactList(undefined); trigger.current?.focus() }
   async function newSession() {
@@ -351,7 +378,17 @@ export default function FloatingAssistant({ contextLabel = '当前页面', conte
     try { const saved = await clearChatConversation(active.id); patchSession(saved); setMessages(current => ({ ...current, [active.id]: [] })); setError(''); setNotice('已清空当前会话') } catch (reason) { setError((reason as Error).message) }
   }
   async function removeSession(conversationId: string) {
-    try { await deleteChatConversation(conversationId); removeStoredManualKnowledge(conversationId); const rest = sessions.filter(row => row.id !== conversationId); setSessions(rest); setMessages(current => { const next = { ...current }; delete next[conversationId]; return next }); if (conversationId === activeId) { setActiveId(''); setSkillIds([]); setManualKnowledgeIds([]); setModel(null); if (rest[0]) void loadConversation(rest[0].id) } } catch (reason) { setError((reason as Error).message); throw reason }
+    try {
+      await deleteChatConversation(conversationId)
+      remembered.forget(conversationId)
+      removeStoredManualKnowledge(conversationId)
+      setSessions(rows => rows.filter(row => row.id !== conversationId))
+      setMessages(current => { const next = { ...current }; delete next[conversationId]; return next })
+      if (conversationId === activeId) {
+        resetSelection()
+        void loadConversation()
+      }
+    } catch (reason) { setError((reason as Error).message); throw reason }
   }
   async function toggleFavorite(conversation: ChatConversation) {
     try {
@@ -401,17 +438,40 @@ export default function FloatingAssistant({ contextLabel = '当前页面', conte
     if (current.status === 'success') setTaskProgress(100, current.taskId)
     updateMessage(conversationId, messageId, message => applyTaskReply(message, current))
   }
+  function temporaryDisconnect(reason: unknown) {
+    return reason instanceof TypeError || (reason instanceof AssistantApiError &&
+      (reason.statusCode === undefined || [502, 503, 504].includes(reason.statusCode)))
+  }
   async function followTask(running: ActiveTask) {
-    try { await streamChatTask(running.taskId, result => applyTask(running.conversationId, String(running.messageId), result), running.controller.signal) }
-    catch (reason) {
-      if (!running.controller.signal.aborted) {
-        // A dropped stream is not proof that the database task failed.
+    const signal = running.controller.signal
+    let finished = false
+    const update = (result: ChatTask) => {
+      finished = ['success', 'failed', 'cancelled'].includes(result.status)
+      applyTask(running.conversationId, String(running.messageId), result)
+    }
+    try {
+      // Reconnect to the same task after a dropped stream or clean EOF during deployment.
+      let failures = 0
+      while (!signal.aborted && !finished) {
+        try {
+          await streamChatTask(running.taskId, update, signal)
+        } catch (reason) {
+          if (signal.aborted || finished) return
+          if (!temporaryDisconnect(reason)) throw reason
+        }
+        if (signal.aborted || finished) return
+        await new Promise(resolve => window.setTimeout(resolve, 3000))
+        if (signal.aborted) return
         try {
           const latest = await getChatTask(running.taskId)
-          applyTask(running.conversationId, String(running.messageId), latest)
-          if (!['success', 'failed', 'cancelled'].includes(latest.status)) setError('对话连接中断，正在同步后台任务状态。')
-        } catch { setError((reason as Error).message || '无法同步任务状态，请检查连接后重试。') }
+          if (!signal.aborted) update(latest)
+          failures = 0
+        } catch (reason) {
+          if (!temporaryDisconnect(reason) || ++failures >= 40) throw reason
+        }
       }
+    } catch (reason) {
+      if (!signal.aborted) setError((reason as Error).message || '无法同步任务状态，请检查连接后重试。')
     }
     finally { setRunningTasks(current => { const next = { ...current }; delete next[running.taskId]; return next }) }
   }
@@ -558,7 +618,7 @@ export default function FloatingAssistant({ contextLabel = '当前页面', conte
         })}</span>}</span>{busy ? <button className="aip-stop" onClick={() => void stop()}><Square size={12} />停止</button> : <button className="aip-send" disabled={loading || (!text.trim() && !files.length)} onClick={() => void send()}><Send size={13} />发送</button>}</div></div>{error && <p className="aip-error" role="alert">{error}</p>}</section>}
         {drawer && <AssistantSessions sessions={sessions} activeId={activeId} onClose={() => setDrawer(false)} onSelect={id => { setDrawer(false); void loadConversation(id) }}
           onNew={() => void newSession()} onFavorite={item => void toggleFavorite(item)} onDelete={removeSession} onRenamed={patchSession}
-          onClearAll={async () => { await deleteAllChatConversations(); sessions.forEach(item => removeStoredManualKnowledge(item.id)); setSessions([]); setMessages({}); setActiveId(''); setSkillIds([]); setManualKnowledgeIds([]) }} />}
+          onClearAll={async () => { await deleteAllChatConversations(); conversationLoadVersion.current++; remembered.forget(); sessions.forEach(item => removeStoredManualKnowledge(item.id)); setSessions([]); setMessages({}); resetSelection(); setLoading(false) }} />}
         {!maximized && <button className="aip-resize-handle" aria-label="调整助手尺寸" onPointerDown={event => { event.preventDefault(); event.stopPropagation(); resize.current = { x: event.clientX, y: event.clientY, ...geometry.size }; event.currentTarget.setPointerCapture(event.pointerId) }}>↖</button>}
 
       </aside>}
