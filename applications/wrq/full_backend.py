@@ -17,6 +17,7 @@ from applications.zhaoyunlong.services.online_debug_cleanup_scheduler import (
     create_online_debug_cleanup_scheduler,
 )
 from tortoise import Tortoise, connections
+from services.sandbox_handoff import watch_sandboxes, stop_followers
 
 
 @asynccontextmanager
@@ -25,6 +26,7 @@ async def lifespan(app):
         raise RuntimeError("完整项目本地启动要求关闭 DATABASE_AUTO_MIGRATION")
     online_debug_scheduler = None
     chat_cleanup_task = None
+    sandbox_watcher = None
     skill_import_cleanup_task = None
     try:
         await Tortoise.init(config={
@@ -57,6 +59,7 @@ async def lifespan(app):
         register_asset_cleanup(online_debug_scheduler)
         online_debug_scheduler.start()
         from applications.chat.services.cleanup import cleanup_loop
+        sandbox_watcher = asyncio.create_task(watch_sandboxes(), name="sandbox-handoff")
         chat_cleanup_task = asyncio.create_task(cleanup_loop(), name="chat-cleanup")
         from applications.wrq.agent.services.skill_import_cleanup import cleanup_loop as import_cleanup_loop
         skill_import_cleanup_task = asyncio.create_task(import_cleanup_loop(), name="skill-import-cleanup")
@@ -71,6 +74,8 @@ async def lifespan(app):
                 chat_cleanup_task.cancel()
                 with suppress(asyncio.CancelledError):
                     await chat_cleanup_task
+            if sandbox_watcher is not None:
+                await stop_followers(sandbox_watcher)
             from applications.chat.services.model_health import close_health_cache
             from applications.chat.services.history_files import close_history_workers
             await close_health_cache()
